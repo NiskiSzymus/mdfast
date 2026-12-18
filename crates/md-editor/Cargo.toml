@@ -7,4 +7,7 @@ license.workspace = true
 [dependencies]
 crop.workspace = true
 gpui-kit.workspace = true
+image.workspace = true
 md-core.workspace = true
+resvg.workspace = true
+tiny-skia.workspace = true

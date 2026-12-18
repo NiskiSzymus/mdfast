@@ -3887,7 +3887,10 @@ version = "0.1.0"
 dependencies = [
  "crop",
  "gpui-kit",
+ "image",
  "md-core",
+ "resvg",
+ "tiny-skia",
 ]
 
 [[package]]

@@ -4,13 +4,21 @@ use std::path::Path;
 use std::rc::Rc;
 
 use gpui_kit::{
-    App, Bounds, Element, ElementId, Font, FontStyle, FontWeight, GlobalElementId,
-    InspectorElementId, LayoutId, Pixels, Point, ShapedLine, SharedString,
-    Style, TextAlign, TextRun, Window, fill, font, point, px, size,
+    App, Bounds, Corners, Element, ElementId, Font, FontStyle, FontWeight, GlobalElementId,
+    InspectorElementId, LayoutId, Pixels, Point, ShapedLine, SharedString, StrikethroughStyle,
+    Style, TextAlign, TextRun, UnderlineStyle, Window, fill, font, point, px, size,
 };
 use md_core::{CoreError, Document, Selection};
 
+use crate::code_highlight::highlight_code_line;
 use crate::highlight::{HighlightResult, LineSpan, TokenKind};
+use crate::latex::render_math_svg;
+use crate::live_preview::{
+    BlockGroup, BlockGroupKind, LineKind, LiveBlockIndex, LiveLineMap, LiveSpan, LiveStyleRole,
+    ViewMode, classify_line, project_inline_line,
+};
+use crate::mermaid::render_mermaid_svg;
+use crate::svg_render::{DiagramCache, hash_diagram};
 use crate::theme::EditorTheme;
 
 const OVERSCAN_LINES: usize = 6;
@@ -25,24 +33,36 @@ struct PaintedRow {
     y: Pixels,
     height: Pixels,
     text_x: Pixels,
-    byte_start: usize,
-    byte_end: usize,
-    shaped: ShapedLine,
+    doc_line_start: usize,
+    seg_byte_start: usize,
+    seg_byte_end: usize,
+    /// When set, `seg_byte_start`/`seg_byte_end` are display-space offsets inside this map.
+    live_map: Option<LiveLineMap>,
+    shaped: Option<ShapedLine>,
+    /// If clicking this painted block should jump directly to a raw document offset (e.g. SVG card).
+    jump_to_offset: Option<usize>,
+}
+
+struct CheckboxHit {
+    bounds: Bounds<Pixels>,
+    doc_line: usize,
+    checkbox_range: Range<usize>,
+    checked: bool,
 }
 
 #[derive(Default)]
 struct LayoutCache {
     rows: Vec<PaintedRow>,
+    checkboxes: Vec<CheckboxHit>,
     last_bounds: Bounds<Pixels>,
     visible_lines: Range<usize>,
-    last_content_width: Pixels,
-    char_advance: Pixels,
 }
 
 /// Retained editor document state for a single open tab.
 pub struct EditorBuffer {
     pub id: u64,
     pub doc: Document,
+    pub view_mode: ViewMode,
     pub scroll_y: f64,
     pub soft_wrap: bool,
     pub show_line_numbers: bool,
@@ -56,6 +76,9 @@ pub struct EditorBuffer {
     highlight_requested_range: Range<usize>,
     word_count_version: Option<u64>,
     cached_word_count: usize,
+    block_index: LiveBlockIndex,
+    block_index_valid: bool,
+    diagrams: Rc<RefCell<DiagramCache>>,
     layout: Rc<RefCell<LayoutCache>>,
 }
 
@@ -64,6 +87,7 @@ impl EditorBuffer {
         Self {
             id,
             doc,
+            view_mode: ViewMode::Live,
             scroll_y: 0.0,
             soft_wrap: true,
             show_line_numbers: true,
@@ -77,8 +101,24 @@ impl EditorBuffer {
             highlight_requested_range: 0..0,
             word_count_version: None,
             cached_word_count: 0,
+            block_index: LiveBlockIndex::default(),
+            block_index_valid: false,
+            diagrams: Rc::new(RefCell::new(DiagramCache::new())),
             layout: Rc::new(RefCell::new(LayoutCache::default())),
         }
+    }
+
+    pub fn ensure_block_index(&mut self) -> &LiveBlockIndex {
+        let ver = self.doc.version();
+        if !self.block_index_valid || self.block_index.version != ver {
+            self.block_index = LiveBlockIndex::build(self.doc.rope(), ver);
+            self.block_index_valid = true;
+        }
+        &self.block_index
+    }
+
+    pub fn toggle_view_mode(&mut self) {
+        self.view_mode = self.view_mode.toggle();
     }
 
     pub fn display_title(&self) -> String {
@@ -341,29 +381,78 @@ impl EditorBuffer {
         }
     }
 
-    pub fn set_caret_from_point(&mut self, pos: Point<Pixels>, extend: bool) {
-        let cache = self.layout.borrow();
-        if cache.rows.is_empty() {
-            return;
-        }
-
-        let mut best_row = &cache.rows[0];
-        let mut best_dist = f32::MAX;
-        for row in &cache.rows {
-            let row_center = row.y + row.height * 0.5;
-            let dist = (f32::from(pos.y) - f32::from(row_center)).abs();
-            if dist < best_dist {
-                best_dist = dist;
-                best_row = row;
+    /// Handles a mouse-down click inside the editor canvas.
+    /// Returns `true` if the click toggled a Live Preview task checkbox.
+    pub fn handle_click(&mut self, pos: Point<Pixels>, extend: bool) -> bool {
+        if !extend {
+            let hit = {
+                let cache = self.layout.borrow();
+                cache.checkboxes.iter().find_map(|cb| {
+                    if cb.bounds.contains(&pos) {
+                        Some((cb.doc_line, cb.checkbox_range.clone(), cb.checked))
+                    } else {
+                        None
+                    }
+                })
+            };
+            if let Some((doc_line, range, checked)) = hit {
+                let line_start = self.doc.rope().byte_of_line(doc_line);
+                let replacement = if checked { "[ ]" } else { "[x]" };
+                let _ = self
+                    .doc
+                    .replace_range(line_start + range.start, line_start + range.end, replacement);
+                self.block_index_valid = false;
+                return true;
             }
         }
 
-        let local_x = (pos.x - best_row.text_x).max(px(0.0));
-        let rel_byte = best_row.shaped.closest_index_for_x(local_x);
-        let max_rel = best_row.byte_end.saturating_sub(best_row.byte_start);
-        let byte_offset = (best_row.byte_start + rel_byte.min(max_rel)).min(self.doc.byte_len());
-        drop(cache);
-        self.set_caret(byte_offset, extend);
+        self.set_caret_from_point(pos, extend);
+        false
+    }
+
+    pub fn set_caret_from_point(&mut self, pos: Point<Pixels>, extend: bool) {
+        let target_offset = {
+            let cache = self.layout.borrow();
+            if cache.rows.is_empty() {
+                return;
+            }
+
+            let mut best_row = &cache.rows[0];
+            let mut best_dist = f32::MAX;
+            for row in &cache.rows {
+                let top = f32::from(row.y);
+                let bottom = top + f32::from(row.height);
+                let py = f32::from(pos.y);
+                let dist = if py >= top && py <= bottom {
+                    0.0
+                } else {
+                    (py - top).abs().min((py - bottom).abs())
+                };
+                if dist < best_dist {
+                    best_dist = dist;
+                    best_row = row;
+                }
+            }
+
+            if let Some(jump) = best_row.jump_to_offset {
+                jump
+            } else if let Some(shaped) = &best_row.shaped {
+                let local_x = (pos.x - best_row.text_x).max(px(0.0));
+                let rel_byte = shaped.closest_index_for_x(local_x);
+                let max_rel = best_row.seg_byte_end.saturating_sub(best_row.seg_byte_start);
+                let clamped_rel = rel_byte.min(max_rel);
+                if let Some(live_map) = &best_row.live_map {
+                    let doc_rel = live_map.display_to_doc_offset(best_row.seg_byte_start + clamped_rel);
+                    best_row.doc_line_start + doc_rel
+                } else {
+                    best_row.seg_byte_start + clamped_rel
+                }
+            } else {
+                best_row.doc_line_start
+            }
+        };
+
+        self.set_caret(target_offset.min(self.doc.byte_len()), extend);
     }
 
     pub fn set_find_query(&mut self, query: String) {
@@ -435,7 +524,6 @@ impl EditorBuffer {
             return;
         }
 
-        // Case-insensitive search across the rope (capped at 10,000 matches for responsiveness).
         let text = self.doc.rope().to_string();
         let lower = text.to_lowercase();
         if lower.len() == text.len() {
@@ -452,7 +540,6 @@ impl EditorBuffer {
                 offset = start + needle_bytes.max(1);
             }
         } else {
-            // Fallback for Unicode case-folding that changes UTF-8 byte length.
             let mut offset = 0usize;
             while let Some(pos) = text[offset..].find(&self.find_query) {
                 let start = offset + pos;
@@ -491,10 +578,11 @@ impl EditorBuffer {
     }
 }
 
-/// Low-level custom GPUI `Element` rendering only the visible viewport lines with overscan.
+/// Low-level custom GPUI `Element` rendering Raw mode or Live Preview with strict viewport culling.
 pub struct EditorCanvas {
     pub doc_id: u64,
     rope: crop::Rope,
+    view_mode: ViewMode,
     selection: Selection,
     scroll_y: f64,
     soft_wrap: bool,
@@ -504,16 +592,25 @@ pub struct EditorCanvas {
     focused: bool,
     theme: EditorTheme,
     highlight: Option<HighlightResult>,
+    block_index: LiveBlockIndex,
     find_matches: Vec<Range<usize>>,
     active_match: Option<usize>,
+    diagrams: Rc<RefCell<DiagramCache>>,
     layout: Rc<RefCell<LayoutCache>>,
 }
 
 impl EditorCanvas {
-    pub fn from_buffer(buffer: &EditorBuffer, theme: EditorTheme, focused: bool) -> Self {
+    pub fn from_buffer(buffer: &mut EditorBuffer, theme: EditorTheme, focused: bool) -> Self {
+        let block_index = if buffer.view_mode == ViewMode::Live {
+            buffer.ensure_block_index().clone()
+        } else {
+            LiveBlockIndex::default()
+        };
+
         Self {
             doc_id: buffer.id,
             rope: buffer.doc.snapshot(),
+            view_mode: buffer.view_mode,
             selection: buffer.doc.selection(),
             scroll_y: buffer.scroll_y,
             soft_wrap: buffer.soft_wrap,
@@ -523,8 +620,10 @@ impl EditorCanvas {
             focused,
             theme,
             highlight: buffer.highlight.clone(),
+            block_index,
             find_matches: buffer.find_matches.clone(),
             active_match: buffer.active_match,
+            diagrams: Rc::clone(&buffer.diagrams),
             layout: Rc::clone(&buffer.layout),
         }
     }
@@ -578,17 +677,17 @@ impl Element for EditorCanvas {
         cx: &mut App,
     ) {
         let total_lines = self.rope.line_len().max(1);
-        let lh = px(self.line_height);
-        let fs = px(self.font_size);
-        let editor_font = default_editor_font();
+        let base_lh = px(self.line_height);
+        let base_fs = px(self.font_size);
+        let mono_font = default_mono_font();
+        let ui_font = default_ui_font();
 
-        // Measure a single ASCII glyph advance for fast gutter sizing & soft-wrap estimates.
         let sample = window.text_system().shape_line(
             SharedString::from("0"),
-            fs,
+            base_fs,
             &[TextRun {
                 len: 1,
-                font: editor_font.clone(),
+                font: mono_font.clone(),
                 color: self.theme.fg,
                 background_color: None,
                 underline: None,
@@ -600,8 +699,7 @@ impl Element for EditorCanvas {
 
         let gutter_width = if self.show_line_numbers {
             let digits = total_lines.ilog10() as usize + 1;
-            let chars = digits.max(3) as f32;
-            px(chars * char_advance + GUTTER_PADDING_X * 2.0)
+            px(digits.max(3) as f32 * char_advance + GUTTER_PADDING_X * 2.0)
         } else {
             px(0.0)
         };
@@ -614,10 +712,8 @@ impl Element for EditorCanvas {
             usize::MAX
         };
 
-        // Background fill
+        // Background fill and gutter separator
         window.paint_quad(fill(bounds, self.theme.window_bg));
-
-        // Gutter divider
         if self.show_line_numbers {
             let divider_bounds = Bounds {
                 origin: point(bounds.origin.x + gutter_width, bounds.origin.y),
@@ -626,12 +722,9 @@ impl Element for EditorCanvas {
             window.paint_quad(fill(divider_bounds, self.theme.border));
         }
 
-        // Strict viewport culling
         let visible_count =
             ((f32::from(bounds.size.height) / self.line_height).ceil() as usize).saturating_add(1);
-        let first_doc_line = (self.scroll_y / self.line_height as f64)
-            .floor()
-            .max(0.0) as usize;
+        let first_doc_line = (self.scroll_y / self.line_height as f64).floor().max(0.0) as usize;
         let render_start = first_doc_line.saturating_sub(OVERSCAN_LINES).min(total_lines);
         let render_end = first_doc_line
             .saturating_add(visible_count)
@@ -642,196 +735,983 @@ impl Element for EditorCanvas {
         let base_y = bounds.origin.y + px(TEXT_PADDING_Y - sub_pixel_y);
 
         let (sel_start, sel_end) = self.selection.range();
-        let caret_line = self
-            .rope
-            .line_of_byte(self.selection.head.min(self.rope.byte_len()));
+        let caret = self.selection.head.min(self.rope.byte_len());
+        let caret_line = self.rope.line_of_byte(caret);
+        let sel_first_line = self.rope.line_of_byte(sel_start.min(self.rope.byte_len()));
+        let sel_last_line = self.rope.line_of_byte(sel_end.min(self.rope.byte_len()));
 
         let mut painted_rows: Vec<PaintedRow> = Vec::with_capacity(visible_count + OVERSCAN_LINES);
+        let mut checkboxes: Vec<CheckboxHit> = Vec::new();
         let mut cursor_y = base_y - px((first_doc_line - render_start) as f32 * self.line_height);
+        let max_y = bounds.origin.y + bounds.size.height + base_lh * 2.0;
+        let min_y = bounds.origin.y - base_lh * 6.0;
 
-        let max_y = bounds.origin.y + bounds.size.height + lh;
-        let min_y = bounds.origin.y - lh;
-
-        for doc_line in render_start..render_end {
+        let mut doc_line = render_start;
+        while doc_line < render_end {
             if doc_line >= self.rope.line_len() && doc_line > 0 {
                 break;
             }
-            let line_start = if doc_line < self.rope.line_len() {
-                self.rope.byte_of_line(doc_line)
+            if cursor_y > max_y {
+                break;
+            }
+
+            let line_start = line_byte_start(&self.rope, doc_line);
+            let line_text = read_line_string(&self.rope, doc_line);
+            let line_is_active = doc_line == caret_line
+                || (!self.selection.is_collapsed()
+                    && doc_line >= sel_first_line
+                    && doc_line <= sel_last_line);
+
+            let line_kind = if self.view_mode == ViewMode::Live && !line_is_active {
+                classify_line(doc_line, &line_text, &self.block_index)
             } else {
-                self.rope.byte_len()
+                LineKind::Normal
             };
-            let mut line_text = String::new();
-            if doc_line < self.rope.line_len() {
-                for chunk in self.rope.line(doc_line).chunks() {
-                    line_text.push_str(chunk);
+
+            // Collapsed SVG block rendering for inactive Mermaid and display Math blocks.
+            if let LineKind::MermaidLine { group_idx, is_first }
+            | LineKind::MathLine { group_idx, is_first } = &line_kind
+            {
+                let group = &self.block_index.groups[*group_idx];
+                let group_active = (sel_first_line..=sel_last_line)
+                    .any(|l| l >= group.start_line && l <= group.end_line)
+                    || (caret_line >= group.start_line && caret_line <= group.end_line);
+
+                if !group_active {
+                    if *is_first {
+                        let is_mermaid = matches!(line_kind, LineKind::MermaidLine { .. });
+                        let body_text = collect_group_body(&self.rope, group, is_mermaid);
+                        let svg = if is_mermaid {
+                            render_mermaid_svg(&body_text, self.theme.is_dark)
+                        } else {
+                            Some(render_math_svg(&body_text, self.theme.is_dark))
+                        };
+
+                        if let Some(svg_src) = svg {
+                            let key = hash_diagram(
+                                if is_mermaid { "mermaid" } else { "math" },
+                                &body_text,
+                                self.theme.is_dark,
+                            );
+                            let rendered = self
+                                .diagrams
+                                .borrow_mut()
+                                .get_or_render(key, &svg_src, 2.0);
+                            if let Some(cached) = rendered {
+                                let max_w = f32::from(content_width).max(120.0);
+                                let scale = (max_w / cached.width as f32).min(1.0);
+                                let draw_w = px(cached.width as f32 * scale);
+                                let draw_h = px(cached.height as f32 * scale);
+                                let block_bounds = Bounds {
+                                    origin: point(text_origin_x, cursor_y + px(4.0)),
+                                    size: size(draw_w, draw_h),
+                                };
+                                if cursor_y + draw_h >= min_y {
+                                    paint_gutter_number(
+                                        window,
+                                        cx,
+                                        self.show_line_numbers,
+                                        doc_line,
+                                        false,
+                                        bounds.origin.x,
+                                        gutter_width,
+                                        cursor_y,
+                                        base_lh,
+                                        self.font_size,
+                                        &mono_font,
+                                        self.theme,
+                                    );
+                                    let _ = window.paint_image(
+                                        block_bounds,
+                                        block_bounds,
+                                        Corners::all(px(6.0)),
+                                        cached.image,
+                                        0,
+                                        false,
+                                    );
+                                    painted_rows.push(PaintedRow {
+                                        y: cursor_y,
+                                        height: draw_h + px(12.0),
+                                        text_x: text_origin_x,
+                                        doc_line_start: line_start,
+                                        seg_byte_start: 0,
+                                        seg_byte_end: 0,
+                                        live_map: None,
+                                        shaped: None,
+                                        jump_to_offset: Some(line_start),
+                                    });
+                                }
+                                cursor_y += draw_h + px(12.0);
+                                doc_line = group.end_line + 1;
+                                continue;
+                            }
+                        }
+                        // Fallback for unsupported Mermaid diagram types: render highlighted code.
+                        cursor_y = self.paint_code_line(
+                            window,
+                            cx,
+                            &mut painted_rows,
+                            bounds,
+                            gutter_width,
+                            text_origin_x,
+                            content_width,
+                            doc_line,
+                            line_start,
+                            &line_text,
+                            Some("mermaid"),
+                            cursor_y,
+                            base_lh,
+                            base_fs,
+                            &mono_font,
+                            min_y,
+                        );
+                        doc_line += 1;
+                        continue;
+                    }
+                    // Subsequent lines of a rendered SVG block are already visually consumed.
+                    doc_line += 1;
+                    continue;
                 }
             }
-            let line_spans = self
-                .highlight
-                .as_ref()
-                .and_then(|h| {
-                    if doc_line >= h.start_line && doc_line < h.start_line + h.lines.len() {
-                        Some(h.lines[doc_line - h.start_line].as_slice())
-                    } else {
-                        None
+
+            match line_kind {
+                LineKind::HorizontalRule => {
+                    if cursor_y >= min_y {
+                        paint_gutter_number(
+                            window,
+                            cx,
+                            self.show_line_numbers,
+                            doc_line,
+                            false,
+                            bounds.origin.x,
+                            gutter_width,
+                            cursor_y,
+                            base_lh,
+                            self.font_size,
+                            &mono_font,
+                            self.theme,
+                        );
+                        let rule_bounds = Bounds {
+                            origin: point(text_origin_x, cursor_y + base_lh * 0.5),
+                            size: size(content_width, px(1.0)),
+                        };
+                        window.paint_quad(fill(rule_bounds, self.theme.rule_color));
+                        painted_rows.push(PaintedRow {
+                            y: cursor_y,
+                            height: base_lh,
+                            text_x: text_origin_x,
+                            doc_line_start: line_start,
+                            seg_byte_start: 0,
+                            seg_byte_end: line_text.len(),
+                            live_map: None,
+                            shaped: None,
+                            jump_to_offset: Some(line_start),
+                        });
                     }
-                })
-                .unwrap_or(&[]);
-
-            let wrapped = wrap_byte_ranges(&line_text, max_wrap_chars);
-            let is_active_line = doc_line == caret_line;
-
-            for (row_idx, seg) in wrapped.into_iter().enumerate() {
-                if cursor_y > max_y {
-                    break;
+                    cursor_y += base_lh;
                 }
-                let seg_text = &line_text[seg.clone()];
-                let seg_byte_start = line_start + seg.start;
-                let seg_byte_end = line_start + seg.end;
+                LineKind::Heading {
+                    level,
+                    content_start,
+                } => {
+                    let (scale, extra_after, rule) = heading_metrics(level);
+                    let h_fs = px(self.font_size * scale);
+                    let h_lh = px((self.line_height * scale * 0.92).max(self.line_height + 2.0));
+                    let live_map = project_inline_line(&line_text, content_start);
 
-                if cursor_y >= min_y {
-                    // Active line background
-                    if is_active_line {
-                        let bg_bounds = Bounds {
-                            origin: point(bounds.origin.x + gutter_width + px(1.0), cursor_y),
-                            size: size(bounds.size.width - gutter_width - px(1.0), lh),
-                        };
-                        window.paint_quad(fill(bg_bounds, self.theme.active_line_bg));
+                    if cursor_y >= min_y {
+                        paint_gutter_number(
+                            window,
+                            cx,
+                            self.show_line_numbers,
+                            doc_line,
+                            false,
+                            bounds.origin.x,
+                            gutter_width,
+                            cursor_y,
+                            h_lh,
+                            self.font_size,
+                            &mono_font,
+                            self.theme,
+                        );
+                        let runs = build_live_runs(
+                            &live_map.display_text,
+                            0,
+                            &live_map.spans,
+                            &ui_font,
+                            &mono_font,
+                            self.theme,
+                            self.theme.syn_heading,
+                            true,
+                            false,
+                        );
+                        let shaped = window.text_system().shape_line(
+                            SharedString::from(live_map.display_text.clone()),
+                            h_fs,
+                            &runs,
+                            None,
+                        );
+                        paint_inline_code_bgs(
+                            window,
+                            &shaped,
+                            text_origin_x,
+                            cursor_y,
+                            h_lh,
+                            0,
+                            &live_map.spans,
+                            self.theme.inline_code_bg,
+                        );
+                        let _ = shaped.paint(
+                            point(text_origin_x, cursor_y),
+                            h_lh,
+                            TextAlign::Left,
+                            None,
+                            window,
+                            cx,
+                        );
+                        if rule {
+                            let rb = Bounds {
+                                origin: point(text_origin_x, cursor_y + h_lh + px(2.0)),
+                                size: size(content_width, px(1.0)),
+                            };
+                            window.paint_quad(fill(rb, self.theme.rule_color));
+                        }
+                        painted_rows.push(PaintedRow {
+                            y: cursor_y,
+                            height: h_lh + px(extra_after),
+                            text_x: text_origin_x,
+                            doc_line_start: line_start,
+                            seg_byte_start: 0,
+                            seg_byte_end: live_map.display_text.len(),
+                            live_map: Some(live_map),
+                            shaped: Some(shaped),
+                            jump_to_offset: None,
+                        });
                     }
-
-                    // Line number (only on first wrapped visual row of the logical line)
-                    if self.show_line_numbers && row_idx == 0 {
-                        let label = format!("{}", doc_line + 1);
-                        let color = if is_active_line {
-                            self.theme.gutter_active_fg
-                        } else {
-                            self.theme.gutter_fg
+                    cursor_y += h_lh + px(extra_after);
+                }
+                LineKind::Blockquote {
+                    depth,
+                    content_start,
+                } => {
+                    let indent = depth as f32 * 14.0;
+                    let live_map = project_inline_line(&line_text, content_start);
+                    if cursor_y >= min_y {
+                        paint_gutter_number(
+                            window,
+                            cx,
+                            self.show_line_numbers,
+                            doc_line,
+                            false,
+                            bounds.origin.x,
+                            gutter_width,
+                            cursor_y,
+                            base_lh,
+                            self.font_size,
+                            &mono_font,
+                            self.theme,
+                        );
+                        for d in 0..depth {
+                            let bar = Bounds {
+                                origin: point(text_origin_x + px(d as f32 * 14.0), cursor_y + px(2.0)),
+                                size: size(px(3.0), base_lh - px(4.0)),
+                            };
+                            window.paint_quad(fill(bar, self.theme.quote_bar));
+                        }
+                        let q_x = text_origin_x + px(indent + 4.0);
+                        let runs = build_live_runs(
+                            &live_map.display_text,
+                            0,
+                            &live_map.spans,
+                            &ui_font,
+                            &mono_font,
+                            self.theme,
+                            self.theme.syn_quote,
+                            false,
+                            true,
+                        );
+                        let shaped = window.text_system().shape_line(
+                            SharedString::from(live_map.display_text.clone()),
+                            base_fs,
+                            &runs,
+                            None,
+                        );
+                        let _ = shaped.paint(
+                            point(q_x, cursor_y),
+                            base_lh,
+                            TextAlign::Left,
+                            None,
+                            window,
+                            cx,
+                        );
+                        painted_rows.push(PaintedRow {
+                            y: cursor_y,
+                            height: base_lh,
+                            text_x: q_x,
+                            doc_line_start: line_start,
+                            seg_byte_start: 0,
+                            seg_byte_end: live_map.display_text.len(),
+                            live_map: Some(live_map),
+                            shaped: Some(shaped),
+                            jump_to_offset: None,
+                        });
+                    }
+                    cursor_y += base_lh;
+                }
+                LineKind::BulletList {
+                    indent_px,
+                    content_start,
+                } => {
+                    let live_map = project_inline_line(&line_text, content_start);
+                    if cursor_y >= min_y {
+                        paint_gutter_number(
+                            window,
+                            cx,
+                            self.show_line_numbers,
+                            doc_line,
+                            false,
+                            bounds.origin.x,
+                            gutter_width,
+                            cursor_y,
+                            base_lh,
+                            self.font_size,
+                            &mono_font,
+                            self.theme,
+                        );
+                        let dot_bounds = Bounds {
+                            origin: point(
+                                text_origin_x + px(indent_px + 4.0),
+                                cursor_y + base_lh * 0.5 - px(2.5),
+                            ),
+                            size: size(px(5.0), px(5.0)),
                         };
-                        let num_shaped = window.text_system().shape_line(
+                        window.paint_quad(fill(dot_bounds, self.theme.syn_marker));
+                        let lx = text_origin_x + px(indent_px + 18.0);
+                        let runs = build_live_runs(
+                            &live_map.display_text,
+                            0,
+                            &live_map.spans,
+                            &ui_font,
+                            &mono_font,
+                            self.theme,
+                            self.theme.fg,
+                            false,
+                            false,
+                        );
+                        let shaped = window.text_system().shape_line(
+                            SharedString::from(live_map.display_text.clone()),
+                            base_fs,
+                            &runs,
+                            None,
+                        );
+                        paint_inline_code_bgs(
+                            window,
+                            &shaped,
+                            lx,
+                            cursor_y,
+                            base_lh,
+                            0,
+                            &live_map.spans,
+                            self.theme.inline_code_bg,
+                        );
+                        let _ = shaped.paint(
+                            point(lx, cursor_y),
+                            base_lh,
+                            TextAlign::Left,
+                            None,
+                            window,
+                            cx,
+                        );
+                        painted_rows.push(PaintedRow {
+                            y: cursor_y,
+                            height: base_lh,
+                            text_x: lx,
+                            doc_line_start: line_start,
+                            seg_byte_start: 0,
+                            seg_byte_end: live_map.display_text.len(),
+                            live_map: Some(live_map),
+                            shaped: Some(shaped),
+                            jump_to_offset: None,
+                        });
+                    }
+                    cursor_y += base_lh;
+                }
+                LineKind::TaskItem {
+                    checked,
+                    indent_px,
+                    checkbox_range,
+                    content_start,
+                } => {
+                    let live_map = project_inline_line(&line_text, content_start);
+                    if cursor_y >= min_y {
+                        paint_gutter_number(
+                            window,
+                            cx,
+                            self.show_line_numbers,
+                            doc_line,
+                            false,
+                            bounds.origin.x,
+                            gutter_width,
+                            cursor_y,
+                            base_lh,
+                            self.font_size,
+                            &mono_font,
+                            self.theme,
+                        );
+                        let cb_size = px(14.0);
+                        let cb_bounds = Bounds {
+                            origin: point(
+                                text_origin_x + px(indent_px),
+                                cursor_y + (base_lh - cb_size) * 0.5,
+                            ),
+                            size: size(cb_size, cb_size),
+                        };
+                        let border_color = if checked {
+                            self.theme.checkbox_fg
+                        } else {
+                            self.theme.syn_marker
+                        };
+                        window.paint_quad(fill(cb_bounds, border_color));
+                        let inner = Bounds {
+                            origin: point(cb_bounds.origin.x + px(1.5), cb_bounds.origin.y + px(1.5)),
+                            size: size(cb_size - px(3.0), cb_size - px(3.0)),
+                        };
+                        window.paint_quad(fill(
+                            inner,
+                            if checked {
+                                self.theme.checkbox_fg
+                            } else {
+                                self.theme.window_bg
+                            },
+                        ));
+                        if checked {
+                            let mark = window.text_system().shape_line(
+                                SharedString::from("✓"),
+                                px(11.0),
+                                &[TextRun {
+                                    len: "✓".len(),
+                                    font: ui_font.clone(),
+                                    color: self.theme.window_bg,
+                                    background_color: None,
+                                    underline: None,
+                                    strikethrough: None,
+                                }],
+                                None,
+                            );
+                            let _ = mark.paint(
+                                point(cb_bounds.origin.x + px(2.5), cb_bounds.origin.y - px(2.0)),
+                                cb_size,
+                                TextAlign::Left,
+                                None,
+                                window,
+                                cx,
+                            );
+                        }
+                        checkboxes.push(CheckboxHit {
+                            bounds: cb_bounds,
+                            doc_line,
+                            checkbox_range,
+                            checked,
+                        });
+
+                        let lx = text_origin_x + px(indent_px + 22.0);
+                        let runs = build_live_runs(
+                            &live_map.display_text,
+                            0,
+                            &live_map.spans,
+                            &ui_font,
+                            &mono_font,
+                            self.theme,
+                            if checked { self.theme.fg_muted } else { self.theme.fg },
+                            false,
+                            false,
+                        );
+                        let shaped = window.text_system().shape_line(
+                            SharedString::from(live_map.display_text.clone()),
+                            base_fs,
+                            &runs,
+                            None,
+                        );
+                        let _ = shaped.paint(
+                            point(lx, cursor_y),
+                            base_lh,
+                            TextAlign::Left,
+                            None,
+                            window,
+                            cx,
+                        );
+                        painted_rows.push(PaintedRow {
+                            y: cursor_y,
+                            height: base_lh,
+                            text_x: lx,
+                            doc_line_start: line_start,
+                            seg_byte_start: 0,
+                            seg_byte_end: live_map.display_text.len(),
+                            live_map: Some(live_map),
+                            shaped: Some(shaped),
+                            jump_to_offset: None,
+                        });
+                    }
+                    cursor_y += base_lh;
+                }
+                LineKind::CodeOpen { language } => {
+                    if cursor_y >= min_y {
+                        paint_gutter_number(
+                            window,
+                            cx,
+                            self.show_line_numbers,
+                            doc_line,
+                            false,
+                            bounds.origin.x,
+                            gutter_width,
+                            cursor_y,
+                            base_lh,
+                            self.font_size,
+                            &mono_font,
+                            self.theme,
+                        );
+                        let card_bounds = Bounds {
+                            origin: point(text_origin_x - px(4.0), cursor_y + px(2.0)),
+                            size: size(content_width + px(8.0), base_lh),
+                        };
+                        window.paint_quad(fill(card_bounds, self.theme.code_bg));
+                        let label = language.unwrap_or_else(|| "code".to_owned());
+                        let shaped = window.text_system().shape_line(
                             SharedString::from(label.clone()),
-                            px(self.font_size - 1.0),
+                            px(11.5),
                             &[TextRun {
                                 len: label.len(),
-                                font: editor_font.clone(),
-                                color,
+                                font: mono_font.clone(),
+                                color: self.theme.fg_muted,
                                 background_color: None,
                                 underline: None,
                                 strikethrough: None,
                             }],
                             None,
                         );
-                        let num_x = bounds.origin.x + gutter_width - num_shaped.width - px(GUTTER_PADDING_X);
-                        let _ = num_shaped.paint(
-                            point(num_x, cursor_y),
-                            lh,
+                        let _ = shaped.paint(
+                            point(text_origin_x + px(8.0), cursor_y + px(2.0)),
+                            base_lh,
                             TextAlign::Left,
                             None,
                             window,
                             cx,
                         );
+                        painted_rows.push(PaintedRow {
+                            y: cursor_y,
+                            height: base_lh,
+                            text_x: text_origin_x,
+                            doc_line_start: line_start,
+                            seg_byte_start: 0,
+                            seg_byte_end: line_text.len(),
+                            live_map: None,
+                            shaped: None,
+                            jump_to_offset: Some(line_start),
+                        });
                     }
-
-                    // Shape line text with syntax runs
-                    let runs = build_text_runs(
-                        seg_text,
-                        seg.start,
-                        line_spans,
-                        &editor_font,
-                        self.theme,
-                    );
-                    let shaped = window.text_system().shape_line(
-                        SharedString::from(seg_text.to_owned()),
-                        fs,
-                        &runs,
-                        None,
-                    );
-
-                    // Find match highlights
-                    for (mi, mr) in self.find_matches.iter().enumerate() {
-                        if mr.end <= seg_byte_start || mr.start >= seg_byte_end {
-                            continue;
-                        }
-                        let s = mr.start.max(seg_byte_start) - seg_byte_start;
-                        let e = mr.end.min(seg_byte_end) - seg_byte_start;
-                        let x0 = text_origin_x + shaped.x_for_index(s);
-                        let x1 = text_origin_x + shaped.x_for_index(e);
-                        let color = if self.active_match == Some(mi) {
-                            self.theme.match_active_bg
-                        } else {
-                            self.theme.match_bg
+                    cursor_y += base_lh;
+                }
+                LineKind::CodeClose => {
+                    if cursor_y >= min_y {
+                        paint_gutter_number(
+                            window,
+                            cx,
+                            self.show_line_numbers,
+                            doc_line,
+                            false,
+                            bounds.origin.x,
+                            gutter_width,
+                            cursor_y,
+                            base_lh * 0.5,
+                            self.font_size,
+                            &mono_font,
+                            self.theme,
+                        );
+                        let card_bounds = Bounds {
+                            origin: point(text_origin_x - px(4.0), cursor_y),
+                            size: size(content_width + px(8.0), base_lh * 0.45),
                         };
-                        let m_bounds = Bounds {
-                            origin: point(x0, cursor_y),
-                            size: size((x1 - x0).max(px(2.0)), lh),
-                        };
-                        window.paint_quad(fill(m_bounds, color));
+                        window.paint_quad(fill(card_bounds, self.theme.code_bg));
+                        painted_rows.push(PaintedRow {
+                            y: cursor_y,
+                            height: base_lh * 0.5,
+                            text_x: text_origin_x,
+                            doc_line_start: line_start,
+                            seg_byte_start: 0,
+                            seg_byte_end: line_text.len(),
+                            live_map: None,
+                            shaped: None,
+                            jump_to_offset: Some(line_start),
+                        });
                     }
-
-                    // Selection highlight
-                    if sel_start < sel_end && sel_end >= seg_byte_start && sel_start <= seg_byte_end {
-                        let s = sel_start.max(seg_byte_start).saturating_sub(seg_byte_start);
-                        let e = sel_end.min(seg_byte_end).saturating_sub(seg_byte_start);
-                        let x0 = text_origin_x + shaped.x_for_index(s);
-                        let mut x1 = text_origin_x + shaped.x_for_index(e);
-                        // Give selected empty/newline ends a subtle visible sliver.
-                        if sel_end > seg_byte_end && e == seg_text.len() {
-                            x1 += px(char_advance * 0.5);
-                        }
-                        if x1 > x0 {
-                            let s_bounds = Bounds {
-                                origin: point(x0, cursor_y),
-                                size: size(x1 - x0, lh),
-                            };
-                            window.paint_quad(fill(s_bounds, self.theme.selection_bg));
-                        }
-                    }
-
-                    // Paint text
-                    let _ = shaped.paint(
-                        point(text_origin_x, cursor_y),
-                        lh,
-                        TextAlign::Left,
-                        None,
+                    cursor_y += base_lh * 0.5;
+                }
+                LineKind::CodeBody { language } => {
+                    cursor_y = self.paint_code_line(
                         window,
                         cx,
+                        &mut painted_rows,
+                        bounds,
+                        gutter_width,
+                        text_origin_x,
+                        content_width,
+                        doc_line,
+                        line_start,
+                        &line_text,
+                        language.as_deref(),
+                        cursor_y,
+                        base_lh,
+                        base_fs,
+                        &mono_font,
+                        min_y,
                     );
-
-                    // Paint caret
-                    let caret = self.selection.head.min(self.rope.byte_len());
-                    let caret_in_row = caret >= seg_byte_start
-                        && (caret < seg_byte_end || (caret == seg_byte_end && seg.end == line_text.len()));
-                    if self.focused && caret_in_row {
-                        let rel = caret.saturating_sub(seg_byte_start).min(seg_text.len());
-                        let cx_pos = text_origin_x + shaped.x_for_index(rel);
-                        let caret_bounds = Bounds {
-                            origin: point(cx_pos, cursor_y + px(2.0)),
-                            size: size(px(2.0), lh - px(4.0)),
-                        };
-                        window.paint_quad(fill(caret_bounds, self.theme.caret));
-                    }
-
-                    painted_rows.push(PaintedRow {
-                        y: cursor_y,
-                        height: lh,
-                        text_x: text_origin_x,
-                        byte_start: seg_byte_start,
-                        byte_end: seg_byte_end,
-                        shaped,
-                    });
                 }
+                LineKind::TableRow {
+                    group_idx,
+                    cells,
+                    is_header,
+                    is_separator,
+                } => {
+                    if is_separator {
+                        doc_line += 1;
+                        continue;
+                    }
+                    let col_widths = match &self.block_index.groups[group_idx].kind {
+                        BlockGroupKind::Table { col_widths } => col_widths.as_slice(),
+                        _ => &[],
+                    };
+                    if cursor_y >= min_y {
+                        paint_gutter_number(
+                            window,
+                            cx,
+                            self.show_line_numbers,
+                            doc_line,
+                            false,
+                            bounds.origin.x,
+                            gutter_width,
+                            cursor_y,
+                            base_lh + px(4.0),
+                            self.font_size,
+                            &mono_font,
+                            self.theme,
+                        );
+                        let row_h = base_lh + px(4.0);
+                        let total_chars: usize = col_widths.iter().sum::<usize>() + col_widths.len() * 3;
+                        let table_w = px((total_chars as f32 * char_advance + 16.0).min(f32::from(content_width)));
+                        let row_bounds = Bounds {
+                            origin: point(text_origin_x, cursor_y),
+                            size: size(table_w, row_h),
+                        };
+                        if is_header {
+                            window.paint_quad(fill(row_bounds, self.theme.table_header_bg));
+                        }
+                        let bottom_border = Bounds {
+                            origin: point(text_origin_x, cursor_y + row_h - px(1.0)),
+                            size: size(table_w, px(1.0)),
+                        };
+                        window.paint_quad(fill(bottom_border, self.theme.border));
 
-                cursor_y += lh;
+                        let mut cx_off = text_origin_x + px(8.0);
+                        for (ci, cw) in col_widths.iter().enumerate() {
+                            let cell_w = px((*cw as f32 * char_advance + 16.0).min(360.0));
+                            let raw_cell = cells.get(ci).map(String::as_str).unwrap_or("");
+                            let cell_map = project_inline_line(raw_cell, 0);
+                            let runs = build_live_runs(
+                                &cell_map.display_text,
+                                0,
+                                &cell_map.spans,
+                                &ui_font,
+                                &mono_font,
+                                self.theme,
+                                self.theme.fg,
+                                is_header,
+                                false,
+                            );
+                            let shaped = window.text_system().shape_line(
+                                SharedString::from(cell_map.display_text),
+                                px(self.font_size - 0.5),
+                                &runs,
+                                None,
+                            );
+                            let _ = shaped.paint(
+                                point(cx_off, cursor_y + px(2.0)),
+                                base_lh,
+                                TextAlign::Left,
+                                None,
+                                window,
+                                cx,
+                            );
+                            cx_off += cell_w;
+                            if ci + 1 < col_widths.len() {
+                                let vline = Bounds {
+                                    origin: point(cx_off - px(8.0), cursor_y),
+                                    size: size(px(1.0), row_h),
+                                };
+                                window.paint_quad(fill(vline, self.theme.border));
+                            }
+                        }
+                        painted_rows.push(PaintedRow {
+                            y: cursor_y,
+                            height: row_h,
+                            text_x: text_origin_x,
+                            doc_line_start: line_start,
+                            seg_byte_start: 0,
+                            seg_byte_end: line_text.len(),
+                            live_map: None,
+                            shaped: None,
+                            jump_to_offset: Some(line_start),
+                        });
+                    }
+                    cursor_y += base_lh + px(4.0);
+                }
+                LineKind::Normal | LineKind::MermaidLine { .. } | LineKind::MathLine { .. } => {
+                    // Active line (or Raw mode): lossless raw Markdown with syntax highlighting.
+                    // Inactive normal paragraph line in Live mode: hide inline markers cleanly.
+                    let use_live_inline = self.view_mode == ViewMode::Live && !line_is_active;
+                    if use_live_inline {
+                        let live_map = project_inline_line(&line_text, 0);
+                        let wrapped = wrap_byte_ranges(&live_map.display_text, max_wrap_chars);
+                        for (row_idx, seg) in wrapped.into_iter().enumerate() {
+                            if cursor_y > max_y {
+                                break;
+                            }
+                            if cursor_y >= min_y {
+                                if row_idx == 0 {
+                                    paint_gutter_number(
+                                        window,
+                                        cx,
+                                        self.show_line_numbers,
+                                        doc_line,
+                                        false,
+                                        bounds.origin.x,
+                                        gutter_width,
+                                        cursor_y,
+                                        base_lh,
+                                        self.font_size,
+                                        &mono_font,
+                                        self.theme,
+                                    );
+                                }
+                                let seg_text = &live_map.display_text[seg.clone()];
+                                let runs = build_live_runs(
+                                    seg_text,
+                                    seg.start,
+                                    &live_map.spans,
+                                    &ui_font,
+                                    &mono_font,
+                                    self.theme,
+                                    self.theme.fg,
+                                    false,
+                                    false,
+                                );
+                                let shaped = window.text_system().shape_line(
+                                    SharedString::from(seg_text.to_owned()),
+                                    base_fs,
+                                    &runs,
+                                    None,
+                                );
+                                paint_inline_code_bgs(
+                                    window,
+                                    &shaped,
+                                    text_origin_x,
+                                    cursor_y,
+                                    base_lh,
+                                    seg.start,
+                                    &live_map.spans,
+                                    self.theme.inline_code_bg,
+                                );
+                                let _ = shaped.paint(
+                                    point(text_origin_x, cursor_y),
+                                    base_lh,
+                                    TextAlign::Left,
+                                    None,
+                                    window,
+                                    cx,
+                                );
+                                painted_rows.push(PaintedRow {
+                                    y: cursor_y,
+                                    height: base_lh,
+                                    text_x: text_origin_x,
+                                    doc_line_start: line_start,
+                                    seg_byte_start: seg.start,
+                                    seg_byte_end: seg.end,
+                                    live_map: Some(live_map.clone()),
+                                    shaped: Some(shaped),
+                                    jump_to_offset: None,
+                                });
+                            }
+                            cursor_y += base_lh;
+                        }
+                    } else {
+                        let line_spans = self
+                            .highlight
+                            .as_ref()
+                            .and_then(|h| {
+                                if doc_line >= h.start_line
+                                    && doc_line < h.start_line + h.lines.len()
+                                {
+                                    Some(h.lines[doc_line - h.start_line].as_slice())
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or(&[]);
+
+                        let wrapped = wrap_byte_ranges(&line_text, max_wrap_chars);
+                        for (row_idx, seg) in wrapped.into_iter().enumerate() {
+                            if cursor_y > max_y {
+                                break;
+                            }
+                            let seg_text = &line_text[seg.clone()];
+                            let seg_byte_start = line_start + seg.start;
+                            let seg_byte_end = line_start + seg.end;
+
+                            if cursor_y >= min_y {
+                                if doc_line == caret_line {
+                                    let bg_bounds = Bounds {
+                                        origin: point(
+                                            bounds.origin.x + gutter_width + px(1.0),
+                                            cursor_y,
+                                        ),
+                                        size: size(
+                                            bounds.size.width - gutter_width - px(1.0),
+                                            base_lh,
+                                        ),
+                                    };
+                                    window.paint_quad(fill(bg_bounds, self.theme.active_line_bg));
+                                }
+
+                                if row_idx == 0 {
+                                    paint_gutter_number(
+                                        window,
+                                        cx,
+                                        self.show_line_numbers,
+                                        doc_line,
+                                        doc_line == caret_line,
+                                        bounds.origin.x,
+                                        gutter_width,
+                                        cursor_y,
+                                        base_lh,
+                                        self.font_size,
+                                        &mono_font,
+                                        self.theme,
+                                    );
+                                }
+
+                                let runs = build_raw_text_runs(
+                                    seg_text,
+                                    seg.start,
+                                    line_spans,
+                                    &mono_font,
+                                    self.theme,
+                                );
+                                let shaped = window.text_system().shape_line(
+                                    SharedString::from(seg_text.to_owned()),
+                                    base_fs,
+                                    &runs,
+                                    None,
+                                );
+
+                                // Find match highlights
+                                for (mi, mr) in self.find_matches.iter().enumerate() {
+                                    if mr.end <= seg_byte_start || mr.start >= seg_byte_end {
+                                        continue;
+                                    }
+                                    let s = mr.start.max(seg_byte_start) - seg_byte_start;
+                                    let e = mr.end.min(seg_byte_end) - seg_byte_start;
+                                    let x0 = text_origin_x + shaped.x_for_index(s);
+                                    let x1 = text_origin_x + shaped.x_for_index(e);
+                                    let color = if self.active_match == Some(mi) {
+                                        self.theme.match_active_bg
+                                    } else {
+                                        self.theme.match_bg
+                                    };
+                                    window.paint_quad(fill(
+                                        Bounds {
+                                            origin: point(x0, cursor_y),
+                                            size: size((x1 - x0).max(px(2.0)), base_lh),
+                                        },
+                                        color,
+                                    ));
+                                }
+
+                                // Selection highlight
+                                if sel_start < sel_end
+                                    && sel_end >= seg_byte_start
+                                    && sel_start <= seg_byte_end
+                                {
+                                    let s = sel_start
+                                        .max(seg_byte_start)
+                                        .saturating_sub(seg_byte_start);
+                                    let e = sel_end
+                                        .min(seg_byte_end)
+                                        .saturating_sub(seg_byte_start);
+                                    let x0 = text_origin_x + shaped.x_for_index(s);
+                                    let mut x1 = text_origin_x + shaped.x_for_index(e);
+                                    if sel_end > seg_byte_end && e == seg_text.len() {
+                                        x1 += px(char_advance * 0.5);
+                                    }
+                                    if x1 > x0 {
+                                        window.paint_quad(fill(
+                                            Bounds {
+                                                origin: point(x0, cursor_y),
+                                                size: size(x1 - x0, base_lh),
+                                            },
+                                            self.theme.selection_bg,
+                                        ));
+                                    }
+                                }
+
+                                let _ = shaped.paint(
+                                    point(text_origin_x, cursor_y),
+                                    base_lh,
+                                    TextAlign::Left,
+                                    None,
+                                    window,
+                                    cx,
+                                );
+
+                                // Caret
+                                let caret_in_row = caret >= seg_byte_start
+                                    && (caret < seg_byte_end
+                                        || (caret == seg_byte_end && seg.end == line_text.len()));
+                                if self.focused && caret_in_row {
+                                    let rel =
+                                        caret.saturating_sub(seg_byte_start).min(seg_text.len());
+                                    let cx_pos = text_origin_x + shaped.x_for_index(rel);
+                                    window.paint_quad(fill(
+                                        Bounds {
+                                            origin: point(cx_pos, cursor_y + px(2.0)),
+                                            size: size(px(2.0), base_lh - px(4.0)),
+                                        },
+                                        self.theme.caret,
+                                    ));
+                                }
+
+                                painted_rows.push(PaintedRow {
+                                    y: cursor_y,
+                                    height: base_lh,
+                                    text_x: text_origin_x,
+                                    doc_line_start: line_start,
+                                    seg_byte_start,
+                                    seg_byte_end,
+                                    live_map: None,
+                                    shaped: Some(shaped),
+                                    jump_to_offset: None,
+                                });
+                            }
+
+                            cursor_y += base_lh;
+                        }
+                    }
+                }
             }
 
-            if cursor_y > max_y {
-                break;
-            }
+            doc_line += 1;
         }
 
-        // Subtle vertical scrollbar thumb
-        let total_content_h =
-            total_lines as f32 * self.line_height + TEXT_PADDING_Y * 2.0;
+        // Vertical scrollbar thumb
+        let total_content_h = total_lines as f32 * self.line_height + TEXT_PADDING_Y * 2.0;
         let viewport_h = f32::from(bounds.size.height);
         if total_content_h > viewport_h + 1.0 {
             let ratio = (viewport_h / total_content_h).clamp(0.04, 1.0);
@@ -839,29 +1719,242 @@ impl Element for EditorCanvas {
             let max_scroll = (total_content_h - viewport_h).max(1.0);
             let progress = (self.scroll_y as f32 / max_scroll).clamp(0.0, 1.0);
             let thumb_y = bounds.origin.y + px(progress * (viewport_h - thumb_h));
-            let thumb_bounds = Bounds {
-                origin: point(bounds.origin.x + bounds.size.width - px(8.0), thumb_y),
-                size: size(px(5.0), px(thumb_h)),
-            };
-            window.paint_quad(fill(thumb_bounds, self.theme.border));
+            window.paint_quad(fill(
+                Bounds {
+                    origin: point(bounds.origin.x + bounds.size.width - px(8.0), thumb_y),
+                    size: size(px(5.0), px(thumb_h)),
+                },
+                self.theme.border,
+            ));
         }
 
         let mut cache = self.layout.borrow_mut();
         cache.rows = painted_rows;
+        cache.checkboxes = checkboxes;
         cache.last_bounds = bounds;
         cache.visible_lines = render_start..render_end;
-        cache.last_content_width = content_width;
-        cache.char_advance = px(char_advance);
     }
 }
 
-fn default_editor_font() -> Font {
+impl EditorCanvas {
+    #[allow(clippy::too_many_arguments)]
+    fn paint_code_line(
+        &self,
+        window: &mut Window,
+        cx: &mut App,
+        painted_rows: &mut Vec<PaintedRow>,
+        bounds: Bounds<Pixels>,
+        gutter_width: Pixels,
+        text_origin_x: Pixels,
+        content_width: Pixels,
+        doc_line: usize,
+        line_start: usize,
+        line_text: &str,
+        language: Option<&str>,
+        cursor_y: Pixels,
+        base_lh: Pixels,
+        base_fs: Pixels,
+        mono_font: &Font,
+        min_y: Pixels,
+    ) -> Pixels {
+        if cursor_y >= min_y {
+            paint_gutter_number(
+                window,
+                cx,
+                self.show_line_numbers,
+                doc_line,
+                false,
+                bounds.origin.x,
+                gutter_width,
+                cursor_y,
+                base_lh,
+                self.font_size,
+                mono_font,
+                self.theme,
+            );
+            let card_bounds = Bounds {
+                origin: point(text_origin_x - px(4.0), cursor_y),
+                size: size(content_width + px(8.0), base_lh),
+            };
+            window.paint_quad(fill(card_bounds, self.theme.code_bg));
+
+            let spans = highlight_code_line(language, line_text);
+            let runs = build_code_runs(line_text, &spans, mono_font, self.theme);
+            let shaped = window.text_system().shape_line(
+                SharedString::from(line_text.to_owned()),
+                px(f32::from(base_fs) - 0.5),
+                &runs,
+                None,
+            );
+            let code_x = text_origin_x + px(8.0);
+            let _ = shaped.paint(
+                point(code_x, cursor_y),
+                base_lh,
+                TextAlign::Left,
+                None,
+                window,
+                cx,
+            );
+            painted_rows.push(PaintedRow {
+                y: cursor_y,
+                height: base_lh,
+                text_x: code_x,
+                doc_line_start: line_start,
+                seg_byte_start: line_start,
+                seg_byte_end: line_start + line_text.len(),
+                live_map: None,
+                shaped: Some(shaped),
+                jump_to_offset: None,
+            });
+        }
+        cursor_y + base_lh
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_gutter_number(
+    window: &mut Window,
+    cx: &mut App,
+    show: bool,
+    doc_line: usize,
+    is_active: bool,
+    origin_x: Pixels,
+    gutter_width: Pixels,
+    y: Pixels,
+    lh: Pixels,
+    font_size: f32,
+    mono_font: &Font,
+    theme: EditorTheme,
+) {
+    if !show {
+        return;
+    }
+    let label = format!("{}", doc_line + 1);
+    let color = if is_active {
+        theme.gutter_active_fg
+    } else {
+        theme.gutter_fg
+    };
+    let num_shaped = window.text_system().shape_line(
+        SharedString::from(label.clone()),
+        px(font_size - 1.0),
+        &[TextRun {
+            len: label.len(),
+            font: mono_font.clone(),
+            color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        }],
+        None,
+    );
+    let num_x = origin_x + gutter_width - num_shaped.width - px(GUTTER_PADDING_X);
+    let _ = num_shaped.paint(point(num_x, y), lh, TextAlign::Left, None, window, cx);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_inline_code_bgs(
+    window: &mut Window,
+    shaped: &ShapedLine,
+    origin_x: Pixels,
+    y: Pixels,
+    lh: Pixels,
+    seg_start: usize,
+    spans: &[LiveSpan],
+    bg: gpui_kit::Hsla,
+) {
+    let seg_end = seg_start + shaped.len();
+    for span in spans {
+        if span.role != LiveStyleRole::Code {
+            continue;
+        }
+        if span.range.end <= seg_start || span.range.start >= seg_end {
+            continue;
+        }
+        let s = span.range.start.max(seg_start) - seg_start;
+        let e = span.range.end.min(seg_end) - seg_start;
+        let x0 = origin_x + shaped.x_for_index(s) - px(2.0);
+        let x1 = origin_x + shaped.x_for_index(e) + px(2.0);
+        window.paint_quad(fill(
+            Bounds {
+                origin: point(x0, y + px(2.0)),
+                size: size((x1 - x0).max(px(4.0)), lh - px(4.0)),
+            },
+            bg,
+        ));
+    }
+}
+
+fn heading_metrics(level: u8) -> (f32, f32, bool) {
+    match level {
+        1 => (1.75, 10.0, true),
+        2 => (1.42, 8.0, true),
+        3 => (1.22, 4.0, false),
+        4 => (1.08, 2.0, false),
+        _ => (1.0, 2.0, false),
+    }
+}
+
+fn collect_group_body(rope: &crop::Rope, group: &BlockGroup, is_mermaid: bool) -> String {
+    let mut out = String::new();
+    let start = if group.start_line == group.end_line {
+        group.start_line
+    } else {
+        group.start_line + 1
+    };
+    let end = if group.start_line == group.end_line {
+        group.end_line
+    } else {
+        group.end_line.saturating_sub(1)
+    };
+    for line_idx in start..=end.min(rope.line_len().saturating_sub(1)) {
+        let line = read_line_string(rope, line_idx);
+        let cleaned = if !is_mermaid && group.start_line == group.end_line {
+            line.trim().trim_matches('$').trim().to_owned()
+        } else {
+            line
+        };
+        out.push_str(&cleaned);
+        out.push('\n');
+    }
+    out
+}
+
+fn line_byte_start(rope: &crop::Rope, line: usize) -> usize {
+    if line < rope.line_len() {
+        rope.byte_of_line(line)
+    } else {
+        rope.byte_len()
+    }
+}
+
+fn read_line_string(rope: &crop::Rope, line: usize) -> String {
+    let mut buf = String::new();
+    if line < rope.line_len() {
+        for chunk in rope.line(line).chunks() {
+            buf.push_str(chunk);
+        }
+    }
+    buf
+}
+
+fn default_mono_font() -> Font {
     if cfg!(windows) {
         font("Consolas")
     } else if cfg!(target_os = "macos") {
         font("Menlo")
     } else {
         font("monospace")
+    }
+}
+
+fn default_ui_font() -> Font {
+    if cfg!(windows) {
+        font("Segoe UI")
+    } else if cfg!(target_os = "macos") {
+        font(".SystemUIFont")
+    } else {
+        font("sans-serif")
     }
 }
 
@@ -901,7 +1994,159 @@ fn wrap_byte_ranges(line: &str, max_chars: usize) -> Vec<Range<usize>> {
     ranges
 }
 
-fn build_text_runs(
+#[allow(clippy::too_many_arguments)]
+fn build_live_runs(
+    seg_text: &str,
+    seg_start: usize,
+    spans: &[LiveSpan],
+    base_font: &Font,
+    mono_font: &Font,
+    theme: EditorTheme,
+    base_color: gpui_kit::Hsla,
+    base_bold: bool,
+    base_italic: bool,
+) -> Vec<TextRun> {
+    if seg_text.is_empty() {
+        return Vec::new();
+    }
+    let seg_end = seg_start + seg_text.len();
+
+    let mut points = vec![0usize, seg_text.len()];
+    for span in spans {
+        if span.range.end <= seg_start || span.range.start >= seg_end {
+            continue;
+        }
+        let s = span.range.start.max(seg_start) - seg_start;
+        let e = span.range.end.min(seg_end) - seg_start;
+        if seg_text.is_char_boundary(s) {
+            points.push(s);
+        }
+        if seg_text.is_char_boundary(e) {
+            points.push(e);
+        }
+    }
+    points.sort_unstable();
+    points.dedup();
+
+    let mut runs = Vec::with_capacity(points.len().saturating_sub(1));
+    for win in points.windows(2) {
+        let s = win[0];
+        let e = win[1];
+        if s >= e {
+            continue;
+        }
+        let mid = seg_start + s;
+        let mut color = base_color;
+        let mut bold = base_bold;
+        let mut italic = base_italic;
+        let mut strike = false;
+        let mut is_code = false;
+        let mut is_link = false;
+
+        for span in spans {
+            if mid >= span.range.start && mid < span.range.end {
+                bold |= span.bold;
+                italic |= span.italic;
+                strike |= span.strike;
+                match span.role {
+                    LiveStyleRole::Code => {
+                        is_code = true;
+                        color = theme.syn_code;
+                    }
+                    LiveStyleRole::Link => {
+                        is_link = true;
+                        color = theme.syn_link;
+                    }
+                    LiveStyleRole::Math => {
+                        color = theme.syn_math;
+                    }
+                    LiveStyleRole::Marker => {
+                        color = theme.syn_marker;
+                    }
+                    LiveStyleRole::Normal => {}
+                }
+            }
+        }
+
+        let mut f = if is_code {
+            mono_font.clone()
+        } else {
+            base_font.clone()
+        };
+        if bold {
+            f.weight = FontWeight::BOLD;
+        }
+        if italic {
+            f.style = FontStyle::Italic;
+        }
+
+        runs.push(TextRun {
+            len: e - s,
+            font: f,
+            color,
+            background_color: None,
+            underline: is_link.then_some(UnderlineStyle {
+                thickness: px(1.0),
+                color: Some(theme.syn_link),
+                wavy: false,
+            }),
+            strikethrough: strike.then_some(StrikethroughStyle {
+                thickness: px(1.0),
+                color: Some(theme.fg_muted),
+            }),
+        });
+    }
+
+    runs
+}
+
+fn build_code_runs(
+    line: &str,
+    spans: &[crate::code_highlight::CodeSpan],
+    mono_font: &Font,
+    theme: EditorTheme,
+) -> Vec<TextRun> {
+    if line.is_empty() {
+        return Vec::new();
+    }
+    let mut points = vec![0usize, line.len()];
+    for span in spans {
+        if line.is_char_boundary(span.range.start) {
+            points.push(span.range.start);
+        }
+        if line.is_char_boundary(span.range.end) {
+            points.push(span.range.end);
+        }
+    }
+    points.sort_unstable();
+    points.dedup();
+
+    let mut runs = Vec::with_capacity(points.len().saturating_sub(1));
+    for win in points.windows(2) {
+        let s = win[0];
+        let e = win[1];
+        if s >= e {
+            continue;
+        }
+        let mut color = theme.fg;
+        for span in spans {
+            if s >= span.range.start && s < span.range.end {
+                color = theme.code_token_color(span.kind);
+            }
+        }
+        runs.push(TextRun {
+            len: e - s,
+            font: mono_font.clone(),
+            color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        });
+    }
+    runs
+}
+
+fn build_raw_text_runs(
     seg_text: &str,
     seg_start_in_line: usize,
     line_spans: &[LineSpan],
@@ -913,7 +2158,6 @@ fn build_text_runs(
     }
     let seg_end = seg_start_in_line + seg_text.len();
 
-    // Collect split points clamped to this visual segment.
     let mut points = vec![0usize, seg_text.len()];
     for span in line_spans {
         if span.range.end <= seg_start_in_line || span.range.start >= seg_end {
@@ -939,11 +2183,9 @@ fn build_text_runs(
             continue;
         }
         let abs_mid = seg_start_in_line + s;
-
         let mut color = theme.fg;
         let mut bold = false;
         let mut italic = false;
-        // Later / more specific spans (markers, inline styles) override broader block spans.
         for span in line_spans {
             if abs_mid >= span.range.start && abs_mid < span.range.end {
                 color = theme.token_color(span.kind);
@@ -954,7 +2196,6 @@ fn build_text_runs(
                 }
             }
         }
-
         let mut f = base_font.clone();
         if bold {
             f.weight = FontWeight::BOLD;
@@ -962,7 +2203,6 @@ fn build_text_runs(
         if italic {
             f.style = FontStyle::Italic;
         }
-
         runs.push(TextRun {
             len: e - s,
             font: f,
@@ -972,18 +2212,6 @@ fn build_text_runs(
             strikethrough: None,
         });
     }
-
-    if runs.is_empty() {
-        runs.push(TextRun {
-            len: seg_text.len(),
-            font: base_font.clone(),
-            color: theme.fg,
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        });
-    }
-
     runs
 }
 

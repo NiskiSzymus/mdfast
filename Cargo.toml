@@ -16,6 +16,9 @@ license = "MIT OR Apache-2.0"
 crop = "0.4"
 encoding_rs = "0.8"
 gpui-kit = { version = "1", default-features = false, features = ["gpui-pre", "x11"] }
+image = { version = "0.25", default-features = false }
+resvg = { version = "0.49", default-features = false }
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
 tree-sitter = "0.27"
 tree-sitter-md = "0.5"
 interprocess = "2"
