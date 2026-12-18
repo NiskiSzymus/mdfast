@@ -1,5 +1,6 @@
 pub mod code_highlight;
 pub mod editor_view;
+pub mod export_html;
 pub mod highlight;
 pub mod latex;
 pub mod live_preview;
@@ -8,7 +9,8 @@ pub mod svg_render;
 pub mod theme;
 
 pub use code_highlight::{CodeSpan, CodeTokenKind, highlight_code_line};
-pub use editor_view::{EditorBuffer, EditorCanvas};
+pub use editor_view::{EditorBuffer, EditorCanvas, OutlineEntry};
+pub use export_html::export_markdown_to_html;
 pub use highlight::{HighlightResult, HighlightWorker, LineSpan, TokenKind};
 pub use latex::{latex_to_unicode, render_math_svg};
 pub use live_preview::{

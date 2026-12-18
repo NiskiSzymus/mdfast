@@ -2,13 +2,15 @@ use std::cell::RefCell;
 use std::ops::Range;
 use std::path::Path;
 use std::rc::Rc;
+use std::time::Instant;
 
 use gpui_kit::{
     App, Bounds, Corners, Element, ElementId, Font, FontStyle, FontWeight, GlobalElementId,
     InspectorElementId, LayoutId, Pixels, Point, ShapedLine, SharedString, StrikethroughStyle,
     Style, TextAlign, TextRun, UnderlineStyle, Window, fill, font, point, px, size,
 };
-use md_core::{CoreError, Document, Selection};
+use md_core::{CoreError, Document, Selection, TextEncoding};
+use regex::RegexBuilder;
 
 use crate::code_highlight::highlight_code_line;
 use crate::highlight::{HighlightResult, LineSpan, TokenKind};
@@ -58,6 +60,14 @@ struct LayoutCache {
     visible_lines: Range<usize>,
 }
 
+/// Heading entry displayed inside the collapsible Outline sidebar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutlineEntry {
+    pub level: u8,
+    pub text: String,
+    pub line: usize,
+}
+
 /// Retained editor document state for a single open tab.
 pub struct EditorBuffer {
     pub id: u64,
@@ -69,13 +79,21 @@ pub struct EditorBuffer {
     pub font_size: f32,
     pub line_height: f32,
     pub find_query: String,
+    pub replace_query: String,
+    pub find_case_sensitive: bool,
+    pub find_regex: bool,
+    pub find_error: Option<String>,
     pub find_matches: Vec<Range<usize>>,
     pub active_match: Option<usize>,
+    pub external_change_pending: bool,
+    pub last_saved_at: Option<Instant>,
     pub highlight: Option<HighlightResult>,
     highlight_requested_version: Option<u64>,
     highlight_requested_range: Range<usize>,
     word_count_version: Option<u64>,
     cached_word_count: usize,
+    outline_version: Option<u64>,
+    cached_outline: Vec<OutlineEntry>,
     block_index: LiveBlockIndex,
     block_index_valid: bool,
     diagrams: Rc<RefCell<DiagramCache>>,
@@ -94,13 +112,21 @@ impl EditorBuffer {
             font_size: DEFAULT_FONT_SIZE,
             line_height: DEFAULT_LINE_HEIGHT,
             find_query: String::new(),
+            replace_query: String::new(),
+            find_case_sensitive: false,
+            find_regex: false,
+            find_error: None,
             find_matches: Vec::new(),
             active_match: None,
+            external_change_pending: false,
+            last_saved_at: None,
             highlight: None,
             highlight_requested_version: None,
             highlight_requested_range: 0..0,
             word_count_version: None,
             cached_word_count: 0,
+            outline_version: None,
+            cached_outline: Vec::new(),
             block_index: LiveBlockIndex::default(),
             block_index_valid: false,
             diagrams: Rc::new(RefCell::new(DiagramCache::new())),
@@ -130,7 +156,103 @@ impl EditorBuffer {
     }
 
     pub fn save_to(&mut self, target: impl AsRef<Path>) -> Result<(), CoreError> {
-        self.doc.save_to(target)
+        let res = self.doc.save_to(target);
+        if res.is_ok() {
+            self.last_saved_at = Some(Instant::now());
+            self.external_change_pending = false;
+        }
+        res
+    }
+
+    pub fn reload_from_disk(&mut self) -> Result<(), CoreError> {
+        let Some(path) = self.doc.path().map(Path::to_path_buf) else {
+            return Ok(());
+        };
+        let doc = Document::open(path)?;
+        self.doc = doc;
+        self.external_change_pending = false;
+        self.block_index_valid = false;
+        self.outline_version = None;
+        self.word_count_version = None;
+        self.highlight_requested_version = None;
+        self.refresh_find_if_active();
+        Ok(())
+    }
+
+    pub fn reload_with_encoding(&mut self, encoding: TextEncoding) -> Result<(), CoreError> {
+        let Some(path) = self.doc.path().map(Path::to_path_buf) else {
+            self.doc.set_encoding(encoding);
+            return Ok(());
+        };
+        let doc = Document::open_with_encoding(path, encoding)?;
+        self.doc = doc;
+        self.external_change_pending = false;
+        self.block_index_valid = false;
+        self.outline_version = None;
+        self.word_count_version = None;
+        self.highlight_requested_version = None;
+        self.refresh_find_if_active();
+        Ok(())
+    }
+
+    /// Returns a lazily cached heading outline skipping fenced code blocks.
+    pub fn outline_headings(&mut self) -> &[OutlineEntry] {
+        let ver = self.doc.version();
+        if self.outline_version == Some(ver) {
+            return &self.cached_outline;
+        }
+        self.cached_outline.clear();
+        let total = self.doc.line_count();
+        let mut in_fence: Option<u8> = None;
+        let mut buf = String::with_capacity(128);
+        for line_idx in 0..total {
+            buf.clear();
+            for chunk in self.doc.rope().line(line_idx).chunks() {
+                buf.push_str(chunk);
+            }
+            let t = buf.trim_start();
+            if let Some(fc) = in_fence {
+                if t.bytes().take_while(|&b| b == fc).count() >= 3 {
+                    in_fence = None;
+                }
+                continue;
+            }
+            if t.starts_with("```") {
+                in_fence = Some(b'`');
+                continue;
+            }
+            if t.starts_with("~~~") {
+                in_fence = Some(b'~');
+                continue;
+            }
+            if t.starts_with('#') {
+                let level = t.bytes().take_while(|&b| b == b'#').count();
+                if (1..=6).contains(&level) {
+                    let after = &t[level..];
+                    if after.starts_with(' ') || after.starts_with('\t') {
+                        self.cached_outline.push(OutlineEntry {
+                            level: level as u8,
+                            text: after.trim().to_owned(),
+                            line: line_idx,
+                        });
+                    }
+                }
+            }
+        }
+        self.outline_version = Some(ver);
+        &self.cached_outline
+    }
+
+    pub fn jump_to_line(&mut self, line_idx: usize) {
+        let total = self.doc.line_count().max(1);
+        let target = line_idx.min(total - 1);
+        let offset = self.doc.rope().byte_of_line(target);
+        let _ = self.doc.set_selection(Selection::collapsed(offset));
+        self.scroll_y = (target as f64 * self.line_height as f64 - 40.0).max(0.0);
+        let max_s = self.max_scroll_y();
+        if self.scroll_y > max_s {
+            self.scroll_y = max_s;
+        }
     }
 
     /// Returns a lazily cached word count computed only when document version changes.
@@ -496,8 +618,61 @@ impl EditorBuffer {
         self.jump_to_match(prev);
     }
 
+    pub fn toggle_case_sensitive(&mut self) {
+        self.find_case_sensitive = !self.find_case_sensitive;
+        self.recompute_find_matches();
+        self.active_match = (!self.find_matches.is_empty()).then_some(0);
+    }
+
+    pub fn toggle_regex(&mut self) {
+        self.find_regex = !self.find_regex;
+        self.recompute_find_matches();
+        self.active_match = (!self.find_matches.is_empty()).then_some(0);
+    }
+
+    pub fn replace_current(&mut self) -> bool {
+        let Some(idx) = self.active_match else {
+            return false;
+        };
+        let Some(range) = self.find_matches.get(idx).cloned() else {
+            return false;
+        };
+        let replacement = self.replace_query.clone();
+        if self.doc.replace_range(range.start, range.end, &replacement).is_ok() {
+            self.recompute_find_matches();
+            if self.find_matches.is_empty() {
+                self.active_match = None;
+            } else {
+                let next = idx.min(self.find_matches.len() - 1);
+                self.active_match = Some(next);
+                self.jump_to_match(next);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn replace_all(&mut self) -> usize {
+        if self.find_matches.is_empty() {
+            return 0;
+        }
+        let matches: Vec<Range<usize>> = self.find_matches.iter().rev().cloned().collect();
+        let replacement = self.replace_query.clone();
+        let count = matches.len();
+        self.doc.break_undo_group();
+        for range in matches {
+            let _ = self.doc.replace_range(range.start, range.end, &replacement);
+        }
+        self.recompute_find_matches();
+        self.active_match = None;
+        count
+    }
+
     pub fn clear_find(&mut self) {
         self.find_query.clear();
+        self.replace_query.clear();
+        self.find_error = None;
         self.find_matches.clear();
         self.active_match = None;
     }
@@ -515,16 +690,55 @@ impl EditorBuffer {
 
     fn recompute_find_matches(&mut self) {
         self.find_matches.clear();
+        self.find_error = None;
         if self.find_query.is_empty() {
             return;
         }
+
+        let text = self.doc.rope().to_string();
+
+        if self.find_regex {
+            match RegexBuilder::new(&self.find_query)
+                .case_insensitive(!self.find_case_sensitive)
+                .build()
+            {
+                Ok(re) => {
+                    for m in re.find_iter(&text) {
+                        if m.start() < m.end() {
+                            self.find_matches.push(m.start()..m.end());
+                            if self.find_matches.len() >= 10_000 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    self.find_error = Some(err.to_string());
+                }
+            }
+            return;
+        }
+
+        if self.find_case_sensitive {
+            let needle = &self.find_query;
+            let mut offset = 0usize;
+            while let Some(pos) = text[offset..].find(needle) {
+                let start = offset + pos;
+                let end = start + needle.len();
+                self.find_matches.push(start..end);
+                if self.find_matches.len() >= 10_000 {
+                    break;
+                }
+                offset = start + needle.len().max(1);
+            }
+            return;
+        }
+
         let needle = self.find_query.to_lowercase();
         let needle_bytes = needle.len();
         if needle_bytes == 0 {
             return;
         }
-
-        let text = self.doc.rope().to_string();
         let lower = text.to_lowercase();
         if lower.len() == text.len() {
             let mut offset = 0usize;
