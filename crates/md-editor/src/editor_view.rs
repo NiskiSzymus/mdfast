@@ -1243,14 +1243,7 @@ impl Element for EditorCanvas {
                             &live_map.spans,
                             self.theme.inline_code_bg,
                         );
-                        let _ = shaped.paint(
-                            point(text_origin_x, cursor_y),
-                            h_lh,
-                            TextAlign::Left,
-                            None,
-                            window,
-                            cx,
-                        );
+                        paint_shaped_line(&shaped, point(text_origin_x, cursor_y), h_lh, window, cx);
                         if rule {
                             let rb = Bounds {
                                 origin: point(text_origin_x, cursor_y + h_lh + px(2.0)),
@@ -1320,14 +1313,7 @@ impl Element for EditorCanvas {
                             &runs,
                             None,
                         );
-                        let _ = shaped.paint(
-                            point(q_x, cursor_y),
-                            base_lh,
-                            TextAlign::Left,
-                            None,
-                            window,
-                            cx,
-                        );
+                        paint_shaped_line(&shaped, point(q_x, cursor_y), base_lh, window, cx);
                         painted_rows.push(PaintedRow {
                             y: cursor_y,
                             height: base_lh,
@@ -1400,14 +1386,7 @@ impl Element for EditorCanvas {
                             &live_map.spans,
                             self.theme.inline_code_bg,
                         );
-                        let _ = shaped.paint(
-                            point(lx, cursor_y),
-                            base_lh,
-                            TextAlign::Left,
-                            None,
-                            window,
-                            cx,
-                        );
+                        paint_shaped_line(&shaped, point(lx, cursor_y), base_lh, window, cx);
                         painted_rows.push(PaintedRow {
                             y: cursor_y,
                             height: base_lh,
@@ -1520,14 +1499,7 @@ impl Element for EditorCanvas {
                             &runs,
                             None,
                         );
-                        let _ = shaped.paint(
-                            point(lx, cursor_y),
-                            base_lh,
-                            TextAlign::Left,
-                            None,
-                            window,
-                            cx,
-                        );
+                        paint_shaped_line(&shaped, point(lx, cursor_y), base_lh, window, cx);
                         painted_rows.push(PaintedRow {
                             y: cursor_y,
                             height: base_lh,
@@ -1715,20 +1687,15 @@ impl Element for EditorCanvas {
                                 is_header,
                                 false,
                             );
+                            let cell_find = self.live_find_spans(line_start, &cell_map, 0..cell_map.display_text.len());
+                            let runs = apply_find_to_runs(runs, &cell_find, self.theme);
                             let shaped = window.text_system().shape_line(
                                 SharedString::from(cell_map.display_text),
                                 px(self.font_size - 0.5),
                                 &runs,
                                 None,
                             );
-                            let _ = shaped.paint(
-                                point(cx_off, cursor_y + px(2.0)),
-                                base_lh,
-                                TextAlign::Left,
-                                None,
-                                window,
-                                cx,
-                            );
+                            paint_shaped_line(&shaped, point(cx_off, cursor_y + px(2.0)), base_lh, window, cx);
                             cx_off += cell_w;
                             if ci + 1 < col_widths.len() {
                                 let vline = Bounds {
@@ -1810,14 +1777,7 @@ impl Element for EditorCanvas {
                                     &live_map.spans,
                                     self.theme.inline_code_bg,
                                 );
-                                let _ = shaped.paint(
-                                    point(text_origin_x, cursor_y),
-                                    base_lh,
-                                    TextAlign::Left,
-                                    None,
-                                    window,
-                                    cx,
-                                );
+                                paint_shaped_line(&shaped, point(text_origin_x, cursor_y), base_lh, window, cx);
                                 painted_rows.push(PaintedRow {
                                     y: cursor_y,
                                     height: base_lh,
@@ -1931,14 +1891,7 @@ impl Element for EditorCanvas {
                                     }
                                 }
 
-                                let _ = shaped.paint(
-                                    point(text_origin_x, cursor_y),
-                                    base_lh,
-                                    TextAlign::Left,
-                                    None,
-                                    window,
-                                    cx,
-                                );
+                                paint_shaped_line(&shaped, point(text_origin_x, cursor_y), base_lh, window, cx);
 
                                 // Caret
                                 let caret_in_row = caret >= seg_byte_start
@@ -2102,14 +2055,7 @@ impl EditorCanvas {
                 None,
             );
             let code_x = text_origin_x + px(8.0);
-            let _ = shaped.paint(
-                point(code_x, cursor_y),
-                base_lh,
-                TextAlign::Left,
-                None,
-                window,
-                cx,
-            );
+            paint_shaped_line(&shaped, point(code_x, cursor_y), base_lh, window, cx);
             painted_rows.push(PaintedRow {
                 y: cursor_y,
                 height: base_lh,
@@ -2124,6 +2070,18 @@ impl EditorCanvas {
         }
         cursor_y + base_lh
     }
+}
+
+#[inline]
+fn paint_shaped_line(
+    shaped: &ShapedLine,
+    origin: Point<Pixels>,
+    lh: Pixels,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let _ = shaped.paint_background(origin, lh, TextAlign::Left, None, window, cx);
+    let _ = shaped.paint(origin, lh, TextAlign::Left, None, window, cx);
 }
 
 #[allow(clippy::too_many_arguments)]

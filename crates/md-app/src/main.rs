@@ -153,6 +153,7 @@ struct WorkspaceView {
     watcher: FileWatcher,
     ipc_server: Option<Rc<IpcServer>>,
     find_open: bool,
+    find_input_focused: bool,
     replace_open: bool,
     find_field: FindField,
     outline_open: bool,
@@ -204,6 +205,7 @@ impl WorkspaceView {
             watcher: FileWatcher::new(),
             ipc_server: ipc_server.map(Rc::new),
             find_open: false,
+            find_input_focused: false,
             replace_open: false,
             find_field: FindField::Find,
             outline_open: false,
@@ -693,11 +695,13 @@ impl WorkspaceView {
             }
             PaletteCommand::ToggleFind => {
                 self.find_open = true;
+                self.find_input_focused = true;
                 self.replace_open = false;
                 self.find_field = FindField::Find;
             }
             PaletteCommand::ToggleReplace => {
                 self.find_open = true;
+                self.find_input_focused = true;
                 self.replace_open = true;
                 self.find_field = FindField::Find;
             }
@@ -820,11 +824,12 @@ impl WorkspaceView {
             }
         }
 
-        // Route typing into the inline Find / Replace bar when open.
-        if self.find_open && !alt {
+        // Route typing into the inline Find / Replace bar only while one of its inputs is focused.
+        if self.find_open && self.find_input_focused && !alt {
             match ks.key.as_str() {
                 "escape" if !ctrl => {
                     self.find_open = false;
+                    self.find_input_focused = false;
                     self.replace_open = false;
                     self.active_tab_mut().clear_find();
                     cx.notify();
@@ -978,6 +983,7 @@ impl WorkspaceView {
             }
             "escape" if self.find_open => {
                 self.find_open = false;
+                self.find_input_focused = false;
                 self.replace_open = false;
                 self.active_tab_mut().clear_find();
                 true
@@ -1208,12 +1214,12 @@ impl Render for WorkspaceView {
                 SharedString::from(format!("{current} / {count}"))
             };
 
-            let find_border = if self.find_field == FindField::Find {
+            let find_border = if self.find_input_focused && self.find_field == FindField::Find {
                 theme.accent
             } else {
                 theme.border
             };
-            let rep_border = if self.find_field == FindField::Replace {
+            let rep_border = if self.find_input_focused && self.find_field == FindField::Replace {
                 theme.accent
             } else {
                 theme.border
@@ -1250,6 +1256,7 @@ impl Render for WorkspaceView {
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|view, _, _, cx| {
+                                        view.find_input_focused = true;
                                         view.find_field = FindField::Find;
                                         cx.notify();
                                     }),
@@ -1320,6 +1327,7 @@ impl Render for WorkspaceView {
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|view, _, _, cx| {
+                                            view.find_input_focused = true;
                                             view.find_field = FindField::Replace;
                                             cx.notify();
                                         }),
@@ -1728,16 +1736,21 @@ impl Render for WorkspaceView {
                 }
             }))
             .on_action(cx.listener(|view, _: &ToggleFind, _, cx| {
-                view.find_open = !view.find_open || view.replace_open;
-                view.replace_open = false;
-                view.find_field = FindField::Find;
-                if !view.find_open {
+                if view.find_open && !view.replace_open && view.find_input_focused {
+                    view.find_open = false;
+                    view.find_input_focused = false;
                     view.active_tab_mut().clear_find();
+                } else {
+                    view.find_open = true;
+                    view.find_input_focused = true;
+                    view.replace_open = false;
+                    view.find_field = FindField::Find;
                 }
                 cx.notify();
             }))
             .on_action(cx.listener(|view, _: &ToggleReplace, _, cx| {
                 view.find_open = true;
+                view.find_input_focused = true;
                 view.replace_open = true;
                 view.find_field = FindField::Find;
                 cx.notify();
@@ -1818,7 +1831,7 @@ impl Render for WorkspaceView {
                     if view.palette_open {
                         view.palette_query.push_str(&text);
                         view.palette_selected = 0;
-                    } else if view.find_open {
+                    } else if view.find_open && view.find_input_focused {
                         match view.find_field {
                             FindField::Find => {
                                 let mut q = view.active_tab().find_query.clone();
@@ -1879,6 +1892,7 @@ impl Render for WorkspaceView {
                                 MouseButton::Left,
                                 cx.listener(|view, event: &MouseDownEvent, window, cx| {
                                     window.focus(&view.focus_handle, cx);
+                                    view.find_input_focused = false;
                                     let toggled = view
                                         .active_tab_mut()
                                         .handle_click(event.position, event.modifiers.shift);
