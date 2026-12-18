@@ -1,0 +1,252 @@
+use std::io::{self, Read, Write};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+
+use interprocess::local_socket::{
+    GenericNamespaced, ListenerOptions, Stream, ToNsName,
+    traits::{ListenerExt as _, Stream as _},
+};
+
+const ACK: &[u8; 2] = b"OK";
+const MAX_MESSAGE_PATHS: u32 = 1_024;
+const MAX_PATH_BYTES: u32 = 64 * 1024;
+
+/// Default single-instance endpoint name derived from the current OS user.
+pub fn default_endpoint_name() -> String {
+    let user = std::env::var("USERNAME")
+        .or_else(|_| std::env::var("USER"))
+        .unwrap_or_else(|_| "default".to_owned());
+    let sanitized: String = user
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    format!("mdfast-{sanitized}.sock")
+}
+
+/// Message delivered to the primary running instance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IpcRequest {
+    Focus,
+    OpenFiles(Vec<PathBuf>),
+}
+
+/// Outcome when a secondary launch attempts to forward CLI arguments to a primary instance.
+#[derive(Debug)]
+pub enum ForwardResult {
+    /// A primary instance accepted the request; this process can exit immediately.
+    Forwarded,
+    /// No primary instance is listening on the endpoint.
+    NoPrimary,
+}
+
+/// Attempts to forward requested file paths to an already-running primary instance.
+///
+/// This runs before window/GPU initialization so warm tab opens stay under 10 ms.
+pub fn try_forward(endpoint: &str, paths: &[PathBuf]) -> ForwardResult {
+    let Ok(name) = endpoint.to_ns_name::<GenericNamespaced>() else {
+        return ForwardResult::NoPrimary;
+    };
+    let Ok(mut stream) = Stream::connect(name) else {
+        return ForwardResult::NoPrimary;
+    };
+
+    if write_request(&mut stream, paths).is_err() {
+        return ForwardResult::NoPrimary;
+    }
+
+    let mut ack = [0u8; 2];
+    if stream.read_exact(&mut ack).is_ok() && &ack == ACK {
+        ForwardResult::Forwarded
+    } else {
+        ForwardResult::NoPrimary
+    }
+}
+
+/// Background single-instance IPC server receiving requests over OS named pipes / Unix sockets.
+pub struct IpcServer {
+    endpoint: String,
+    rx: Receiver<IpcRequest>,
+    stopping: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl IpcServer {
+    /// Binds `endpoint` and spawns a lightweight listener thread.
+    pub fn bind(endpoint: impl Into<String>) -> io::Result<Self> {
+        let endpoint = endpoint.into();
+        let name = endpoint.as_str().to_ns_name::<GenericNamespaced>()?;
+        let listener = ListenerOptions::new().name(name).create_sync()?;
+
+        let (tx, rx) = mpsc::channel();
+        let stopping = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stopping);
+        let handle = thread::Builder::new()
+            .name("mdfast-ipc".to_owned())
+            .spawn(move || {
+                for conn in listener.incoming() {
+                    if stop_flag.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let Ok(mut stream) = conn else {
+                        continue;
+                    };
+                    match read_request(&mut stream) {
+                        Ok(req) => {
+                            let _ = stream.write_all(ACK);
+                            let _ = stream.flush();
+                            if tx.send(req).is_err() {
+                                break;
+                            }
+                        }
+                        Err(_) => {
+                            // Ignore malformed or shutdown probe connections.
+                        }
+                    }
+                }
+            })?;
+
+        Ok(Self {
+            endpoint,
+            rx,
+            stopping,
+            handle: Some(handle),
+        })
+    }
+
+    /// Returns the endpoint identifier this server is bound to.
+    pub fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
+    /// Returns a reference to the channel receiving forwarded requests.
+    pub fn receiver(&self) -> &Receiver<IpcRequest> {
+        &self.rx
+    }
+
+    /// Shuts down the background listener thread cleanly.
+    pub fn shutdown(mut self) {
+        self.stop_thread();
+    }
+
+    fn stop_thread(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            self.stopping.store(true, Ordering::Release);
+            // Wake the blocking `incoming()` loop by opening a short dummy connection.
+            if let Ok(name) = self.endpoint.as_str().to_ns_name::<GenericNamespaced>() {
+                let _ = Stream::connect(name);
+            }
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for IpcServer {
+    fn drop(&mut self) {
+        self.stop_thread();
+    }
+}
+
+fn write_request(writer: &mut impl Write, paths: &[PathBuf]) -> io::Result<()> {
+    let count = u32::try_from(paths.len()).unwrap_or(MAX_MESSAGE_PATHS).min(MAX_MESSAGE_PATHS);
+    writer.write_all(&count.to_le_bytes())?;
+    for path in paths.iter().take(count as usize) {
+        let raw = path.to_string_lossy();
+        let bytes = raw.as_bytes();
+        let len = u32::try_from(bytes.len()).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "IPC path exceeds u32 length")
+        })?;
+        writer.write_all(&len.to_le_bytes())?;
+        writer.write_all(bytes)?;
+    }
+    writer.flush()
+}
+
+fn read_request(reader: &mut impl Read) -> io::Result<IpcRequest> {
+    let mut count_buf = [0u8; 4];
+    reader.read_exact(&mut count_buf)?;
+    let count = u32::from_le_bytes(count_buf);
+    if count > MAX_MESSAGE_PATHS {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "IPC request exceeds maximum path count",
+        ));
+    }
+
+    if count == 0 {
+        return Ok(IpcRequest::Focus);
+    }
+
+    let mut paths = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        let mut len_buf = [0u8; 4];
+        reader.read_exact(&mut len_buf)?;
+        let len = u32::from_le_bytes(len_buf);
+        if len > MAX_PATH_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "IPC path exceeds maximum allowed length",
+            ));
+        }
+        let mut buf = vec![0u8; len as usize];
+        reader.read_exact(&mut buf)?;
+        let s = String::from_utf8(buf).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "IPC path is not valid UTF-8")
+        })?;
+        paths.push(PathBuf::from(s));
+    }
+
+    Ok(IpcRequest::OpenFiles(paths))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn unique_endpoint() -> String {
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        format!("mdfast-test-{}-{seq}.sock", std::process::id())
+    }
+
+    #[test]
+    fn forward_focus_and_files_roundtrip() {
+        let endpoint = unique_endpoint();
+        let server = IpcServer::bind(&endpoint).expect("bind IPC server");
+
+        let files = vec![
+            PathBuf::from(r"C:\notes\first.md"),
+            PathBuf::from(r"C:\notes\zażółć.md"),
+        ];
+        assert!(matches!(try_forward(&endpoint, &files), ForwardResult::Forwarded));
+        assert!(matches!(try_forward(&endpoint, &[]), ForwardResult::Forwarded));
+
+        let first = server
+            .receiver()
+            .recv_timeout(Duration::from_secs(2))
+            .expect("receive open request");
+        assert_eq!(first, IpcRequest::OpenFiles(files));
+
+        let second = server
+            .receiver()
+            .recv_timeout(Duration::from_secs(2))
+            .expect("receive focus request");
+        assert_eq!(second, IpcRequest::Focus);
+
+        server.shutdown();
+    }
+
+    #[test]
+    fn forward_without_server_returns_no_primary() {
+        let endpoint = unique_endpoint();
+        assert!(matches!(
+            try_forward(&endpoint, &[PathBuf::from("a.md")]),
+            ForwardResult::NoPrimary
+        ));
+    }
+}
