@@ -1,8 +1,14 @@
-//! GPUI editor canvas crate (Phase 1+ will house the custom viewport-culled `Element`).
+pub mod editor_view;
+pub mod highlight;
+pub mod theme;
+
+pub use editor_view::{EditorBuffer, EditorCanvas};
+pub use highlight::{HighlightResult, HighlightWorker, LineSpan, TokenKind};
+pub use theme::EditorTheme;
 
 use md_core::Document;
 
-/// Placeholder viewport geometry tracked before GPUI integration in Phase 1.
+/// Viewport geometry helper retained from Phase 0.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ViewportLines {
     pub first_line: usize,
