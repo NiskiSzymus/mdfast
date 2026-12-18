@@ -1,3 +1,7 @@
+mod session;
+mod watcher;
+
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -9,28 +13,40 @@ use gpui_kit::{
     ScrollEvent, SharedString, Styled, TaskExt, Window, WindowBounds, WindowOptions, actions, div,
     prelude::FluentBuilder, px, size,
 };
-use md_core::Document;
-use md_editor::{EditorBuffer, EditorCanvas, EditorTheme, HighlightWorker};
+use md_core::{Document, LineEnding, TextEncoding};
+use md_editor::{
+    EditorBuffer, EditorCanvas, EditorTheme, HighlightWorker, export_markdown_to_html,
+};
 use md_ipc::{ForwardResult, IpcRequest, IpcServer, default_endpoint_name, try_forward};
 
+use crate::session::{SessionState, SessionTab, clear_old_backups, load_session, save_session, write_backup};
+use crate::watcher::FileWatcher;
+
 const POLL_INTERVAL: Duration = Duration::from_millis(16);
+const BACKUP_INTERVAL: Duration = Duration::from_secs(3);
 
 actions!(
     mdfast,
     [
         NewTab,
         OpenFile,
+        OpenFolder,
         SaveFile,
         SaveFileAs,
         CloseTab,
         NextTab,
         PrevTab,
         ToggleFind,
+        ToggleReplace,
         FindNext,
         FindPrev,
         ToggleMode,
+        ToggleOutline,
+        ToggleFolderTree,
+        ToggleCommandPalette,
         ToggleWrap,
         ToggleLineNumbers,
+        ExportHtml,
         Undo,
         Redo,
         SelectAll,
@@ -40,6 +56,59 @@ actions!(
         Quit,
     ]
 );
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FindField {
+    Find,
+    Replace,
+}
+
+#[derive(Clone, Copy)]
+enum PaletteCommand {
+    NewTab,
+    OpenFile,
+    OpenFolder,
+    SaveFile,
+    SaveFileAs,
+    CloseTab,
+    ToggleMode,
+    ToggleOutline,
+    ToggleFolderTree,
+    ToggleFind,
+    ToggleReplace,
+    ToggleWrap,
+    ToggleLineNumbers,
+    ExportHtml,
+    ReopenUtf8,
+    ReopenWin1250,
+    ReopenIso88592,
+    ToggleLineEnding,
+    Quit,
+}
+
+impl PaletteCommand {
+    const ALL: &'static [(Self, &'static str, &'static str)] = &[
+        (Self::NewTab, "File: New Tab", "Ctrl+N"),
+        (Self::OpenFile, "File: Open File...", "Ctrl+O"),
+        (Self::OpenFolder, "File: Open Folder (Lazy Tree)...", "Ctrl+Shift+E"),
+        (Self::SaveFile, "File: Save", "Ctrl+S"),
+        (Self::SaveFileAs, "File: Save As...", "Ctrl+Shift+S"),
+        (Self::CloseTab, "File: Close Tab", "Ctrl+W"),
+        (Self::ExportHtml, "File: Export as HTML...", ""),
+        (Self::ReopenUtf8, "Encoding: Reopen as UTF-8", ""),
+        (Self::ReopenWin1250, "Encoding: Reopen as Windows-1250", ""),
+        (Self::ReopenIso88592, "Encoding: Reopen as ISO-8859-2", ""),
+        (Self::ToggleLineEnding, "Line Ending: Toggle CRLF / LF", ""),
+        (Self::ToggleMode, "View: Toggle Live Preview / Raw", "Ctrl+E"),
+        (Self::ToggleOutline, "View: Toggle Heading Outline", "Ctrl+Shift+O"),
+        (Self::ToggleFolderTree, "View: Toggle Folder Sidebar", "Ctrl+Shift+E"),
+        (Self::ToggleWrap, "View: Toggle Soft Wrap", "Alt+Z"),
+        (Self::ToggleLineNumbers, "View: Toggle Line Numbers", "Alt+L"),
+        (Self::ToggleFind, "Edit: Find", "Ctrl+F"),
+        (Self::ToggleReplace, "Edit: Find and Replace", "Ctrl+H"),
+        (Self::Quit, "App: Quit", "Ctrl+Q"),
+    ];
+}
 
 struct StartupArgs {
     files: Vec<PathBuf>,
@@ -68,6 +137,12 @@ fn parse_args() -> StartupArgs {
     }
 }
 
+struct FolderEntry {
+    path: PathBuf,
+    name: String,
+    is_dir: bool,
+}
+
 struct WorkspaceView {
     tabs: Vec<EditorBuffer>,
     active_tab: usize,
@@ -75,10 +150,23 @@ struct WorkspaceView {
     theme: EditorTheme,
     focus_handle: FocusHandle,
     highlighter: HighlightWorker,
+    watcher: FileWatcher,
     ipc_server: Option<Rc<IpcServer>>,
     find_open: bool,
+    replace_open: bool,
+    find_field: FindField,
+    outline_open: bool,
+    folder_open: bool,
+    folder_root: Option<PathBuf>,
+    folder_entries: Vec<FolderEntry>,
+    palette_open: bool,
+    palette_query: String,
+    palette_selected: usize,
     status_message: Option<String>,
     dragging_selection: bool,
+    last_backup_at: Instant,
+    pending_session_restore: bool,
+    persist_session: bool,
     startup_origin: Instant,
     startup_stats: bool,
     exit_after_frame1: bool,
@@ -104,6 +192,7 @@ impl WorkspaceView {
         let theme = EditorTheme::from_appearance(window.appearance());
         let focus_handle = cx.focus_handle();
         let highlighter = HighlightWorker::spawn();
+        let had_cli_files = !initial_files.is_empty();
 
         let mut view = Self {
             tabs: Vec::new(),
@@ -112,38 +201,53 @@ impl WorkspaceView {
             theme,
             focus_handle,
             highlighter,
+            watcher: FileWatcher::new(),
             ipc_server: ipc_server.map(Rc::new),
             find_open: false,
+            replace_open: false,
+            find_field: FindField::Find,
+            outline_open: false,
+            folder_open: false,
+            folder_root: None,
+            folder_entries: Vec::new(),
+            palette_open: false,
+            palette_query: String::new(),
+            palette_selected: 0,
             status_message: None,
             dragging_selection: false,
+            last_backup_at: Instant::now(),
+            pending_session_restore: !exit_after_frame1,
+            persist_session: !exit_after_frame1,
             startup_origin,
             startup_stats,
             exit_after_frame1,
             reported_frame1: false,
         };
 
-        if initial_files.is_empty() {
-            view.push_new_empty_tab();
-        } else {
+        if had_cli_files {
             for path in initial_files {
-                view.open_path(&path);
+                if path.is_dir() {
+                    view.set_folder_root(path);
+                    view.folder_open = true;
+                } else {
+                    view.open_path(&path);
+                }
             }
-            if view.tabs.is_empty() {
-                view.push_new_empty_tab();
-            }
+        }
+        if view.tabs.is_empty() {
+            view.push_new_empty_tab();
         }
 
         view.request_active_highlight();
         window.focus(&view.focus_handle, cx);
 
-        // Observe OS light/dark theme changes dynamically.
         cx.observe_window_appearance(window, |this, window, cx| {
             this.theme = EditorTheme::from_appearance(window.appearance());
             cx.notify();
         })
         .detach();
 
-        // Poll background syntax highlight results and single-instance IPC requests.
+        // Background poll loop: highlights, IPC, external file watcher, deferred session restore, and periodic scratch backups.
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(POLL_INTERVAL).await;
@@ -151,10 +255,32 @@ impl WorkspaceView {
                     this.update(cx, |view, cx| {
                         let mut changed = false;
 
+                        // Restore previous Notepad++-style session cleanly AFTER Frame 1.
+                        if view.pending_session_restore && view.reported_frame1 {
+                            view.pending_session_restore = false;
+                            if view.restore_session_tabs() {
+                                view.request_active_highlight();
+                                changed = true;
+                            }
+                        }
+
                         for res in view.highlighter.poll_latest() {
                             if let Some(tab) = view.tabs.iter_mut().find(|t| t.id == res.doc_id) {
                                 tab.apply_highlight(res);
                                 changed = true;
+                            }
+                        }
+
+                        for changed_path in view.watcher.poll_changed() {
+                            for tab in &mut view.tabs {
+                                let matches = tab.doc.path().is_some_and(|p| p == changed_path);
+                                let own_save = tab
+                                    .last_saved_at
+                                    .is_some_and(|t| t.elapsed() < Duration::from_secs(2));
+                                if matches && !own_save && !tab.external_change_pending {
+                                    tab.external_change_pending = true;
+                                    changed = true;
+                                }
                             }
                         }
 
@@ -172,17 +298,25 @@ impl WorkspaceView {
 
                         for req in incoming {
                             match req {
-                                IpcRequest::Focus => {
-                                    changed = true;
-                                }
+                                IpcRequest::Focus => changed = true,
                                 IpcRequest::OpenFiles(paths) => {
                                     for path in paths {
-                                        view.open_path(&path);
+                                        if path.is_dir() {
+                                            view.set_folder_root(path);
+                                            view.folder_open = true;
+                                        } else {
+                                            view.open_path(&path);
+                                        }
                                     }
                                     view.request_active_highlight();
                                     changed = true;
                                 }
                             }
+                        }
+
+                        if view.persist_session && view.last_backup_at.elapsed() >= BACKUP_INTERVAL {
+                            view.last_backup_at = Instant::now();
+                            view.persist_session_state();
                         }
 
                         if changed {
@@ -217,6 +351,13 @@ impl WorkspaceView {
         self.active_tab = self.tabs.len() - 1;
     }
 
+    fn is_single_untouched_empty(&self) -> bool {
+        self.tabs.len() == 1
+            && self.tabs[0].doc.path().is_none()
+            && !self.tabs[0].doc.is_dirty()
+            && self.tabs[0].doc.byte_len() == 0
+    }
+
     fn open_path(&mut self, path: &Path) {
         if let Some(existing) = self
             .tabs
@@ -230,12 +371,8 @@ impl WorkspaceView {
 
         match Document::open(path) {
             Ok(doc) => {
-                // Replace a single untouched empty tab when opening the first real file.
-                if self.tabs.len() == 1
-                    && self.tabs[0].doc.path().is_none()
-                    && !self.tabs[0].doc.is_dirty()
-                    && self.tabs[0].doc.byte_len() == 0
-                {
+                self.watcher.watch_file(path);
+                if self.is_single_untouched_empty() {
                     let id = self.next_doc_id;
                     self.next_doc_id += 1;
                     self.tabs[0] = EditorBuffer::new(id, doc);
@@ -252,6 +389,103 @@ impl WorkspaceView {
                 self.status_message = Some(format!("Open failed: {err}"));
             }
         }
+    }
+
+    fn set_folder_root(&mut self, dir: PathBuf) {
+        let mut entries = Vec::new();
+        if let Ok(read_dir) = fs::read_dir(&dir) {
+            for item in read_dir.flatten() {
+                let path = item.path();
+                let name = item.file_name().to_string_lossy().into_owned();
+                if name.starts_with('.') {
+                    continue;
+                }
+                let is_dir = path.is_dir();
+                let is_text = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|ext| {
+                        matches!(
+                            ext.to_ascii_lowercase().as_str(),
+                            "md" | "markdown" | "mdown" | "txt" | "mdx"
+                        )
+                    });
+                if is_dir || is_text {
+                    entries.push(FolderEntry { path, name, is_dir });
+                }
+            }
+        }
+        entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+        self.folder_root = Some(dir);
+        self.folder_entries = entries;
+    }
+
+    fn restore_session_tabs(&mut self) -> bool {
+        let Some(state) = load_session() else {
+            return false;
+        };
+        let keep_empty_only = !self.is_single_untouched_empty();
+        let mut restored_any = false;
+        for tab in state.tabs {
+            if let Some(backup) = tab.backup_file.as_ref().filter(|p| p.exists())
+                && let Ok(raw) = fs::read(backup)
+            {
+                let mut doc = Document::from_bytes(&raw, tab.path.clone());
+                if tab.line_ending == "CRLF" {
+                    doc.set_line_ending(LineEnding::CrLf);
+                }
+                let id = self.next_doc_id;
+                self.next_doc_id += 1;
+                if let Some(p) = &tab.path {
+                    self.watcher.watch_file(p);
+                }
+                let mut buf = EditorBuffer::new(id, doc);
+                buf.scroll_y = tab.scroll_y;
+                if !keep_empty_only && self.is_single_untouched_empty() && !restored_any {
+                    self.tabs[0] = buf;
+                } else {
+                    self.tabs.push(buf);
+                }
+                restored_any = true;
+            } else if let Some(path) = tab.path.as_ref().filter(|p| p.exists())
+                && !self.tabs.iter().any(|t| t.doc.path() == Some(path.as_path()))
+            {
+                self.open_path(path);
+                restored_any = true;
+            }
+        }
+        if !keep_empty_only && restored_any && state.active_tab < self.tabs.len() {
+            self.active_tab = state.active_tab;
+        }
+        restored_any
+    }
+
+    fn persist_session_state(&self) {
+        let mut saved_tabs = Vec::with_capacity(self.tabs.len());
+        let mut keep_backups = Vec::new();
+        for tab in &self.tabs {
+            let backup_file = if tab.doc.is_dirty() && tab.doc.byte_len() > 0 {
+                let b = write_backup(tab.id, tab.doc.path(), &tab.doc.rope().to_string());
+                if let Some(p) = &b {
+                    keep_backups.push(p.clone());
+                }
+                b
+            } else {
+                None
+            };
+            saved_tabs.push(SessionTab {
+                path: tab.doc.path().map(Path::to_path_buf),
+                backup_file,
+                dirty: tab.doc.is_dirty(),
+                line_ending: tab.doc.line_ending().label().to_owned(),
+                scroll_y: tab.scroll_y,
+            });
+        }
+        clear_old_backups(&keep_backups);
+        save_session(&SessionState {
+            active_tab: self.active_tab,
+            tabs: saved_tabs,
+        });
     }
 
     fn request_active_highlight(&mut self) {
@@ -305,6 +539,7 @@ impl WorkspaceView {
                         if let Some(tab) = view.tabs.iter_mut().find(|t| t.id == tab_id) {
                             match tab.save_to(&path) {
                                 Ok(()) => {
+                                    view.watcher.watch_file(&path);
                                     view.status_message = Some(format!("Saved {}", path.display()));
                                 }
                                 Err(err) => {
@@ -336,6 +571,44 @@ impl WorkspaceView {
         }
     }
 
+    fn export_html_dialog(&mut self, cx: &mut Context<Self>) {
+        let suggested = self
+            .active_tab()
+            .doc
+            .path()
+            .and_then(|p| p.parent())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        let stem = self
+            .active_tab()
+            .display_title()
+            .trim_end_matches(".md")
+            .trim_end_matches(".markdown")
+            .to_owned();
+        let default_name = format!("{stem}.html");
+        let title = self.active_tab().display_title();
+        let snap = self.active_tab().doc.snapshot();
+        let is_dark = self.theme.is_dark;
+        let rx = cx.prompt_for_new_path(&suggested, Some(&default_name));
+
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(path))) = rx.await {
+                let html = export_markdown_to_html(&title, &snap, is_dark);
+                let result = md_core::write_atomic(&path, html.as_bytes());
+                cx.update(|cx| {
+                    let _ = this.update(cx, |view, cx| {
+                        view.status_message = Some(match result {
+                            Ok(()) => format!("Exported {}", path.display()),
+                            Err(err) => format!("Export failed: {err}"),
+                        });
+                        cx.notify();
+                    });
+                });
+            }
+        })
+        .detach();
+    }
+
     fn open_dialog(&mut self, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
@@ -359,34 +632,169 @@ impl WorkspaceView {
         .detach();
     }
 
+    fn open_folder_dialog(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Open folder".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(dir) = paths.into_iter().next()
+            {
+                cx.update(|cx| {
+                    let _ = this.update(cx, |view, cx| {
+                        view.set_folder_root(dir);
+                        view.folder_open = true;
+                        cx.notify();
+                    });
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn filtered_palette_commands(&self) -> Vec<(PaletteCommand, &'static str, &'static str)> {
+        let q = self.palette_query.to_lowercase();
+        PaletteCommand::ALL
+            .iter()
+            .copied()
+            .filter(|(_, label, _)| q.is_empty() || label.to_lowercase().contains(&q))
+            .collect()
+    }
+
+    fn execute_palette_command(&mut self, cmd: PaletteCommand, cx: &mut Context<Self>) {
+        self.palette_open = false;
+        self.palette_query.clear();
+        self.palette_selected = 0;
+
+        match cmd {
+            PaletteCommand::NewTab => {
+                self.push_new_empty_tab();
+                self.request_active_highlight();
+            }
+            PaletteCommand::OpenFile => self.open_dialog(cx),
+            PaletteCommand::OpenFolder => self.open_folder_dialog(cx),
+            PaletteCommand::SaveFile => self.save_active(cx),
+            PaletteCommand::SaveFileAs => self.save_active_as(cx),
+            PaletteCommand::CloseTab => {
+                let idx = self.active_tab;
+                self.close_tab_at(idx);
+            }
+            PaletteCommand::ExportHtml => self.export_html_dialog(cx),
+            PaletteCommand::ToggleMode => self.active_tab_mut().toggle_view_mode(),
+            PaletteCommand::ToggleOutline => self.outline_open = !self.outline_open,
+            PaletteCommand::ToggleFolderTree => {
+                self.folder_open = !self.folder_open;
+                if self.folder_open && self.folder_root.is_none() {
+                    self.open_folder_dialog(cx);
+                }
+            }
+            PaletteCommand::ToggleFind => {
+                self.find_open = true;
+                self.replace_open = false;
+                self.find_field = FindField::Find;
+            }
+            PaletteCommand::ToggleReplace => {
+                self.find_open = true;
+                self.replace_open = true;
+                self.find_field = FindField::Find;
+            }
+            PaletteCommand::ToggleWrap => {
+                let t = self.active_tab_mut();
+                t.soft_wrap = !t.soft_wrap;
+            }
+            PaletteCommand::ToggleLineNumbers => {
+                let t = self.active_tab_mut();
+                t.show_line_numbers = !t.show_line_numbers;
+            }
+            PaletteCommand::ReopenUtf8 => {
+                let res = self.active_tab_mut().reload_with_encoding(TextEncoding::Utf8);
+                self.status_message = Some(match res {
+                    Ok(()) => "Reloaded as UTF-8".to_owned(),
+                    Err(e) => format!("Reload failed: {e}"),
+                });
+                self.request_active_highlight();
+            }
+            PaletteCommand::ReopenWin1250 => {
+                let res = self
+                    .active_tab_mut()
+                    .reload_with_encoding(TextEncoding::Windows1250);
+                self.status_message = Some(match res {
+                    Ok(()) => "Reloaded as Windows-1250".to_owned(),
+                    Err(e) => format!("Reload failed: {e}"),
+                });
+                self.request_active_highlight();
+            }
+            PaletteCommand::ReopenIso88592 => {
+                let res = self
+                    .active_tab_mut()
+                    .reload_with_encoding(TextEncoding::Iso88592);
+                self.status_message = Some(match res {
+                    Ok(()) => "Reloaded as ISO-8859-2".to_owned(),
+                    Err(e) => format!("Reload failed: {e}"),
+                });
+                self.request_active_highlight();
+            }
+            PaletteCommand::ToggleLineEnding => {
+                let tab = self.active_tab_mut();
+                let next = match tab.doc.line_ending() {
+                    LineEnding::Lf => LineEnding::CrLf,
+                    LineEnding::CrLf => LineEnding::Lf,
+                };
+                tab.doc.set_line_ending(next);
+                self.status_message = Some(format!("Line ending set to {}", next.label()));
+            }
+            PaletteCommand::Quit => {
+                if self.persist_session {
+                    self.persist_session_state();
+                }
+                cx.quit();
+            }
+        }
+        cx.notify();
+    }
+
     fn handle_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let ks = &event.keystroke;
         let ctrl = ks.modifiers.control;
         let alt = ks.modifiers.alt;
         let shift = ks.modifiers.shift;
 
-        // Route typing into the inline Find bar when open.
-        if self.find_open && !ctrl && !alt {
+        // Command Palette keyboard routing
+        if self.palette_open && !ctrl && !alt {
+            let items = self.filtered_palette_commands();
             match ks.key.as_str() {
                 "escape" => {
-                    self.find_open = false;
-                    self.active_tab_mut().clear_find();
+                    self.palette_open = false;
+                    self.palette_query.clear();
                     cx.notify();
                     return;
                 }
-                "enter" => {
-                    if shift {
-                        self.active_tab_mut().find_prev();
-                    } else {
-                        self.active_tab_mut().find_next();
+                "up" => {
+                    if !items.is_empty() {
+                        self.palette_selected = (self.palette_selected + items.len() - 1) % items.len();
                     }
                     cx.notify();
                     return;
                 }
+                "down" => {
+                    if !items.is_empty() {
+                        self.palette_selected = (self.palette_selected + 1) % items.len();
+                    }
+                    cx.notify();
+                    return;
+                }
+                "enter" => {
+                    if let Some((cmd, _, _)) = items.get(self.palette_selected).copied() {
+                        self.execute_palette_command(cmd, cx);
+                    }
+                    return;
+                }
                 "backspace" => {
-                    let mut q = self.active_tab().find_query.clone();
-                    q.pop();
-                    self.active_tab_mut().set_find_query(q);
+                    self.palette_query.pop();
+                    self.palette_selected = 0;
                     cx.notify();
                     return;
                 }
@@ -395,9 +803,80 @@ impl WorkspaceView {
                         && !text.is_empty()
                         && !text.chars().all(char::is_control)
                     {
-                        let mut q = self.active_tab().find_query.clone();
-                        q.push_str(text);
-                        self.active_tab_mut().set_find_query(q);
+                        self.palette_query.push_str(text);
+                        self.palette_selected = 0;
+                        cx.notify();
+                        return;
+                    }
+                }
+            }
+            return;
+        }
+
+        // Route typing into the inline Find / Replace bar when open.
+        if self.find_open && !ctrl && !alt {
+            match ks.key.as_str() {
+                "escape" => {
+                    self.find_open = false;
+                    self.replace_open = false;
+                    self.active_tab_mut().clear_find();
+                    cx.notify();
+                    return;
+                }
+                "tab" if self.replace_open => {
+                    self.find_field = match self.find_field {
+                        FindField::Find => FindField::Replace,
+                        FindField::Replace => FindField::Find,
+                    };
+                    cx.notify();
+                    return;
+                }
+                "enter" => {
+                    if self.find_field == FindField::Replace {
+                        if shift {
+                            let n = self.active_tab_mut().replace_all();
+                            self.status_message = Some(format!("Replaced {n} occurrences"));
+                        } else {
+                            self.active_tab_mut().replace_current();
+                        }
+                        self.request_active_highlight();
+                    } else if shift {
+                        self.active_tab_mut().find_prev();
+                    } else {
+                        self.active_tab_mut().find_next();
+                    }
+                    cx.notify();
+                    return;
+                }
+                "backspace" => {
+                    match self.find_field {
+                        FindField::Find => {
+                            let mut q = self.active_tab().find_query.clone();
+                            q.pop();
+                            self.active_tab_mut().set_find_query(q);
+                        }
+                        FindField::Replace => {
+                            self.active_tab_mut().replace_query.pop();
+                        }
+                    }
+                    cx.notify();
+                    return;
+                }
+                _ => {
+                    if let Some(text) = &ks.key_char
+                        && !text.is_empty()
+                        && !text.chars().all(char::is_control)
+                    {
+                        match self.find_field {
+                            FindField::Find => {
+                                let mut q = self.active_tab().find_query.clone();
+                                q.push_str(text);
+                                self.active_tab_mut().set_find_query(q);
+                            }
+                            FindField::Replace => {
+                                self.active_tab_mut().replace_query.push_str(text);
+                            }
+                        }
                         cx.notify();
                         return;
                     }
@@ -475,6 +954,7 @@ impl WorkspaceView {
             }
             "escape" if self.find_open => {
                 self.find_open = false;
+                self.replace_open = false;
                 self.active_tab_mut().clear_find();
                 true
             }
@@ -533,10 +1013,12 @@ impl Render for WorkspaceView {
                 })
                 .detach();
             }
+        } else if !self.reported_frame1 {
+            self.reported_frame1 = true;
         }
 
         let theme = self.theme;
-        let is_focused = true;
+        let is_focused = !self.palette_open;
         let active_idx = self.active_tab;
 
         let tab_bar = div()
@@ -630,10 +1112,70 @@ impl Render for WorkspaceView {
                     .child("+"),
             );
 
+        let external_banner = self.active_tab().external_change_pending.then(|| {
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .h(px(30.0))
+                .px(px(12.0))
+                .bg(theme.table_header_bg)
+                .border_b_1()
+                .border_color(theme.accent)
+                .text_size(px(12.0))
+                .child("File changed externally on disk.")
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .id("ext-reload")
+                                .cursor_pointer()
+                                .text_color(theme.accent)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|view, _, _, cx| {
+                                        let res = view.active_tab_mut().reload_from_disk();
+                                        view.status_message = Some(match res {
+                                            Ok(()) => "Reloaded from disk".to_owned(),
+                                            Err(e) => format!("Reload failed: {e}"),
+                                        });
+                                        view.request_active_highlight();
+                                        cx.notify();
+                                    }),
+                                )
+                                .child("Reload"),
+                        )
+                        .child(
+                            div()
+                                .id("ext-keep")
+                                .cursor_pointer()
+                                .text_color(theme.fg_muted)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|view, _, _, cx| {
+                                        view.active_tab_mut().external_change_pending = false;
+                                        cx.notify();
+                                    }),
+                                )
+                                .child("Keep local"),
+                        ),
+                )
+        });
+
         let find_bar = self.find_open.then(|| {
             let query = self.active_tab().find_query.clone();
+            let replace_q = self.active_tab().replace_query.clone();
+            let case_on = self.active_tab().find_case_sensitive;
+            let regex_on = self.active_tab().find_regex;
+            let err = self.active_tab().find_error.clone();
             let count = self.active_tab().find_matches.len();
-            let match_info = if query.is_empty() {
+            let match_info = if let Some(e) = err {
+                SharedString::from(format!("Regex error: {e}"))
+            } else if query.is_empty() {
                 SharedString::from("Type to search")
             } else if count == 0 {
                 SharedString::from("No matches")
@@ -642,39 +1184,361 @@ impl Render for WorkspaceView {
                 SharedString::from(format!("{current} / {count}"))
             };
 
+            let find_border = if self.find_field == FindField::Find {
+                theme.accent
+            } else {
+                theme.border
+            };
+            let rep_border = if self.find_field == FindField::Replace {
+                theme.accent
+            } else {
+                theme.border
+            };
+
             div()
                 .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(10.0))
-                .h(px(32.0))
+                .flex_col()
+                .gap(px(4.0))
                 .px(px(12.0))
+                .py(px(6.0))
                 .bg(theme.chrome_bg)
                 .border_b_1()
                 .border_color(theme.border)
                 .text_size(px(12.5))
-                .child(div().text_color(theme.fg_muted).child("Find:"))
                 .child(
                     div()
-                        .min_w(px(200.0))
-                        .px(px(8.0))
-                        .py(px(2.0))
-                        .bg(theme.window_bg)
-                        .border_1()
-                        .border_color(theme.accent)
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(div().w(px(52.0)).text_color(theme.fg_muted).child("Find:"))
+                        .child(
+                            div()
+                                .id("find-input")
+                                .min_w(px(200.0))
+                                .px(px(8.0))
+                                .py(px(2.0))
+                                .bg(theme.window_bg)
+                                .border_1()
+                                .border_color(find_border)
+                                .text_color(theme.fg)
+                                .cursor_text()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|view, _, _, cx| {
+                                        view.find_field = FindField::Find;
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(if query.is_empty() {
+                                    SharedString::from(" ")
+                                } else {
+                                    SharedString::from(query)
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id("toggle-case")
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .border_1()
+                                .border_color(if case_on { theme.accent } else { theme.border })
+                                .text_color(if case_on { theme.accent } else { theme.fg_muted })
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|view, _, _, cx| {
+                                        view.active_tab_mut().toggle_case_sensitive();
+                                        cx.notify();
+                                    }),
+                                )
+                                .child("Aa"),
+                        )
+                        .child(
+                            div()
+                                .id("toggle-regex")
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .border_1()
+                                .border_color(if regex_on { theme.accent } else { theme.border })
+                                .text_color(if regex_on { theme.accent } else { theme.fg_muted })
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|view, _, _, cx| {
+                                        view.active_tab_mut().toggle_regex();
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(".*"),
+                        )
+                        .child(div().text_color(theme.fg_muted).child(match_info)),
+                )
+                .when(self.replace_open, |el| {
+                    el.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(div().w(px(52.0)).text_color(theme.fg_muted).child("Replace:"))
+                            .child(
+                                div()
+                                    .id("replace-input")
+                                    .min_w(px(200.0))
+                                    .px(px(8.0))
+                                    .py(px(2.0))
+                                    .bg(theme.window_bg)
+                                    .border_1()
+                                    .border_color(rep_border)
+                                    .text_color(theme.fg)
+                                    .cursor_text()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|view, _, _, cx| {
+                                            view.find_field = FindField::Replace;
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(if replace_q.is_empty() {
+                                        SharedString::from(" ")
+                                    } else {
+                                        SharedString::from(replace_q)
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id("replace-one")
+                                    .px(px(8.0))
+                                    .py(px(2.0))
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme.tab_hover_bg))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|view, _, _, cx| {
+                                            view.active_tab_mut().replace_current();
+                                            view.request_active_highlight();
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child("Replace"),
+                            )
+                            .child(
+                                div()
+                                    .id("replace-all")
+                                    .px(px(8.0))
+                                    .py(px(2.0))
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme.tab_hover_bg))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|view, _, _, cx| {
+                                            let n = view.active_tab_mut().replace_all();
+                                            view.status_message = Some(format!("Replaced {n}"));
+                                            view.request_active_highlight();
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child("All"),
+                            ),
+                    )
+                })
+        });
+
+        let outline_sidebar = self.outline_open.then(|| {
+            let headings: Vec<(u8, String, usize)> = self
+                .active_tab_mut()
+                .outline_headings()
+                .iter()
+                .map(|h| (h.level, h.text.clone(), h.line))
+                .collect();
+
+            div()
+                .flex()
+                .flex_col()
+                .w(px(220.0))
+                .h_full()
+                .bg(theme.chrome_bg)
+                .border_r_1()
+                .border_color(theme.border)
+                .overflow_hidden()
+                .child(
+                    div()
+                        .px(px(12.0))
+                        .py(px(6.0))
+                        .text_size(px(11.0))
+                        .text_color(theme.fg_muted)
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .child("OUTLINE"),
+                )
+                .children(headings.into_iter().enumerate().map(|(i, (lvl, text, line))| {
+                    let pad_left = 10.0 + (lvl.saturating_sub(1) as f32) * 12.0;
+                    div()
+                        .id(("outline-item", i))
+                        .pl(px(pad_left))
+                        .pr(px(8.0))
+                        .py(px(4.0))
+                        .text_size(px(12.0))
+                        .text_color(if lvl <= 2 { theme.fg } else { theme.fg_muted })
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.tab_hover_bg).text_color(theme.accent))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |view, _, _, cx| {
+                                view.active_tab_mut().jump_to_line(line);
+                                view.request_active_highlight();
+                                cx.notify();
+                            }),
+                        )
+                        .child(text)
+                }))
+        });
+
+        let folder_sidebar = self.folder_open.then(|| {
+            let root_label = self
+                .folder_root
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "FILES".to_owned());
+            let entries: Vec<(PathBuf, String, bool)> = self
+                .folder_entries
+                .iter()
+                .map(|e| (e.path.clone(), e.name.clone(), e.is_dir))
+                .collect();
+
+            div()
+                .flex()
+                .flex_col()
+                .w(px(210.0))
+                .h_full()
+                .bg(theme.chrome_bg)
+                .border_r_1()
+                .border_color(theme.border)
+                .overflow_hidden()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .justify_between()
+                        .px(px(12.0))
+                        .py(px(6.0))
+                        .text_size(px(11.0))
+                        .text_color(theme.fg_muted)
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .child(root_label)
+                        .when(
+                            self.folder_root.as_ref().and_then(|p| p.parent()).is_some(),
+                            |el| {
+                                el.child(
+                                    div()
+                                        .id("folder-up")
+                                        .cursor_pointer()
+                                        .hover(|s| s.text_color(theme.fg))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|view, _, _, cx| {
+                                                if let Some(parent) = view
+                                                    .folder_root
+                                                    .as_ref()
+                                                    .and_then(|p| p.parent())
+                                                    .map(Path::to_path_buf)
+                                                {
+                                                    view.set_folder_root(parent);
+                                                    cx.notify();
+                                                }
+                                            }),
+                                        )
+                                        .child("↑"),
+                                )
+                            },
+                        ),
+                )
+                .children(entries.into_iter().enumerate().map(|(i, (path, name, is_dir))| {
+                    let display = if is_dir { format!("▸ {name}") } else { name };
+                    div()
+                        .id(("folder-entry", i))
+                        .px(px(10.0))
+                        .py(px(3.5))
+                        .text_size(px(12.0))
+                        .text_color(if is_dir { theme.fg_muted } else { theme.fg })
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.tab_hover_bg))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |view, _, _, cx| {
+                                if is_dir {
+                                    view.set_folder_root(path.clone());
+                                } else {
+                                    view.open_path(&path);
+                                    view.request_active_highlight();
+                                }
+                                cx.notify();
+                            }),
+                        )
+                        .child(display)
+                }))
+        });
+
+        let palette_overlay = self.palette_open.then(|| {
+            let items = self.filtered_palette_commands();
+            let selected = self.palette_selected.min(items.len().saturating_sub(1));
+            let q = self.palette_query.clone();
+
+            div()
+                .flex()
+                .flex_col()
+                .w_full()
+                .bg(theme.chrome_bg)
+                .border_b_1()
+                .border_color(theme.accent)
+                .child(
+                    div()
+                        .px(px(14.0))
+                        .py(px(8.0))
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .text_size(px(13.0))
                         .text_color(theme.fg)
-                        .child(if query.is_empty() {
-                            SharedString::from(" ")
+                        .child(if q.is_empty() {
+                            SharedString::from("Command Palette — type to filter...")
                         } else {
-                            SharedString::from(query)
+                            SharedString::from(format!("> {q}"))
                         }),
                 )
-                .child(div().text_color(theme.fg_muted).child(match_info))
-                .child(
+                .children(items.into_iter().take(10).enumerate().map(|(i, (cmd, label, shortcut))| {
+                    let is_sel = i == selected;
                     div()
-                        .text_color(theme.fg_muted)
-                        .child("Enter / Shift+Enter · Esc"),
-                )
+                        .id(("cmd", i))
+                        .flex()
+                        .flex_row()
+                        .justify_between()
+                        .px(px(14.0))
+                        .py(px(5.0))
+                        .text_size(px(12.5))
+                        .bg(if is_sel {
+                            theme.tab_hover_bg
+                        } else {
+                            theme.chrome_bg
+                        })
+                        .text_color(if is_sel { theme.accent } else { theme.fg })
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.tab_hover_bg))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |view, _, _, cx| {
+                                view.execute_palette_command(cmd, cx);
+                            }),
+                        )
+                        .child(label)
+                        .child(div().text_color(theme.fg_muted).child(shortcut))
+                }))
         });
 
         let (ln, col) = self.active_tab().cursor_line_col();
@@ -727,6 +1591,22 @@ impl Render for WorkspaceView {
                     .flex()
                     .flex_row()
                     .gap(px(14.0))
+                    .child(
+                        div()
+                            .id("open-palette")
+                            .cursor_pointer()
+                            .hover(|s| s.text_color(theme.fg))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|view, _, _, cx| {
+                                    view.palette_open = !view.palette_open;
+                                    view.palette_query.clear();
+                                    view.palette_selected = 0;
+                                    cx.notify();
+                                }),
+                            )
+                            .child("Commands"),
+                    )
                     .child(
                         div()
                             .id("toggle-wrap")
@@ -795,6 +1675,9 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(|view, _: &OpenFile, _, cx| {
                 view.open_dialog(cx);
             }))
+            .on_action(cx.listener(|view, _: &OpenFolder, _, cx| {
+                view.open_folder_dialog(cx);
+            }))
             .on_action(cx.listener(|view, _: &SaveFile, _, cx| {
                 view.save_active(cx);
             }))
@@ -821,10 +1704,18 @@ impl Render for WorkspaceView {
                 }
             }))
             .on_action(cx.listener(|view, _: &ToggleFind, _, cx| {
-                view.find_open = !view.find_open;
+                view.find_open = !view.find_open || view.replace_open;
+                view.replace_open = false;
+                view.find_field = FindField::Find;
                 if !view.find_open {
                     view.active_tab_mut().clear_find();
                 }
+                cx.notify();
+            }))
+            .on_action(cx.listener(|view, _: &ToggleReplace, _, cx| {
+                view.find_open = true;
+                view.replace_open = true;
+                view.find_field = FindField::Find;
                 cx.notify();
             }))
             .on_action(cx.listener(|view, _: &FindNext, _, cx| {
@@ -839,6 +1730,23 @@ impl Render for WorkspaceView {
                 view.active_tab_mut().toggle_view_mode();
                 cx.notify();
             }))
+            .on_action(cx.listener(|view, _: &ToggleOutline, _, cx| {
+                view.outline_open = !view.outline_open;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|view, _: &ToggleFolderTree, _, cx| {
+                view.folder_open = !view.folder_open;
+                if view.folder_open && view.folder_root.is_none() {
+                    view.open_folder_dialog(cx);
+                }
+                cx.notify();
+            }))
+            .on_action(cx.listener(|view, _: &ToggleCommandPalette, _, cx| {
+                view.palette_open = !view.palette_open;
+                view.palette_query.clear();
+                view.palette_selected = 0;
+                cx.notify();
+            }))
             .on_action(cx.listener(|view, _: &ToggleWrap, _, cx| {
                 let tab = view.active_tab_mut();
                 tab.soft_wrap = !tab.soft_wrap;
@@ -848,6 +1756,9 @@ impl Render for WorkspaceView {
                 let tab = view.active_tab_mut();
                 tab.show_line_numbers = !tab.show_line_numbers;
                 cx.notify();
+            }))
+            .on_action(cx.listener(|view, _: &ExportHtml, _, cx| {
+                view.export_html_dialog(cx);
             }))
             .on_action(cx.listener(|view, _: &Undo, _, cx| {
                 view.active_tab_mut().undo();
@@ -880,10 +1791,20 @@ impl Render for WorkspaceView {
                 if let Some(item) = cx.read_from_clipboard()
                     && let Some(text) = item.text()
                 {
-                    if view.find_open {
-                        let mut q = view.active_tab().find_query.clone();
-                        q.push_str(&text);
-                        view.active_tab_mut().set_find_query(q);
+                    if view.palette_open {
+                        view.palette_query.push_str(&text);
+                        view.palette_selected = 0;
+                    } else if view.find_open {
+                        match view.find_field {
+                            FindField::Find => {
+                                let mut q = view.active_tab().find_query.clone();
+                                q.push_str(&text);
+                                view.active_tab_mut().set_find_query(q);
+                            }
+                            FindField::Replace => {
+                                view.active_tab_mut().replace_query.push_str(&text);
+                            }
+                        }
                     } else {
                         view.active_tab_mut().insert_text(&text);
                         view.request_active_highlight();
@@ -891,59 +1812,79 @@ impl Render for WorkspaceView {
                     cx.notify();
                 }
             }))
-            .on_action(cx.listener(|_, _: &Quit, _, cx| {
+            .on_action(cx.listener(|view, _: &Quit, _, cx| {
+                if view.persist_session {
+                    view.persist_session_state();
+                }
                 cx.quit();
             }))
             .on_key_down(cx.listener(Self::handle_key_down))
             .on_drop(cx.listener(|view, paths: &ExternalPaths, _, cx| {
                 for path in paths.paths() {
-                    view.open_path(path);
+                    if path.is_dir() {
+                        view.set_folder_root(path.clone());
+                        view.folder_open = true;
+                    } else {
+                        view.open_path(path);
+                    }
                 }
                 view.request_active_highlight();
                 cx.notify();
             }))
             .child(tab_bar)
+            .when_some(palette_overlay, |el, p| el.child(p))
+            .when_some(external_banner, |el, b| el.child(b))
             .when_some(find_bar, |el, bar| el.child(bar))
             .child(
                 div()
-                    .id("editor-surface")
+                    .flex()
+                    .flex_row()
                     .flex_1()
                     .w_full()
                     .overflow_hidden()
-                    .cursor_text()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|view, event: &MouseDownEvent, window, cx| {
-                            window.focus(&view.focus_handle, cx);
-                            let toggled = view
-                                .active_tab_mut()
-                                .handle_click(event.position, event.modifiers.shift);
-                            if toggled {
-                                view.dragging_selection = false;
-                                view.request_active_highlight();
-                            } else {
-                                view.dragging_selection = true;
-                            }
-                            cx.notify();
-                        }),
-                    )
-                    .on_mouse_move(cx.listener(|view, event: &MouseMoveEvent, _, cx| {
-                        if view.dragging_selection {
-                            view.active_tab_mut()
-                                .set_caret_from_point(event.position, true);
-                            cx.notify();
-                        }
-                    }))
-                    .on_mouse_up(
-                        MouseButton::Left,
-                        cx.listener(|view, _: &MouseUpEvent, _, _| {
-                            view.dragging_selection = false;
-                        }),
-                    )
-                    .on_scroll(cx.listener(|view, event: &ScrollEvent, _, cx| {
-                        view.handle_scroll(event, cx);
-                    }))
-                    .child(canvas),
+                    .when_some(folder_sidebar, |el, sb| el.child(sb))
+                    .when_some(outline_sidebar, |el, sb| el.child(sb))
+                    .child(
+                        div()
+                            .id("editor-surface")
+                            .flex_1()
+                            .h_full()
+                            .overflow_hidden()
+                            .cursor_text()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|view, event: &MouseDownEvent, window, cx| {
+                                    window.focus(&view.focus_handle, cx);
+                                    let toggled = view
+                                        .active_tab_mut()
+                                        .handle_click(event.position, event.modifiers.shift);
+                                    if toggled {
+                                        view.dragging_selection = false;
+                                        view.request_active_highlight();
+                                    } else {
+                                        view.dragging_selection = true;
+                                    }
+                                    cx.notify();
+                                }),
+                            )
+                            .on_mouse_move(cx.listener(|view, event: &MouseMoveEvent, _, cx| {
+                                if view.dragging_selection {
+                                    view.active_tab_mut()
+                                        .set_caret_from_point(event.position, true);
+                                    cx.notify();
+                                }
+                            }))
+                            .on_mouse_up(
+                                MouseButton::Left,
+                                cx.listener(|view, _: &MouseUpEvent, _, _| {
+                                    view.dragging_selection = false;
+                                }),
+                            )
+                            .on_scroll(cx.listener(|view, event: &ScrollEvent, _, cx| {
+                                view.handle_scroll(event, cx);
+                            }))
+                            .child(canvas),
+                    ),
             )
             .child(status_bar)
     }
@@ -953,12 +1894,16 @@ fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("ctrl-n", NewTab, Some("Editor")),
         KeyBinding::new("ctrl-o", OpenFile, Some("Editor")),
+        KeyBinding::new("ctrl-shift-e", ToggleFolderTree, Some("Editor")),
+        KeyBinding::new("ctrl-shift-o", ToggleOutline, Some("Editor")),
+        KeyBinding::new("ctrl-shift-p", ToggleCommandPalette, Some("Editor")),
         KeyBinding::new("ctrl-s", SaveFile, Some("Editor")),
         KeyBinding::new("ctrl-shift-s", SaveFileAs, Some("Editor")),
         KeyBinding::new("ctrl-w", CloseTab, Some("Editor")),
         KeyBinding::new("ctrl-tab", NextTab, Some("Editor")),
         KeyBinding::new("ctrl-shift-tab", PrevTab, Some("Editor")),
         KeyBinding::new("ctrl-f", ToggleFind, Some("Editor")),
+        KeyBinding::new("ctrl-h", ToggleReplace, Some("Editor")),
         KeyBinding::new("f3", FindNext, Some("Editor")),
         KeyBinding::new("shift-f3", FindPrev, Some("Editor")),
         KeyBinding::new("ctrl-e", ToggleMode, Some("Editor")),
@@ -980,7 +1925,6 @@ fn main() {
     let args = parse_args();
     let endpoint = default_endpoint_name();
 
-    // Pre-window fast path: forward CLI args to an existing instance before touching the GPU.
     if !args.exit_after_frame1
         && matches!(try_forward(&endpoint, &args.files), ForwardResult::Forwarded)
     {
@@ -1008,7 +1952,7 @@ fn main() {
         }
 
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::centered(None, size(px(1100.0), px(720.0)), cx)),
+            window_bounds: Some(WindowBounds::centered(None, size(px(1140.0), px(740.0)), cx)),
             ..WindowOptions::default()
         };
 
