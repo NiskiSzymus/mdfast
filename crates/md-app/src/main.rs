@@ -763,42 +763,46 @@ impl WorkspaceView {
         let shift = ks.modifiers.shift;
 
         // Command Palette keyboard routing
-        if self.palette_open && !ctrl && !alt {
+        if self.palette_open && !alt {
             let items = self.filtered_palette_commands();
             match ks.key.as_str() {
-                "escape" => {
+                "escape" if !ctrl => {
                     self.palette_open = false;
                     self.palette_query.clear();
                     cx.notify();
                     return;
                 }
-                "up" => {
+                "up" if !ctrl => {
                     if !items.is_empty() {
                         self.palette_selected = (self.palette_selected + items.len() - 1) % items.len();
                     }
                     cx.notify();
                     return;
                 }
-                "down" => {
+                "down" if !ctrl => {
                     if !items.is_empty() {
                         self.palette_selected = (self.palette_selected + 1) % items.len();
                     }
                     cx.notify();
                     return;
                 }
-                "enter" => {
+                "enter" if !ctrl => {
                     if let Some((cmd, _, _)) = items.get(self.palette_selected).copied() {
                         self.execute_palette_command(cmd, cx);
                     }
                     return;
                 }
                 "backspace" => {
-                    self.palette_query.pop();
+                    if ctrl {
+                        pop_last_word(&mut self.palette_query);
+                    } else {
+                        self.palette_query.pop();
+                    }
                     self.palette_selected = 0;
                     cx.notify();
                     return;
                 }
-                _ => {
+                _ if !ctrl => {
                     if let Some(text) = &ks.key_char
                         && !text.is_empty()
                         && !text.chars().all(char::is_control)
@@ -809,21 +813,24 @@ impl WorkspaceView {
                         return;
                     }
                 }
+                _ => {}
             }
-            return;
+            if !ctrl {
+                return;
+            }
         }
 
         // Route typing into the inline Find / Replace bar when open.
-        if self.find_open && !ctrl && !alt {
+        if self.find_open && !alt {
             match ks.key.as_str() {
-                "escape" => {
+                "escape" if !ctrl => {
                     self.find_open = false;
                     self.replace_open = false;
                     self.active_tab_mut().clear_find();
                     cx.notify();
                     return;
                 }
-                "tab" if self.replace_open => {
+                "tab" if !ctrl && self.replace_open => {
                     self.find_field = match self.find_field {
                         FindField::Find => FindField::Replace,
                         FindField::Replace => FindField::Find,
@@ -831,7 +838,7 @@ impl WorkspaceView {
                     cx.notify();
                     return;
                 }
-                "enter" => {
+                "enter" if !ctrl => {
                     if self.find_field == FindField::Replace {
                         if shift {
                             let n = self.active_tab_mut().replace_all();
@@ -852,17 +859,25 @@ impl WorkspaceView {
                     match self.find_field {
                         FindField::Find => {
                             let mut q = self.active_tab().find_query.clone();
-                            q.pop();
+                            if ctrl {
+                                pop_last_word(&mut q);
+                            } else {
+                                q.pop();
+                            }
                             self.active_tab_mut().set_find_query(q);
                         }
                         FindField::Replace => {
-                            self.active_tab_mut().replace_query.pop();
+                            if ctrl {
+                                pop_last_word(&mut self.active_tab_mut().replace_query);
+                            } else {
+                                self.active_tab_mut().replace_query.pop();
+                            }
                         }
                     }
                     cx.notify();
                     return;
                 }
-                _ => {
+                _ if !ctrl => {
                     if let Some(text) = &ks.key_char
                         && !text.is_empty()
                         && !text.chars().all(char::is_control)
@@ -881,6 +896,7 @@ impl WorkspaceView {
                         return;
                     }
                 }
+                _ => {}
             }
         }
 
@@ -936,12 +952,20 @@ impl WorkspaceView {
                 self.active_tab_mut().move_vertical(page, shift);
                 true
             }
-            "backspace" if !ctrl && !alt => {
-                self.active_tab_mut().backspace();
+            "backspace" if !alt => {
+                if ctrl {
+                    self.active_tab_mut().delete_word_backward();
+                } else {
+                    self.active_tab_mut().backspace();
+                }
                 true
             }
-            "delete" if !ctrl && !alt => {
-                self.active_tab_mut().delete_forward();
+            "delete" if !alt => {
+                if ctrl {
+                    self.active_tab_mut().delete_word_forward();
+                } else {
+                    self.active_tab_mut().delete_forward();
+                }
                 true
             }
             "enter" if !ctrl && !alt => {
@@ -1887,6 +1911,24 @@ impl Render for WorkspaceView {
                     ),
             )
             .child(status_bar)
+    }
+}
+
+fn pop_last_word(s: &mut String) {
+    let trimmed_end = s.trim_end().len();
+    s.truncate(trimmed_end);
+    if let Some((idx, ch)) = s.char_indices().rev().find(|&(_, c)| {
+        let is_word = c.is_alphanumeric() || c == '_';
+        !is_word
+    }) {
+        let end = idx + ch.len_utf8();
+        if end < s.len() {
+            s.truncate(end);
+        } else {
+            s.truncate(idx);
+        }
+    } else {
+        s.clear();
     }
 }
 

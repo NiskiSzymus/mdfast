@@ -354,6 +354,32 @@ impl EditorBuffer {
         self.ensure_caret_visible();
     }
 
+    pub fn delete_word_backward(&mut self) {
+        let sel = self.doc.selection();
+        if !sel.is_collapsed() {
+            let (s, e) = sel.range();
+            let _ = self.doc.replace_range(s, e, "");
+        } else if sel.head > 0 {
+            let prev = prev_word_boundary(self.doc.rope(), sel.head);
+            let _ = self.doc.replace_range(prev, sel.head, "");
+        }
+        self.refresh_find_if_active();
+        self.ensure_caret_visible();
+    }
+
+    pub fn delete_word_forward(&mut self) {
+        let sel = self.doc.selection();
+        if !sel.is_collapsed() {
+            let (s, e) = sel.range();
+            let _ = self.doc.replace_range(s, e, "");
+        } else if sel.head < self.doc.byte_len() {
+            let next = next_word_boundary(self.doc.rope(), sel.head);
+            let _ = self.doc.replace_range(sel.head, next, "");
+        }
+        self.refresh_find_if_active();
+        self.ensure_caret_visible();
+    }
+
     pub fn undo(&mut self) {
         self.doc.undo();
         self.refresh_find_if_active();
@@ -2514,4 +2540,24 @@ fn next_word_boundary(rope: &crop::Rope, offset: usize) -> usize {
         }
     }
     win_end
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deletes_words_backward_and_forward_with_polish_utf8() {
+        let mut buf = EditorBuffer::new(1, Document::from_str_preserving("zażółć gęślą jaźń"));
+        buf.move_doc_end(false);
+        buf.delete_word_backward();
+        assert_eq!(buf.doc.rope().to_string(), "zażółć gęślą ");
+
+        buf.delete_word_backward();
+        assert_eq!(buf.doc.rope().to_string(), "zażółć ");
+
+        buf.move_doc_start(false);
+        buf.delete_word_forward();
+        assert_eq!(buf.doc.rope().to_string(), " ");
+    }
 }
