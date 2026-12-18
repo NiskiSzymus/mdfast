@@ -28,6 +28,7 @@ actions!(
         ToggleFind,
         FindNext,
         FindPrev,
+        ToggleMode,
         ToggleWrap,
         ToggleLineNumbers,
         Undo,
@@ -693,6 +694,7 @@ impl Render for WorkspaceView {
         } else {
             "Lines: Off"
         };
+        let mode_label = self.active_tab().view_mode.label();
         let words = self.active_tab_mut().word_count();
         let status_msg = self.status_message.clone();
 
@@ -757,10 +759,24 @@ impl Render for WorkspaceView {
                     )
                     .child(enc_label)
                     .child(eol)
-                    .child("Raw"),
+                    .child(
+                        div()
+                            .id("toggle-mode")
+                            .cursor_pointer()
+                            .text_color(theme.accent)
+                            .hover(|s| s.text_color(theme.fg))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|view, _, _, cx| {
+                                    view.active_tab_mut().toggle_view_mode();
+                                    cx.notify();
+                                }),
+                            )
+                            .child(mode_label),
+                    ),
             );
 
-        let canvas = EditorCanvas::from_buffer(self.active_tab(), theme, is_focused);
+        let canvas = EditorCanvas::from_buffer(self.active_tab_mut(), theme, is_focused);
 
         div()
             .id("mdfast-root")
@@ -817,6 +833,10 @@ impl Render for WorkspaceView {
             }))
             .on_action(cx.listener(|view, _: &FindPrev, _, cx| {
                 view.active_tab_mut().find_prev();
+                cx.notify();
+            }))
+            .on_action(cx.listener(|view, _: &ToggleMode, _, cx| {
+                view.active_tab_mut().toggle_view_mode();
                 cx.notify();
             }))
             .on_action(cx.listener(|view, _: &ToggleWrap, _, cx| {
@@ -895,9 +915,15 @@ impl Render for WorkspaceView {
                         MouseButton::Left,
                         cx.listener(|view, event: &MouseDownEvent, window, cx| {
                             window.focus(&view.focus_handle, cx);
-                            view.dragging_selection = true;
-                            view.active_tab_mut()
-                                .set_caret_from_point(event.position, event.modifiers.shift);
+                            let toggled = view
+                                .active_tab_mut()
+                                .handle_click(event.position, event.modifiers.shift);
+                            if toggled {
+                                view.dragging_selection = false;
+                                view.request_active_highlight();
+                            } else {
+                                view.dragging_selection = true;
+                            }
                             cx.notify();
                         }),
                     )
@@ -935,6 +961,7 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-f", ToggleFind, Some("Editor")),
         KeyBinding::new("f3", FindNext, Some("Editor")),
         KeyBinding::new("shift-f3", FindPrev, Some("Editor")),
+        KeyBinding::new("ctrl-e", ToggleMode, Some("Editor")),
         KeyBinding::new("alt-z", ToggleWrap, Some("Editor")),
         KeyBinding::new("alt-l", ToggleLineNumbers, Some("Editor")),
         KeyBinding::new("ctrl-z", Undo, Some("Editor")),
