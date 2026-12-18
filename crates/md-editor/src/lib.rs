@@ -1,9 +1,22 @@
+pub mod code_highlight;
 pub mod editor_view;
 pub mod highlight;
+pub mod latex;
+pub mod live_preview;
+pub mod mermaid;
+pub mod svg_render;
 pub mod theme;
 
+pub use code_highlight::{CodeSpan, CodeTokenKind, highlight_code_line};
 pub use editor_view::{EditorBuffer, EditorCanvas};
 pub use highlight::{HighlightResult, HighlightWorker, LineSpan, TokenKind};
+pub use latex::{latex_to_unicode, render_math_svg};
+pub use live_preview::{
+    BlockGroup, BlockGroupKind, LineKind, LiveBlockIndex, LiveLineMap, LiveSpan, LiveStyleRole,
+    ViewMode, classify_line, project_inline_line,
+};
+pub use mermaid::render_mermaid_svg;
+pub use svg_render::{CachedSvg, DiagramCache, hash_diagram};
 pub use theme::EditorTheme;
 
 use md_core::Document;

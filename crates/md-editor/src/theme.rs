@@ -1,6 +1,9 @@
 use gpui_kit::{Hsla, WindowAppearance, rgba};
 
-/// Color palette for chrome and Markdown syntax tokens, adapted from OS appearance.
+use crate::code_highlight::CodeTokenKind;
+use crate::highlight::TokenKind;
+
+/// Color palette for chrome, Markdown syntax, Live Preview cards, and code blocks.
 #[derive(Debug, Clone, Copy)]
 pub struct EditorTheme {
     pub is_dark: bool,
@@ -19,6 +22,13 @@ pub struct EditorTheme {
     pub match_active_bg: Hsla,
     pub caret: Hsla,
     pub accent: Hsla,
+    // Live Preview chrome
+    pub code_bg: Hsla,
+    pub inline_code_bg: Hsla,
+    pub table_header_bg: Hsla,
+    pub quote_bar: Hsla,
+    pub checkbox_fg: Hsla,
+    pub rule_color: Hsla,
     // Markdown syntax roles
     pub syn_heading: Hsla,
     pub syn_marker: Hsla,
@@ -28,6 +38,16 @@ pub struct EditorTheme {
     pub syn_quote: Hsla,
     pub syn_fence: Hsla,
     pub syn_math: Hsla,
+    // Fenced code syntax roles
+    pub code_keyword: Hsla,
+    pub code_string: Hsla,
+    pub code_comment: Hsla,
+    pub code_number: Hsla,
+    pub code_type: Hsla,
+    pub code_func: Hsla,
+    pub diff_add: Hsla,
+    pub diff_remove: Hsla,
+    pub diff_header: Hsla,
 }
 
 impl EditorTheme {
@@ -56,6 +76,12 @@ impl EditorTheme {
             match_active_bg: rgba(0xd29922aa).into(),
             caret: rgba(0xe6edf3ff).into(),
             accent: rgba(0x58a6ffff).into(),
+            code_bg: rgba(0x1d2026ff).into(),
+            inline_code_bg: rgba(0x272c35ff).into(),
+            table_header_bg: rgba(0x22262eff).into(),
+            quote_bar: rgba(0x4b5563ff).into(),
+            checkbox_fg: rgba(0x58a6ffff).into(),
+            rule_color: rgba(0x30363dff).into(),
             syn_heading: rgba(0x79c0ffff).into(),
             syn_marker: rgba(0x6e7681ff).into(),
             syn_emphasis: rgba(0xffa657ff).into(),
@@ -64,6 +90,15 @@ impl EditorTheme {
             syn_quote: rgba(0x8b949eff).into(),
             syn_fence: rgba(0xd2a8ffff).into(),
             syn_math: rgba(0xf2cc60ff).into(),
+            code_keyword: rgba(0xff7b72ff).into(),
+            code_string: rgba(0xa5d6ffff).into(),
+            code_comment: rgba(0x768390ff).into(),
+            code_number: rgba(0x79c0ffff).into(),
+            code_type: rgba(0xffa657ff).into(),
+            code_func: rgba(0xd2a8ffff).into(),
+            diff_add: rgba(0x7ee787ff).into(),
+            diff_remove: rgba(0xffa198ff).into(),
+            diff_header: rgba(0x79c0ffff).into(),
         }
     }
 
@@ -85,6 +120,12 @@ impl EditorTheme {
             match_active_bg: rgba(0xf6ad55aa).into(),
             caret: rgba(0x1f2328ff).into(),
             accent: rgba(0x0969daff).into(),
+            code_bg: rgba(0xf6f8faff).into(),
+            inline_code_bg: rgba(0xebeff4ff).into(),
+            table_header_bg: rgba(0xf0f3f6ff).into(),
+            quote_bar: rgba(0xd0d7deff).into(),
+            checkbox_fg: rgba(0x0969daff).into(),
+            rule_color: rgba(0xd8dde4ff).into(),
             syn_heading: rgba(0x0550aeff).into(),
             syn_marker: rgba(0x8c959fff).into(),
             syn_emphasis: rgba(0x953800ff).into(),
@@ -93,11 +134,19 @@ impl EditorTheme {
             syn_quote: rgba(0x57606aff).into(),
             syn_fence: rgba(0x6639baff).into(),
             syn_math: rgba(0x7d4e00ff).into(),
+            code_keyword: rgba(0xcf222eff).into(),
+            code_string: rgba(0x0a3069ff).into(),
+            code_comment: rgba(0x6e7781ff).into(),
+            code_number: rgba(0x0550aeff).into(),
+            code_type: rgba(0x953800ff).into(),
+            code_func: rgba(0x6639baff).into(),
+            diff_add: rgba(0x116329ff).into(),
+            diff_remove: rgba(0x82071eff).into(),
+            diff_header: rgba(0x0550aeff).into(),
         }
     }
 
-    pub fn token_color(self, kind: crate::highlight::TokenKind) -> Hsla {
-        use crate::highlight::TokenKind;
+    pub fn token_color(self, kind: TokenKind) -> Hsla {
         match kind {
             TokenKind::Heading => self.syn_heading,
             TokenKind::Marker => self.syn_marker,
@@ -107,6 +156,21 @@ impl EditorTheme {
             TokenKind::Quote => self.syn_quote,
             TokenKind::Fence => self.syn_fence,
             TokenKind::Math => self.syn_math,
+        }
+    }
+
+    pub fn code_token_color(self, kind: CodeTokenKind) -> Hsla {
+        match kind {
+            CodeTokenKind::Keyword => self.code_keyword,
+            CodeTokenKind::String => self.code_string,
+            CodeTokenKind::Comment => self.code_comment,
+            CodeTokenKind::Number => self.code_number,
+            CodeTokenKind::Type => self.code_type,
+            CodeTokenKind::Function => self.code_func,
+            CodeTokenKind::Operator => self.fg_muted,
+            CodeTokenKind::DiffAdd => self.diff_add,
+            CodeTokenKind::DiffRemove => self.diff_remove,
+            CodeTokenKind::DiffHeader => self.diff_header,
         }
     }
 }
