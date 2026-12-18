@@ -1891,6 +1891,16 @@ impl Render for WorkspaceView {
                                     cx.notify();
                                 }),
                             )
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(|view, _, _, cx| {
+                                    if view.active_tab().view_mode == md_editor::ViewMode::Live {
+                                        view.active_tab_mut().clear_active_line();
+                                        view.dragging_selection = false;
+                                        cx.notify();
+                                    }
+                                }),
+                            )
                             .on_mouse_move(cx.listener(|view, event: &MouseMoveEvent, _, cx| {
                                 if view.dragging_selection {
                                     view.active_tab_mut()

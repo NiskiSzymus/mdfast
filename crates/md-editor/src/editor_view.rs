@@ -73,6 +73,7 @@ pub struct EditorBuffer {
     pub id: u64,
     pub doc: Document,
     pub view_mode: ViewMode,
+    pub live_line_unselected: bool,
     pub scroll_y: f64,
     pub soft_wrap: bool,
     pub show_line_numbers: bool,
@@ -106,6 +107,7 @@ impl EditorBuffer {
             id,
             doc,
             view_mode: ViewMode::Live,
+            live_line_unselected: false,
             scroll_y: 0.0,
             soft_wrap: true,
             show_line_numbers: true,
@@ -145,6 +147,13 @@ impl EditorBuffer {
 
     pub fn toggle_view_mode(&mut self) {
         self.view_mode = self.view_mode.toggle();
+    }
+
+    /// Clears active-line edit mode in Live Preview so every line renders formatted.
+    pub fn clear_active_line(&mut self) {
+        let head = self.doc.selection().head.min(self.doc.byte_len());
+        let _ = self.doc.set_selection(Selection::collapsed(head));
+        self.live_line_unselected = true;
     }
 
     pub fn display_title(&self) -> String {
@@ -244,15 +253,31 @@ impl EditorBuffer {
     }
 
     pub fn jump_to_line(&mut self, line_idx: usize) {
+        self.live_line_unselected = false;
         let total = self.doc.line_count().max(1);
         let target = line_idx.min(total - 1);
         let offset = self.doc.rope().byte_of_line(target);
         let _ = self.doc.set_selection(Selection::collapsed(offset));
-        self.scroll_y = (target as f64 * self.line_height as f64 - 40.0).max(0.0);
+        self.center_line_in_viewport(target);
+    }
+
+    /// Scrolls the viewport so `target_line` sits comfortably inside view (even in Live mode
+    /// with variable-height headings, tables, code blocks, or SVG diagrams above it).
+    pub fn center_line_in_viewport(&mut self, target_line: usize) {
+        let viewport_h = f32::from(self.layout.borrow().last_bounds.size.height) as f64;
+        let usable_h = if viewport_h > self.line_height as f64 {
+            viewport_h - TEXT_PADDING_Y as f64 * 2.0
+        } else {
+            420.0
+        };
+        let target_y = target_line as f64 * self.line_height as f64;
+        let desired = (target_y - usable_h * 0.28).max(0.0);
         let max_s = self.max_scroll_y();
-        if self.scroll_y > max_s {
-            self.scroll_y = max_s;
-        }
+        self.scroll_y = if max_s > 0.0 {
+            desired.min(max_s)
+        } else {
+            desired
+        };
     }
 
     /// Returns a lazily cached word count computed only when document version changes.
@@ -323,6 +348,7 @@ impl EditorBuffer {
         if text.is_empty() {
             return;
         }
+        self.live_line_unselected = false;
         let _ = self.doc.insert_at_selection(text);
         self.refresh_find_if_active();
         self.ensure_caret_visible();
@@ -799,11 +825,20 @@ impl EditorBuffer {
                 anchor: range.start,
                 head: range.end,
             });
-            self.ensure_caret_visible();
+            // Keep the matched line rendered in Live Preview instead of flipping it to raw edit mode.
+            if self.view_mode == ViewMode::Live {
+                self.live_line_unselected = true;
+            }
+            let target_line = self
+                .doc
+                .rope()
+                .line_of_byte(range.start.min(self.doc.byte_len()));
+            self.center_line_in_viewport(target_line);
         }
     }
 
     fn set_caret(&mut self, head: usize, extend: bool) {
+        self.live_line_unselected = false;
         let clamped = head.min(self.doc.byte_len());
         let anchor = if extend {
             self.doc.selection().anchor
@@ -823,6 +858,7 @@ pub struct EditorCanvas {
     pub doc_id: u64,
     rope: crop::Rope,
     view_mode: ViewMode,
+    live_line_unselected: bool,
     selection: Selection,
     scroll_y: f64,
     soft_wrap: bool,
@@ -851,6 +887,7 @@ impl EditorCanvas {
             doc_id: buffer.id,
             rope: buffer.doc.snapshot(),
             view_mode: buffer.view_mode,
+            live_line_unselected: buffer.live_line_unselected,
             selection: buffer.doc.selection(),
             scroll_y: buffer.scroll_y,
             soft_wrap: buffer.soft_wrap,
@@ -997,10 +1034,12 @@ impl Element for EditorCanvas {
 
             let line_start = line_byte_start(&self.rope, doc_line);
             let line_text = read_line_string(&self.rope, doc_line);
-            let line_is_active = doc_line == caret_line
-                || (!self.selection.is_collapsed()
-                    && doc_line >= sel_first_line
-                    && doc_line <= sel_last_line);
+            let suppress_active = self.view_mode == ViewMode::Live && self.live_line_unselected;
+            let line_is_active = !suppress_active
+                && (doc_line == caret_line
+                    || (!self.selection.is_collapsed()
+                        && doc_line >= sel_first_line
+                        && doc_line <= sel_last_line));
 
             let line_kind = if self.view_mode == ViewMode::Live && !line_is_active {
                 classify_line(doc_line, &line_text, &self.block_index)
@@ -1013,9 +1052,10 @@ impl Element for EditorCanvas {
             | LineKind::MathLine { group_idx, is_first } = &line_kind
             {
                 let group = &self.block_index.groups[*group_idx];
-                let group_active = (sel_first_line..=sel_last_line)
-                    .any(|l| l >= group.start_line && l <= group.end_line)
-                    || (caret_line >= group.start_line && caret_line <= group.end_line);
+                let group_active = !suppress_active
+                    && ((sel_first_line..=sel_last_line)
+                        .any(|l| l >= group.start_line && l <= group.end_line)
+                        || (caret_line >= group.start_line && caret_line <= group.end_line));
 
                 if !group_active {
                     if *is_first {
@@ -1185,6 +1225,8 @@ impl Element for EditorCanvas {
                             true,
                             false,
                         );
+                        let find_spans = self.live_find_spans(line_start, &live_map, 0..live_map.display_text.len());
+                        let runs = apply_find_to_runs(runs, &find_spans, self.theme);
                         let shaped = window.text_system().shape_line(
                             SharedString::from(live_map.display_text.clone()),
                             h_fs,
@@ -1270,6 +1312,8 @@ impl Element for EditorCanvas {
                             false,
                             true,
                         );
+                        let find_spans = self.live_find_spans(line_start, &live_map, 0..live_map.display_text.len());
+                        let runs = apply_find_to_runs(runs, &find_spans, self.theme);
                         let shaped = window.text_system().shape_line(
                             SharedString::from(live_map.display_text.clone()),
                             base_fs,
@@ -1338,6 +1382,8 @@ impl Element for EditorCanvas {
                             false,
                             false,
                         );
+                        let find_spans = self.live_find_spans(line_start, &live_map, 0..live_map.display_text.len());
+                        let runs = apply_find_to_runs(runs, &find_spans, self.theme);
                         let shaped = window.text_system().shape_line(
                             SharedString::from(live_map.display_text.clone()),
                             base_fs,
@@ -1466,6 +1512,8 @@ impl Element for EditorCanvas {
                             false,
                             false,
                         );
+                        let find_spans = self.live_find_spans(line_start, &live_map, 0..live_map.display_text.len());
+                        let runs = apply_find_to_runs(runs, &find_spans, self.theme);
                         let shaped = window.text_system().shape_line(
                             SharedString::from(live_map.display_text.clone()),
                             base_fs,
@@ -1744,6 +1792,8 @@ impl Element for EditorCanvas {
                                     false,
                                     false,
                                 );
+                                let find_spans = self.live_find_spans(line_start, &live_map, seg.clone());
+                                let runs = apply_find_to_runs(runs, &find_spans, self.theme);
                                 let shaped = window.text_system().shape_line(
                                     SharedString::from(seg_text.to_owned()),
                                     base_fs,
@@ -1845,35 +1895,14 @@ impl Element for EditorCanvas {
                                     &mono_font,
                                     self.theme,
                                 );
+                                let raw_find = self.raw_find_spans(seg_byte_start..seg_byte_end);
+                                let runs = apply_find_to_runs(runs, &raw_find, self.theme);
                                 let shaped = window.text_system().shape_line(
                                     SharedString::from(seg_text.to_owned()),
                                     base_fs,
                                     &runs,
                                     None,
                                 );
-
-                                // Find match highlights
-                                for (mi, mr) in self.find_matches.iter().enumerate() {
-                                    if mr.end <= seg_byte_start || mr.start >= seg_byte_end {
-                                        continue;
-                                    }
-                                    let s = mr.start.max(seg_byte_start) - seg_byte_start;
-                                    let e = mr.end.min(seg_byte_end) - seg_byte_start;
-                                    let x0 = text_origin_x + shaped.x_for_index(s);
-                                    let x1 = text_origin_x + shaped.x_for_index(e);
-                                    let color = if self.active_match == Some(mi) {
-                                        self.theme.match_active_bg
-                                    } else {
-                                        self.theme.match_bg
-                                    };
-                                    window.paint_quad(fill(
-                                        Bounds {
-                                            origin: point(x0, cursor_y),
-                                            size: size((x1 - x0).max(px(2.0)), base_lh),
-                                        },
-                                        color,
-                                    ));
-                                }
 
                                 // Selection highlight
                                 if sel_start < sel_end
@@ -1977,6 +2006,50 @@ impl Element for EditorCanvas {
 }
 
 impl EditorCanvas {
+    fn raw_find_spans(&self, seg_doc_range: Range<usize>) -> Vec<(Range<usize>, bool)> {
+        if self.find_matches.is_empty() || seg_doc_range.start >= seg_doc_range.end {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for (mi, mr) in self.find_matches.iter().enumerate() {
+            if mr.end <= seg_doc_range.start || mr.start >= seg_doc_range.end {
+                continue;
+            }
+            let s = mr.start.max(seg_doc_range.start) - seg_doc_range.start;
+            let e = mr.end.min(seg_doc_range.end) - seg_doc_range.start;
+            if s < e {
+                out.push((s..e, self.active_match == Some(mi)));
+            }
+        }
+        out
+    }
+
+    fn live_find_spans(
+        &self,
+        doc_line_start: usize,
+        live_map: &LiveLineMap,
+        seg_display_range: Range<usize>,
+    ) -> Vec<(Range<usize>, bool)> {
+        if self.find_matches.is_empty() || seg_display_range.start >= seg_display_range.end {
+            return Vec::new();
+        }
+        let line_doc_end = doc_line_start + live_map.display_to_doc_offset(live_map.display_text.len());
+        let mut out = Vec::new();
+        for (mi, mr) in self.find_matches.iter().enumerate() {
+            if mr.end <= doc_line_start || mr.start >= line_doc_end {
+                continue;
+            }
+            let ds = live_map.doc_to_display_offset(mr.start.saturating_sub(doc_line_start));
+            let de = live_map.doc_to_display_offset(mr.end.saturating_sub(doc_line_start));
+            let s = ds.max(seg_display_range.start).saturating_sub(seg_display_range.start);
+            let e = de.min(seg_display_range.end).saturating_sub(seg_display_range.start);
+            if s < e {
+                out.push((s..e, self.active_match == Some(mi)));
+            }
+        }
+        out
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn paint_code_line(
         &self,
@@ -2020,6 +2093,8 @@ impl EditorCanvas {
 
             let spans = highlight_code_line(language, line_text);
             let runs = build_code_runs(line_text, &spans, mono_font, self.theme);
+            let code_find = self.raw_find_spans(line_start..line_start + line_text.len());
+            let runs = apply_find_to_runs(runs, &code_find, self.theme);
             let shaped = window.text_system().shape_line(
                 SharedString::from(line_text.to_owned()),
                 px(f32::from(base_fs) - 0.5),
@@ -2340,6 +2415,58 @@ fn build_live_runs(
     runs
 }
 
+/// Overlays vivid red background + crisp white foreground onto text runs intersecting Find matches.
+fn apply_find_to_runs(
+    base_runs: Vec<TextRun>,
+    matches: &[(Range<usize>, bool)],
+    theme: EditorTheme,
+) -> Vec<TextRun> {
+    if matches.is_empty() || base_runs.is_empty() {
+        return base_runs;
+    }
+
+    let mut out = Vec::with_capacity(base_runs.len() + matches.len() * 2);
+    let mut cursor = 0usize;
+
+    for run in base_runs {
+        let run_start = cursor;
+        let run_end = cursor + run.len;
+        cursor = run_end;
+
+        let mut split_pts = vec![run_start, run_end];
+        for (mr, _) in matches {
+            if mr.end > run_start && mr.start < run_end {
+                split_pts.push(mr.start.max(run_start));
+                split_pts.push(mr.end.min(run_end));
+            }
+        }
+        split_pts.sort_unstable();
+        split_pts.dedup();
+
+        for win in split_pts.windows(2) {
+            let s = win[0];
+            let e = win[1];
+            if s >= e {
+                continue;
+            }
+            let mut piece = run.clone();
+            piece.len = e - s;
+            if let Some((_, is_active)) = matches.iter().find(|(mr, _)| s >= mr.start && s < mr.end)
+            {
+                piece.color = theme.match_fg;
+                piece.background_color = Some(if *is_active {
+                    theme.match_active_bg
+                } else {
+                    theme.match_bg
+                });
+            }
+            out.push(piece);
+        }
+    }
+
+    out
+}
+
 fn build_code_runs(
     line: &str,
     spans: &[crate::code_highlight::CodeSpan],
@@ -2559,5 +2686,36 @@ mod tests {
         buf.move_doc_start(false);
         buf.delete_word_forward();
         assert_eq!(buf.doc.rope().to_string(), " ");
+    }
+
+    #[test]
+    fn right_click_and_find_keep_live_preview_unselected() {
+        let text = "# Title\n\n".repeat(40) + "Target **word** here\n";
+        let mut buf = EditorBuffer::new(1, Document::from_str_preserving(&text));
+        buf.clear_active_line();
+        assert!(buf.live_line_unselected);
+
+        buf.set_find_query("word".to_owned());
+        assert_eq!(buf.find_matches.len(), 1);
+        assert!(buf.live_line_unselected);
+        assert!(buf.scroll_y > 0.0);
+    }
+
+    #[test]
+    fn apply_find_to_runs_highlights_red_bg_white_fg() {
+        let theme = EditorTheme::dark();
+        let runs = vec![TextRun {
+            len: 10,
+            font: default_mono_font(),
+            color: theme.fg,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        }];
+        let out = apply_find_to_runs(runs, &[(2..6, true)], theme);
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[1].len, 4);
+        assert_eq!(out[1].color, theme.match_fg);
+        assert_eq!(out[1].background_color, Some(theme.match_active_bg));
     }
 }
