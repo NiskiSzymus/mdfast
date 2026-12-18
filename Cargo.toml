@@ -1,0 +1,27 @@
+[workspace]
+members = [
+    "crates/md-core",
+    "crates/md-ipc",
+    "crates/md-editor",
+    "crates/md-app",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+crop = "0.4"
+encoding_rs = "0.8"
+tree-sitter = "0.27"
+tree-sitter-md = "0.5"
+interprocess = "2"
+md-core = { path = "crates/md-core" }
+md-ipc = { path = "crates/md-ipc" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
