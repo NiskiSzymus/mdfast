@@ -139,6 +139,9 @@ fn compute_highlights(engine: &mut MarkdownEngine, job: HighlightJob) -> Highlig
     let mut lines = vec![Vec::<LineSpan>::new(); end_line - start_line];
 
     if use_ts {
+        // Snapshots arrive coalesced across edits, undo/redo, and tab switches without
+        // per-edit `InputEdit` deltas, so reset before parsing to avoid stale tree offsets.
+        engine.reset();
         if job.rope.byte_len() <= MAX_FULL_PARSE_BYTES {
             engine.parse(&job.rope);
         } else {
@@ -404,5 +407,35 @@ mod tests {
             false,
             &mut lines,
         );
+    }
+
+    #[test]
+    fn switching_and_shrinking_documents_never_uses_stale_tree() {
+        let mut engine = MarkdownEngine::new();
+        let longer = Rope::from("# Longer Heading\n\nParagraph with **bold** text and extra bytes.\n");
+        let r1 = compute_highlights(
+            &mut engine,
+            HighlightJob {
+                doc_id: 1,
+                version: 1,
+                rope: longer.clone(),
+                visible_lines: 0..longer.line_len(),
+            },
+        );
+        assert!(!r1.lines.is_empty());
+
+        // Immediately parse a shorter document / edited snapshot on the same engine.
+        let shorter = Rope::from("# Short\n\nHi\n");
+        let r2 = compute_highlights(
+            &mut engine,
+            HighlightJob {
+                doc_id: 2,
+                version: 1,
+                rope: shorter.clone(),
+                visible_lines: 0..shorter.line_len(),
+            },
+        );
+        assert_eq!(r2.doc_id, 2);
+        assert!(!r2.lines.is_empty());
     }
 }
