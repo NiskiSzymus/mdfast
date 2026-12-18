@@ -292,14 +292,15 @@ fn push_byte_range(
         return;
     }
     let total = rope.byte_len();
-    let rs = range.start.min(total);
-    let re = range.end.min(total);
+    let rs = floor_char_boundary(rope, range.start.min(total));
+    let re = floor_char_boundary(rope, range.end.min(total));
     if rs >= re {
         return;
     }
 
     let first = rope.line_of_byte(rs).max(start_line);
-    let last = rope.line_of_byte(re.saturating_sub(1)).min(end_line.saturating_sub(1));
+    let last_probe = floor_char_boundary(rope, re.saturating_sub(1));
+    let last = rope.line_of_byte(last_probe).min(end_line.saturating_sub(1));
 
     for line_idx in first..=last {
         let line_start = rope.byte_of_line(line_idx);
@@ -316,6 +317,15 @@ fn push_byte_range(
             });
         }
     }
+}
+
+#[inline]
+fn floor_char_boundary(rope: &Rope, mut offset: usize) -> usize {
+    offset = offset.min(rope.byte_len());
+    while offset > 0 && !rope.is_char_boundary(offset) {
+        offset -= 1;
+    }
+    offset
 }
 
 fn highlight_line_fast(line: &str, out: &mut Vec<LineSpan>) {
@@ -358,5 +368,41 @@ fn highlight_line_fast(line: &str, out: &mut Vec<LineSpan>) {
             bold: false,
             italic: false,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handles_multibyte_utf8_emdash_and_polish_spans() {
+        let text = "## Workspace — zażółć gęślą jaźń\n- `crates/md-core` — Pure Rust.\n";
+        let rope = Rope::from(text);
+        let mut engine = MarkdownEngine::new();
+        let result = compute_highlights(
+            &mut engine,
+            HighlightJob {
+                doc_id: 1,
+                version: 1,
+                rope: rope.clone(),
+                visible_lines: 0..rope.line_len(),
+            },
+        );
+        assert!(!result.lines.is_empty());
+
+        // Mid-character raw range (inside '—') must snap cleanly instead of panicking.
+        let emdash = text.find('—').unwrap();
+        let mut lines = vec![Vec::new(); rope.line_len()];
+        push_byte_range(
+            &rope,
+            0,
+            rope.line_len(),
+            emdash + 1..emdash + 2,
+            TokenKind::Heading,
+            true,
+            false,
+            &mut lines,
+        );
     }
 }
