@@ -9,5 +9,7 @@ name = "mdfast"
 path = "src/main.rs"
 
 [dependencies]
+gpui-kit.workspace = true
 md-core.workspace = true
+md-editor.workspace = true
 md-ipc.workspace = true
