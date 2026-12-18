@@ -1,0 +1,21 @@
+# Rust / Cargo build outputs
+/target/
+**/target/
+
+# Debug / IDE / OS files
+.vscode/
+.idea/
+*.swp
+*.swo
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# Logs and local scratch/cache
+*.log
+*.tmp
+.mdfast-cache/
+
+# Environment & secrets
+.env
+.env.*
