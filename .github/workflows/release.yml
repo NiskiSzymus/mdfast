@@ -122,6 +122,29 @@ jobs:
       contents: write
 
     steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Generate release notes
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          PREV_TAG="$(git describe --tags --abbrev=0 --match 'v*' "${TAG}^" 2>/dev/null || true)"
+          if [[ -n "${PREV_TAG}" ]]; then
+            RANGE="${PREV_TAG}..${TAG}"
+            CHANGELOG_URL="https://github.com/${GITHUB_REPOSITORY}/compare/${PREV_TAG}...${TAG}"
+          else
+            RANGE="${TAG}"
+            CHANGELOG_URL="https://github.com/${GITHUB_REPOSITORY}/commits/${TAG}"
+          fi
+          {
+            echo "## What's Changed"
+            git log "${RANGE}" --no-merges --reverse --format='* %s'
+            echo ""
+            echo "**Full Changelog**: ${CHANGELOG_URL}"
+          } > release-notes.md
+          cat release-notes.md
+
       - name: Download build artifacts
         uses: actions/download-artifact@v7
         with:
@@ -139,5 +162,6 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           draft: true
-          generate_release_notes: true
+          generate_release_notes: false
+          body_path: release-notes.md
           files: release-assets/*
