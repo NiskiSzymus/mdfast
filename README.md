@@ -41,7 +41,7 @@ For Windows Explorer context menu & `.md` Open-With registration (current user):
 ```
 
 ## Measured Benchmarks (Windows, `--release`)
-- **Binary size:** ~14.1 MB (measured: 14.07 MB)
-- **Idle RAM:** ~60–66 MB WorkingSet (measured: 65.94 MB with `README.md` open, vs 250–600 MB+ for Electron editors)
-- **50k-line document (`bench_50k`):** load `3.7 ms`, rope edit `p50 = 5.2 µs`, $O(1)$ snapshot `0.5 µs`
-- **App Frame 1 overhead:** `~0.9 ms` (`gpui_platform_windows` DX11/`runtime_shaders` init dominates total cold start at ~355 ms)
+- **Binary size:** ~14.1 MB (measured: 14.09 MB)
+- **Idle RAM:** 59.66 MB WorkingSet on empty tab (`68.53 MB` PrivateBytes); 65.14 MB WorkingSet with `README.md` open (`72.91 MB` PrivateBytes), vs 250–600 MB+ for Electron editors
+- **50k-line document (`bench_50k`):** load `2.44 ms`, rope edit `p50 = 4.90 µs` (`p95 = 10.2 µs`), $O(1)$ snapshot `0.20 µs` *(files `>512 KB` use prefix 64 KB + fast line-local highlighting in `HighlightWorker`)*
+- **App Frame 1 overhead:** `2.22 ms` (`kit_init` `0.36 ms` + `window_cb → frame1` `1.86 ms`); total cold start `338.33 ms` (`gpui_platform_windows` DX11/`runtime_shaders` init takes `284.74 ms`)
