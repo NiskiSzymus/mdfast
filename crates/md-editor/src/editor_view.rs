@@ -58,6 +58,10 @@ struct LayoutCache {
     checkboxes: Vec<CheckboxHit>,
     last_bounds: Bounds<Pixels>,
     visible_lines: Range<usize>,
+    /// True when the last rendered frame still had lines or pixels extending past the bottom edge.
+    overflows_bottom: bool,
+    /// Minimum scroll limit derived from the actual rendered height of headings, wraps, tables, and SVGs.
+    observed_max_scroll: f64,
 }
 
 /// Heading entry displayed inside the collapsible Outline sidebar.
@@ -526,10 +530,19 @@ impl EditorBuffer {
     }
 
     pub fn max_scroll_y(&self) -> f64 {
-        let viewport_h = f32::from(self.layout.borrow().last_bounds.size.height) as f64;
-        let content_h = self.doc.line_count().max(1) as f64 * self.line_height as f64
-            + TEXT_PADDING_Y as f64 * 2.0;
-        (content_h - viewport_h).max(0.0)
+        let cache = self.layout.borrow();
+        let viewport_h = f32::from(cache.last_bounds.size.height) as f64;
+        let line_estimate = (self.doc.line_count().max(1) as f64 * self.line_height as f64
+            + TEXT_PADDING_Y as f64 * 2.0
+            - viewport_h)
+            .max(0.0);
+        // Never clamp below the actual rendered overflow (e.g. tall headings, wraps, tables, SVGs).
+        let observed = if cache.overflows_bottom {
+            cache.observed_max_scroll
+        } else {
+            self.scroll_y
+        };
+        line_estimate.max(observed)
     }
 
     pub fn ensure_caret_visible(&mut self) {
@@ -1932,14 +1945,31 @@ impl Element for EditorCanvas {
             doc_line += 1;
         }
 
+        // Compute actual rendered overflow so variable-height Live blocks (headings, wraps, tables,
+        // Mermaid/LaTeX SVGs) never lock scrolling before the final line is visible.
+        let viewport_bottom = bounds.origin.y + bounds.size.height;
+        let remaining_lines = total_lines.saturating_sub(doc_line);
+        let pixel_overflow = f32::from(cursor_y - (viewport_bottom - px(TEXT_PADDING_Y)));
+        let overflows_bottom = remaining_lines > 0 || pixel_overflow > 0.5;
+        let observed_max_scroll = if overflows_bottom {
+            let tail_estimate =
+                (remaining_lines as f64 * self.line_height as f64) + pixel_overflow.max(0.0) as f64;
+            self.scroll_y + tail_estimate.max(self.line_height as f64)
+        } else {
+            self.scroll_y
+        };
+
         // Vertical scrollbar thumb
-        let total_content_h = total_lines as f32 * self.line_height + TEXT_PADDING_Y * 2.0;
+        let base_estimate = total_lines as f32 * self.line_height + TEXT_PADDING_Y * 2.0;
         let viewport_h = f32::from(bounds.size.height);
-        if total_content_h > viewport_h + 1.0 {
+        let effective_max_scroll = (base_estimate - viewport_h)
+            .max(observed_max_scroll as f32)
+            .max(0.0);
+        let total_content_h = viewport_h + effective_max_scroll;
+        if effective_max_scroll > 1.0 && viewport_h > 0.0 {
             let ratio = (viewport_h / total_content_h).clamp(0.04, 1.0);
             let thumb_h = (viewport_h * ratio).max(24.0);
-            let max_scroll = (total_content_h - viewport_h).max(1.0);
-            let progress = (self.scroll_y as f32 / max_scroll).clamp(0.0, 1.0);
+            let progress = (self.scroll_y as f32 / effective_max_scroll).clamp(0.0, 1.0);
             let thumb_y = bounds.origin.y + px(progress * (viewport_h - thumb_h));
             window.paint_quad(fill(
                 Bounds {
@@ -1955,6 +1985,8 @@ impl Element for EditorCanvas {
         cache.checkboxes = checkboxes;
         cache.last_bounds = bounds;
         cache.visible_lines = render_start..render_end;
+        cache.overflows_bottom = overflows_bottom;
+        cache.observed_max_scroll = observed_max_scroll;
     }
 }
 
@@ -2675,5 +2707,21 @@ mod tests {
         assert_eq!(out[1].len, 4);
         assert_eq!(out[1].color, theme.match_fg);
         assert_eq!(out[1].background_color, Some(theme.match_active_bg));
+    }
+
+    #[test]
+    fn max_scroll_y_respects_rendered_overflow_for_tall_live_blocks() {
+        let mut buf = EditorBuffer::new(1, Document::from_str_preserving("# H1\n# H2\nlast\n"));
+        {
+            let mut cache = buf.layout.borrow_mut();
+            // Viewport looks taller than line_count * line_height (3 * 22 = 66 < 400),
+            // yet paint reported actual Live Preview overflow.
+            cache.last_bounds.size.height = px(400.0);
+            cache.overflows_bottom = true;
+            cache.observed_max_scroll = 140.0;
+        }
+        assert!(buf.max_scroll_y() >= 140.0);
+        buf.scroll_by(100.0);
+        assert_eq!(buf.scroll_y, 100.0);
     }
 }
