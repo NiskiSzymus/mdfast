@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use interprocess::local_socket::{
     GenericNamespaced, ListenerOptions, Stream, ToNsName,
@@ -86,7 +87,11 @@ impl IpcServer {
         let handle = thread::Builder::new()
             .name("mdfast-ipc".to_owned())
             .spawn(move || {
-                for conn in listener.incoming() {
+                let mut incoming = listener.incoming();
+                while !stop_flag.load(Ordering::Acquire) {
+                    let Some(conn) = incoming.next() else {
+                        break;
+                    };
                     if stop_flag.load(Ordering::Acquire) {
                         break;
                     }
@@ -134,11 +139,31 @@ impl IpcServer {
     fn stop_thread(&mut self) {
         if let Some(handle) = self.handle.take() {
             self.stopping.store(true, Ordering::Release);
-            // Wake the blocking `incoming()` loop by opening a short dummy connection.
-            if let Ok(name) = self.endpoint.as_str().to_ns_name::<GenericNamespaced>() {
-                let _ = Stream::connect(name);
+            // Keep the wake-up connection alive until the listener thread exits.
+            // On Windows named pipes, dropping a client before `ConnectNamedPipe`
+            // runs causes `interprocess` to observe `ERROR_NO_DATA`, disconnect, and
+            // continue blocking forever.
+            let mut wake: Option<Stream> = None;
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !handle.is_finished() && Instant::now() < deadline {
+                if wake.is_none()
+                    && let Ok(name) = self.endpoint.as_str().to_ns_name::<GenericNamespaced>()
+                    && let Ok(mut stream) = Stream::connect(name)
+                {
+                    // Invalid count sentinel (> MAX_MESSAGE_PATHS) ensures even a
+                    // racing `read_request` returns immediately instead of blocking.
+                    let _ = stream.write_all(&u32::MAX.to_le_bytes());
+                    let _ = stream.flush();
+                    wake = Some(stream);
+                }
+                if !handle.is_finished() {
+                    thread::sleep(Duration::from_millis(5));
+                }
             }
-            let _ = handle.join();
+            drop(wake);
+            if handle.is_finished() {
+                let _ = handle.join();
+            }
         }
     }
 }
@@ -205,7 +230,6 @@ fn read_request(reader: &mut impl Read) -> io::Result<IpcRequest> {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::Duration;
 
     static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -248,5 +272,20 @@ mod tests {
             try_forward(&endpoint, &[PathBuf::from("a.md")]),
             ForwardResult::NoPrimary
         ));
+    }
+
+    #[test]
+    fn shutdown_does_not_deadlock_after_immediate_request() {
+        for _ in 0..50 {
+            let endpoint = unique_endpoint();
+            let server = IpcServer::bind(&endpoint).expect("bind IPC server");
+            assert!(matches!(try_forward(&endpoint, &[]), ForwardResult::Forwarded));
+            let req = server
+                .receiver()
+                .recv_timeout(Duration::from_secs(2))
+                .expect("receive focus request");
+            assert_eq!(req, IpcRequest::Focus);
+            server.shutdown();
+        }
     }
 }
