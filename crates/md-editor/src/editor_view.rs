@@ -2,13 +2,15 @@ use std::cell::RefCell;
 use std::ops::Range;
 use std::path::Path;
 use std::rc::Rc;
+use std::time::Instant;
 
 use gpui_kit::{
     App, Bounds, Corners, Element, ElementId, Font, FontStyle, FontWeight, GlobalElementId,
     InspectorElementId, LayoutId, Pixels, Point, ShapedLine, SharedString, StrikethroughStyle,
     Style, TextAlign, TextRun, UnderlineStyle, Window, fill, font, point, px, size,
 };
-use md_core::{CoreError, Document, Selection};
+use md_core::{CoreError, Document, Selection, TextEncoding};
+use regex::RegexBuilder;
 
 use crate::code_highlight::highlight_code_line;
 use crate::highlight::{HighlightResult, LineSpan, TokenKind};
@@ -56,6 +58,18 @@ struct LayoutCache {
     checkboxes: Vec<CheckboxHit>,
     last_bounds: Bounds<Pixels>,
     visible_lines: Range<usize>,
+    /// True when the last rendered frame still had lines or pixels extending past the bottom edge.
+    overflows_bottom: bool,
+    /// Minimum scroll limit derived from the actual rendered height of headings, wraps, tables, and SVGs.
+    observed_max_scroll: f64,
+}
+
+/// Heading entry displayed inside the collapsible Outline sidebar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutlineEntry {
+    pub level: u8,
+    pub text: String,
+    pub line: usize,
 }
 
 /// Retained editor document state for a single open tab.
@@ -63,19 +77,28 @@ pub struct EditorBuffer {
     pub id: u64,
     pub doc: Document,
     pub view_mode: ViewMode,
+    pub live_line_unselected: bool,
     pub scroll_y: f64,
     pub soft_wrap: bool,
     pub show_line_numbers: bool,
     pub font_size: f32,
     pub line_height: f32,
     pub find_query: String,
+    pub replace_query: String,
+    pub find_case_sensitive: bool,
+    pub find_regex: bool,
+    pub find_error: Option<String>,
     pub find_matches: Vec<Range<usize>>,
     pub active_match: Option<usize>,
+    pub external_change_pending: bool,
+    pub last_saved_at: Option<Instant>,
     pub highlight: Option<HighlightResult>,
     highlight_requested_version: Option<u64>,
     highlight_requested_range: Range<usize>,
     word_count_version: Option<u64>,
     cached_word_count: usize,
+    outline_version: Option<u64>,
+    cached_outline: Vec<OutlineEntry>,
     block_index: LiveBlockIndex,
     block_index_valid: bool,
     diagrams: Rc<RefCell<DiagramCache>>,
@@ -88,19 +111,28 @@ impl EditorBuffer {
             id,
             doc,
             view_mode: ViewMode::Live,
+            live_line_unselected: false,
             scroll_y: 0.0,
             soft_wrap: true,
             show_line_numbers: true,
             font_size: DEFAULT_FONT_SIZE,
             line_height: DEFAULT_LINE_HEIGHT,
             find_query: String::new(),
+            replace_query: String::new(),
+            find_case_sensitive: false,
+            find_regex: false,
+            find_error: None,
             find_matches: Vec::new(),
             active_match: None,
+            external_change_pending: false,
+            last_saved_at: None,
             highlight: None,
             highlight_requested_version: None,
             highlight_requested_range: 0..0,
             word_count_version: None,
             cached_word_count: 0,
+            outline_version: None,
+            cached_outline: Vec::new(),
             block_index: LiveBlockIndex::default(),
             block_index_valid: false,
             diagrams: Rc::new(RefCell::new(DiagramCache::new())),
@@ -121,6 +153,13 @@ impl EditorBuffer {
         self.view_mode = self.view_mode.toggle();
     }
 
+    /// Clears active-line edit mode in Live Preview so every line renders formatted.
+    pub fn clear_active_line(&mut self) {
+        let head = self.doc.selection().head.min(self.doc.byte_len());
+        let _ = self.doc.set_selection(Selection::collapsed(head));
+        self.live_line_unselected = true;
+    }
+
     pub fn display_title(&self) -> String {
         self.doc
             .path()
@@ -130,7 +169,119 @@ impl EditorBuffer {
     }
 
     pub fn save_to(&mut self, target: impl AsRef<Path>) -> Result<(), CoreError> {
-        self.doc.save_to(target)
+        let res = self.doc.save_to(target);
+        if res.is_ok() {
+            self.last_saved_at = Some(Instant::now());
+            self.external_change_pending = false;
+        }
+        res
+    }
+
+    pub fn reload_from_disk(&mut self) -> Result<(), CoreError> {
+        let Some(path) = self.doc.path().map(Path::to_path_buf) else {
+            return Ok(());
+        };
+        let doc = Document::open(path)?;
+        self.doc = doc;
+        self.external_change_pending = false;
+        self.block_index_valid = false;
+        self.outline_version = None;
+        self.word_count_version = None;
+        self.highlight_requested_version = None;
+        self.refresh_find_if_active();
+        Ok(())
+    }
+
+    pub fn reload_with_encoding(&mut self, encoding: TextEncoding) -> Result<(), CoreError> {
+        let Some(path) = self.doc.path().map(Path::to_path_buf) else {
+            self.doc.set_encoding(encoding);
+            return Ok(());
+        };
+        let doc = Document::open_with_encoding(path, encoding)?;
+        self.doc = doc;
+        self.external_change_pending = false;
+        self.block_index_valid = false;
+        self.outline_version = None;
+        self.word_count_version = None;
+        self.highlight_requested_version = None;
+        self.refresh_find_if_active();
+        Ok(())
+    }
+
+    /// Returns a lazily cached heading outline skipping fenced code blocks.
+    pub fn outline_headings(&mut self) -> &[OutlineEntry] {
+        let ver = self.doc.version();
+        if self.outline_version == Some(ver) {
+            return &self.cached_outline;
+        }
+        self.cached_outline.clear();
+        let total = self.doc.line_count();
+        let mut in_fence: Option<u8> = None;
+        let mut buf = String::with_capacity(128);
+        for line_idx in 0..total {
+            buf.clear();
+            for chunk in self.doc.rope().line(line_idx).chunks() {
+                buf.push_str(chunk);
+            }
+            let t = buf.trim_start();
+            if let Some(fc) = in_fence {
+                if t.bytes().take_while(|&b| b == fc).count() >= 3 {
+                    in_fence = None;
+                }
+                continue;
+            }
+            if t.starts_with("```") {
+                in_fence = Some(b'`');
+                continue;
+            }
+            if t.starts_with("~~~") {
+                in_fence = Some(b'~');
+                continue;
+            }
+            if t.starts_with('#') {
+                let level = t.bytes().take_while(|&b| b == b'#').count();
+                if (1..=6).contains(&level) {
+                    let after = &t[level..];
+                    if after.starts_with(' ') || after.starts_with('\t') {
+                        self.cached_outline.push(OutlineEntry {
+                            level: level as u8,
+                            text: after.trim().to_owned(),
+                            line: line_idx,
+                        });
+                    }
+                }
+            }
+        }
+        self.outline_version = Some(ver);
+        &self.cached_outline
+    }
+
+    pub fn jump_to_line(&mut self, line_idx: usize) {
+        self.live_line_unselected = false;
+        let total = self.doc.line_count().max(1);
+        let target = line_idx.min(total - 1);
+        let offset = self.doc.rope().byte_of_line(target);
+        let _ = self.doc.set_selection(Selection::collapsed(offset));
+        self.center_line_in_viewport(target);
+    }
+
+    /// Scrolls the viewport so `target_line` sits comfortably inside view (even in Live mode
+    /// with variable-height headings, tables, code blocks, or SVG diagrams above it).
+    pub fn center_line_in_viewport(&mut self, target_line: usize) {
+        let viewport_h = f32::from(self.layout.borrow().last_bounds.size.height) as f64;
+        let usable_h = if viewport_h > self.line_height as f64 {
+            viewport_h - TEXT_PADDING_Y as f64 * 2.0
+        } else {
+            420.0
+        };
+        let target_y = target_line as f64 * self.line_height as f64;
+        let desired = (target_y - usable_h * 0.28).max(0.0);
+        let max_s = self.max_scroll_y();
+        self.scroll_y = if max_s > 0.0 {
+            desired.min(max_s)
+        } else {
+            desired
+        };
     }
 
     /// Returns a lazily cached word count computed only when document version changes.
@@ -201,6 +352,7 @@ impl EditorBuffer {
         if text.is_empty() {
             return;
         }
+        self.live_line_unselected = false;
         let _ = self.doc.insert_at_selection(text);
         self.refresh_find_if_active();
         self.ensure_caret_visible();
@@ -226,6 +378,32 @@ impl EditorBuffer {
             let _ = self.doc.replace_range(s, e, "");
         } else if sel.head < self.doc.byte_len() {
             let next = next_char_boundary(self.doc.rope(), sel.head);
+            let _ = self.doc.replace_range(sel.head, next, "");
+        }
+        self.refresh_find_if_active();
+        self.ensure_caret_visible();
+    }
+
+    pub fn delete_word_backward(&mut self) {
+        let sel = self.doc.selection();
+        if !sel.is_collapsed() {
+            let (s, e) = sel.range();
+            let _ = self.doc.replace_range(s, e, "");
+        } else if sel.head > 0 {
+            let prev = prev_word_boundary(self.doc.rope(), sel.head);
+            let _ = self.doc.replace_range(prev, sel.head, "");
+        }
+        self.refresh_find_if_active();
+        self.ensure_caret_visible();
+    }
+
+    pub fn delete_word_forward(&mut self) {
+        let sel = self.doc.selection();
+        if !sel.is_collapsed() {
+            let (s, e) = sel.range();
+            let _ = self.doc.replace_range(s, e, "");
+        } else if sel.head < self.doc.byte_len() {
+            let next = next_word_boundary(self.doc.rope(), sel.head);
             let _ = self.doc.replace_range(sel.head, next, "");
         }
         self.refresh_find_if_active();
@@ -352,10 +530,19 @@ impl EditorBuffer {
     }
 
     pub fn max_scroll_y(&self) -> f64 {
-        let viewport_h = f32::from(self.layout.borrow().last_bounds.size.height) as f64;
-        let content_h = self.doc.line_count().max(1) as f64 * self.line_height as f64
-            + TEXT_PADDING_Y as f64 * 2.0;
-        (content_h - viewport_h).max(0.0)
+        let cache = self.layout.borrow();
+        let viewport_h = f32::from(cache.last_bounds.size.height) as f64;
+        let line_estimate = (self.doc.line_count().max(1) as f64 * self.line_height as f64
+            + TEXT_PADDING_Y as f64 * 2.0
+            - viewport_h)
+            .max(0.0);
+        // Never clamp below the actual rendered overflow (e.g. tall headings, wraps, tables, SVGs).
+        let observed = if cache.overflows_bottom {
+            cache.observed_max_scroll
+        } else {
+            self.scroll_y
+        };
+        line_estimate.max(observed)
     }
 
     pub fn ensure_caret_visible(&mut self) {
@@ -496,8 +683,61 @@ impl EditorBuffer {
         self.jump_to_match(prev);
     }
 
+    pub fn toggle_case_sensitive(&mut self) {
+        self.find_case_sensitive = !self.find_case_sensitive;
+        self.recompute_find_matches();
+        self.active_match = (!self.find_matches.is_empty()).then_some(0);
+    }
+
+    pub fn toggle_regex(&mut self) {
+        self.find_regex = !self.find_regex;
+        self.recompute_find_matches();
+        self.active_match = (!self.find_matches.is_empty()).then_some(0);
+    }
+
+    pub fn replace_current(&mut self) -> bool {
+        let Some(idx) = self.active_match else {
+            return false;
+        };
+        let Some(range) = self.find_matches.get(idx).cloned() else {
+            return false;
+        };
+        let replacement = self.replace_query.clone();
+        if self.doc.replace_range(range.start, range.end, &replacement).is_ok() {
+            self.recompute_find_matches();
+            if self.find_matches.is_empty() {
+                self.active_match = None;
+            } else {
+                let next = idx.min(self.find_matches.len() - 1);
+                self.active_match = Some(next);
+                self.jump_to_match(next);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn replace_all(&mut self) -> usize {
+        if self.find_matches.is_empty() {
+            return 0;
+        }
+        let matches: Vec<Range<usize>> = self.find_matches.iter().rev().cloned().collect();
+        let replacement = self.replace_query.clone();
+        let count = matches.len();
+        self.doc.break_undo_group();
+        for range in matches {
+            let _ = self.doc.replace_range(range.start, range.end, &replacement);
+        }
+        self.recompute_find_matches();
+        self.active_match = None;
+        count
+    }
+
     pub fn clear_find(&mut self) {
         self.find_query.clear();
+        self.replace_query.clear();
+        self.find_error = None;
         self.find_matches.clear();
         self.active_match = None;
     }
@@ -515,16 +755,55 @@ impl EditorBuffer {
 
     fn recompute_find_matches(&mut self) {
         self.find_matches.clear();
+        self.find_error = None;
         if self.find_query.is_empty() {
             return;
         }
+
+        let text = self.doc.rope().to_string();
+
+        if self.find_regex {
+            match RegexBuilder::new(&self.find_query)
+                .case_insensitive(!self.find_case_sensitive)
+                .build()
+            {
+                Ok(re) => {
+                    for m in re.find_iter(&text) {
+                        if m.start() < m.end() {
+                            self.find_matches.push(m.start()..m.end());
+                            if self.find_matches.len() >= 10_000 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    self.find_error = Some(err.to_string());
+                }
+            }
+            return;
+        }
+
+        if self.find_case_sensitive {
+            let needle = &self.find_query;
+            let mut offset = 0usize;
+            while let Some(pos) = text[offset..].find(needle) {
+                let start = offset + pos;
+                let end = start + needle.len();
+                self.find_matches.push(start..end);
+                if self.find_matches.len() >= 10_000 {
+                    break;
+                }
+                offset = start + needle.len().max(1);
+            }
+            return;
+        }
+
         let needle = self.find_query.to_lowercase();
         let needle_bytes = needle.len();
         if needle_bytes == 0 {
             return;
         }
-
-        let text = self.doc.rope().to_string();
         let lower = text.to_lowercase();
         if lower.len() == text.len() {
             let mut offset = 0usize;
@@ -559,11 +838,20 @@ impl EditorBuffer {
                 anchor: range.start,
                 head: range.end,
             });
-            self.ensure_caret_visible();
+            // Keep the matched line rendered in Live Preview instead of flipping it to raw edit mode.
+            if self.view_mode == ViewMode::Live {
+                self.live_line_unselected = true;
+            }
+            let target_line = self
+                .doc
+                .rope()
+                .line_of_byte(range.start.min(self.doc.byte_len()));
+            self.center_line_in_viewport(target_line);
         }
     }
 
     fn set_caret(&mut self, head: usize, extend: bool) {
+        self.live_line_unselected = false;
         let clamped = head.min(self.doc.byte_len());
         let anchor = if extend {
             self.doc.selection().anchor
@@ -583,6 +871,7 @@ pub struct EditorCanvas {
     pub doc_id: u64,
     rope: crop::Rope,
     view_mode: ViewMode,
+    live_line_unselected: bool,
     selection: Selection,
     scroll_y: f64,
     soft_wrap: bool,
@@ -611,6 +900,7 @@ impl EditorCanvas {
             doc_id: buffer.id,
             rope: buffer.doc.snapshot(),
             view_mode: buffer.view_mode,
+            live_line_unselected: buffer.live_line_unselected,
             selection: buffer.doc.selection(),
             scroll_y: buffer.scroll_y,
             soft_wrap: buffer.soft_wrap,
@@ -757,10 +1047,12 @@ impl Element for EditorCanvas {
 
             let line_start = line_byte_start(&self.rope, doc_line);
             let line_text = read_line_string(&self.rope, doc_line);
-            let line_is_active = doc_line == caret_line
-                || (!self.selection.is_collapsed()
-                    && doc_line >= sel_first_line
-                    && doc_line <= sel_last_line);
+            let suppress_active = self.view_mode == ViewMode::Live && self.live_line_unselected;
+            let line_is_active = !suppress_active
+                && (doc_line == caret_line
+                    || (!self.selection.is_collapsed()
+                        && doc_line >= sel_first_line
+                        && doc_line <= sel_last_line));
 
             let line_kind = if self.view_mode == ViewMode::Live && !line_is_active {
                 classify_line(doc_line, &line_text, &self.block_index)
@@ -773,9 +1065,10 @@ impl Element for EditorCanvas {
             | LineKind::MathLine { group_idx, is_first } = &line_kind
             {
                 let group = &self.block_index.groups[*group_idx];
-                let group_active = (sel_first_line..=sel_last_line)
-                    .any(|l| l >= group.start_line && l <= group.end_line)
-                    || (caret_line >= group.start_line && caret_line <= group.end_line);
+                let group_active = !suppress_active
+                    && ((sel_first_line..=sel_last_line)
+                        .any(|l| l >= group.start_line && l <= group.end_line)
+                        || (caret_line >= group.start_line && caret_line <= group.end_line));
 
                 if !group_active {
                     if *is_first {
@@ -945,6 +1238,8 @@ impl Element for EditorCanvas {
                             true,
                             false,
                         );
+                        let find_spans = self.live_find_spans(line_start, &live_map, 0..live_map.display_text.len());
+                        let runs = apply_find_to_runs(runs, &find_spans, self.theme);
                         let shaped = window.text_system().shape_line(
                             SharedString::from(live_map.display_text.clone()),
                             h_fs,
@@ -961,14 +1256,7 @@ impl Element for EditorCanvas {
                             &live_map.spans,
                             self.theme.inline_code_bg,
                         );
-                        let _ = shaped.paint(
-                            point(text_origin_x, cursor_y),
-                            h_lh,
-                            TextAlign::Left,
-                            None,
-                            window,
-                            cx,
-                        );
+                        paint_shaped_line(&shaped, point(text_origin_x, cursor_y), h_lh, window, cx);
                         if rule {
                             let rb = Bounds {
                                 origin: point(text_origin_x, cursor_y + h_lh + px(2.0)),
@@ -1030,20 +1318,15 @@ impl Element for EditorCanvas {
                             false,
                             true,
                         );
+                        let find_spans = self.live_find_spans(line_start, &live_map, 0..live_map.display_text.len());
+                        let runs = apply_find_to_runs(runs, &find_spans, self.theme);
                         let shaped = window.text_system().shape_line(
                             SharedString::from(live_map.display_text.clone()),
                             base_fs,
                             &runs,
                             None,
                         );
-                        let _ = shaped.paint(
-                            point(q_x, cursor_y),
-                            base_lh,
-                            TextAlign::Left,
-                            None,
-                            window,
-                            cx,
-                        );
+                        paint_shaped_line(&shaped, point(q_x, cursor_y), base_lh, window, cx);
                         painted_rows.push(PaintedRow {
                             y: cursor_y,
                             height: base_lh,
@@ -1098,6 +1381,8 @@ impl Element for EditorCanvas {
                             false,
                             false,
                         );
+                        let find_spans = self.live_find_spans(line_start, &live_map, 0..live_map.display_text.len());
+                        let runs = apply_find_to_runs(runs, &find_spans, self.theme);
                         let shaped = window.text_system().shape_line(
                             SharedString::from(live_map.display_text.clone()),
                             base_fs,
@@ -1114,14 +1399,7 @@ impl Element for EditorCanvas {
                             &live_map.spans,
                             self.theme.inline_code_bg,
                         );
-                        let _ = shaped.paint(
-                            point(lx, cursor_y),
-                            base_lh,
-                            TextAlign::Left,
-                            None,
-                            window,
-                            cx,
-                        );
+                        paint_shaped_line(&shaped, point(lx, cursor_y), base_lh, window, cx);
                         painted_rows.push(PaintedRow {
                             y: cursor_y,
                             height: base_lh,
@@ -1226,20 +1504,15 @@ impl Element for EditorCanvas {
                             false,
                             false,
                         );
+                        let find_spans = self.live_find_spans(line_start, &live_map, 0..live_map.display_text.len());
+                        let runs = apply_find_to_runs(runs, &find_spans, self.theme);
                         let shaped = window.text_system().shape_line(
                             SharedString::from(live_map.display_text.clone()),
                             base_fs,
                             &runs,
                             None,
                         );
-                        let _ = shaped.paint(
-                            point(lx, cursor_y),
-                            base_lh,
-                            TextAlign::Left,
-                            None,
-                            window,
-                            cx,
-                        );
+                        paint_shaped_line(&shaped, point(lx, cursor_y), base_lh, window, cx);
                         painted_rows.push(PaintedRow {
                             y: cursor_y,
                             height: base_lh,
@@ -1427,20 +1700,15 @@ impl Element for EditorCanvas {
                                 is_header,
                                 false,
                             );
+                            let cell_find = self.live_find_spans(line_start, &cell_map, 0..cell_map.display_text.len());
+                            let runs = apply_find_to_runs(runs, &cell_find, self.theme);
                             let shaped = window.text_system().shape_line(
                                 SharedString::from(cell_map.display_text),
                                 px(self.font_size - 0.5),
                                 &runs,
                                 None,
                             );
-                            let _ = shaped.paint(
-                                point(cx_off, cursor_y + px(2.0)),
-                                base_lh,
-                                TextAlign::Left,
-                                None,
-                                window,
-                                cx,
-                            );
+                            paint_shaped_line(&shaped, point(cx_off, cursor_y + px(2.0)), base_lh, window, cx);
                             cx_off += cell_w;
                             if ci + 1 < col_widths.len() {
                                 let vline = Bounds {
@@ -1504,6 +1772,8 @@ impl Element for EditorCanvas {
                                     false,
                                     false,
                                 );
+                                let find_spans = self.live_find_spans(line_start, &live_map, seg.clone());
+                                let runs = apply_find_to_runs(runs, &find_spans, self.theme);
                                 let shaped = window.text_system().shape_line(
                                     SharedString::from(seg_text.to_owned()),
                                     base_fs,
@@ -1520,14 +1790,7 @@ impl Element for EditorCanvas {
                                     &live_map.spans,
                                     self.theme.inline_code_bg,
                                 );
-                                let _ = shaped.paint(
-                                    point(text_origin_x, cursor_y),
-                                    base_lh,
-                                    TextAlign::Left,
-                                    None,
-                                    window,
-                                    cx,
-                                );
+                                paint_shaped_line(&shaped, point(text_origin_x, cursor_y), base_lh, window, cx);
                                 painted_rows.push(PaintedRow {
                                     y: cursor_y,
                                     height: base_lh,
@@ -1605,35 +1868,14 @@ impl Element for EditorCanvas {
                                     &mono_font,
                                     self.theme,
                                 );
+                                let raw_find = self.raw_find_spans(seg_byte_start..seg_byte_end);
+                                let runs = apply_find_to_runs(runs, &raw_find, self.theme);
                                 let shaped = window.text_system().shape_line(
                                     SharedString::from(seg_text.to_owned()),
                                     base_fs,
                                     &runs,
                                     None,
                                 );
-
-                                // Find match highlights
-                                for (mi, mr) in self.find_matches.iter().enumerate() {
-                                    if mr.end <= seg_byte_start || mr.start >= seg_byte_end {
-                                        continue;
-                                    }
-                                    let s = mr.start.max(seg_byte_start) - seg_byte_start;
-                                    let e = mr.end.min(seg_byte_end) - seg_byte_start;
-                                    let x0 = text_origin_x + shaped.x_for_index(s);
-                                    let x1 = text_origin_x + shaped.x_for_index(e);
-                                    let color = if self.active_match == Some(mi) {
-                                        self.theme.match_active_bg
-                                    } else {
-                                        self.theme.match_bg
-                                    };
-                                    window.paint_quad(fill(
-                                        Bounds {
-                                            origin: point(x0, cursor_y),
-                                            size: size((x1 - x0).max(px(2.0)), base_lh),
-                                        },
-                                        color,
-                                    ));
-                                }
 
                                 // Selection highlight
                                 if sel_start < sel_end
@@ -1662,14 +1904,7 @@ impl Element for EditorCanvas {
                                     }
                                 }
 
-                                let _ = shaped.paint(
-                                    point(text_origin_x, cursor_y),
-                                    base_lh,
-                                    TextAlign::Left,
-                                    None,
-                                    window,
-                                    cx,
-                                );
+                                paint_shaped_line(&shaped, point(text_origin_x, cursor_y), base_lh, window, cx);
 
                                 // Caret
                                 let caret_in_row = caret >= seg_byte_start
@@ -1710,14 +1945,31 @@ impl Element for EditorCanvas {
             doc_line += 1;
         }
 
+        // Compute actual rendered overflow so variable-height Live blocks (headings, wraps, tables,
+        // Mermaid/LaTeX SVGs) never lock scrolling before the final line is visible.
+        let viewport_bottom = bounds.origin.y + bounds.size.height;
+        let remaining_lines = total_lines.saturating_sub(doc_line);
+        let pixel_overflow = f32::from(cursor_y - (viewport_bottom - px(TEXT_PADDING_Y)));
+        let overflows_bottom = remaining_lines > 0 || pixel_overflow > 0.5;
+        let observed_max_scroll = if overflows_bottom {
+            let tail_estimate =
+                (remaining_lines as f64 * self.line_height as f64) + pixel_overflow.max(0.0) as f64;
+            self.scroll_y + tail_estimate.max(self.line_height as f64)
+        } else {
+            self.scroll_y
+        };
+
         // Vertical scrollbar thumb
-        let total_content_h = total_lines as f32 * self.line_height + TEXT_PADDING_Y * 2.0;
+        let base_estimate = total_lines as f32 * self.line_height + TEXT_PADDING_Y * 2.0;
         let viewport_h = f32::from(bounds.size.height);
-        if total_content_h > viewport_h + 1.0 {
+        let effective_max_scroll = (base_estimate - viewport_h)
+            .max(observed_max_scroll as f32)
+            .max(0.0);
+        let total_content_h = viewport_h + effective_max_scroll;
+        if effective_max_scroll > 1.0 && viewport_h > 0.0 {
             let ratio = (viewport_h / total_content_h).clamp(0.04, 1.0);
             let thumb_h = (viewport_h * ratio).max(24.0);
-            let max_scroll = (total_content_h - viewport_h).max(1.0);
-            let progress = (self.scroll_y as f32 / max_scroll).clamp(0.0, 1.0);
+            let progress = (self.scroll_y as f32 / effective_max_scroll).clamp(0.0, 1.0);
             let thumb_y = bounds.origin.y + px(progress * (viewport_h - thumb_h));
             window.paint_quad(fill(
                 Bounds {
@@ -1733,10 +1985,56 @@ impl Element for EditorCanvas {
         cache.checkboxes = checkboxes;
         cache.last_bounds = bounds;
         cache.visible_lines = render_start..render_end;
+        cache.overflows_bottom = overflows_bottom;
+        cache.observed_max_scroll = observed_max_scroll;
     }
 }
 
 impl EditorCanvas {
+    fn raw_find_spans(&self, seg_doc_range: Range<usize>) -> Vec<(Range<usize>, bool)> {
+        if self.find_matches.is_empty() || seg_doc_range.start >= seg_doc_range.end {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for (mi, mr) in self.find_matches.iter().enumerate() {
+            if mr.end <= seg_doc_range.start || mr.start >= seg_doc_range.end {
+                continue;
+            }
+            let s = mr.start.max(seg_doc_range.start) - seg_doc_range.start;
+            let e = mr.end.min(seg_doc_range.end) - seg_doc_range.start;
+            if s < e {
+                out.push((s..e, self.active_match == Some(mi)));
+            }
+        }
+        out
+    }
+
+    fn live_find_spans(
+        &self,
+        doc_line_start: usize,
+        live_map: &LiveLineMap,
+        seg_display_range: Range<usize>,
+    ) -> Vec<(Range<usize>, bool)> {
+        if self.find_matches.is_empty() || seg_display_range.start >= seg_display_range.end {
+            return Vec::new();
+        }
+        let line_doc_end = doc_line_start + live_map.display_to_doc_offset(live_map.display_text.len());
+        let mut out = Vec::new();
+        for (mi, mr) in self.find_matches.iter().enumerate() {
+            if mr.end <= doc_line_start || mr.start >= line_doc_end {
+                continue;
+            }
+            let ds = live_map.doc_to_display_offset(mr.start.saturating_sub(doc_line_start));
+            let de = live_map.doc_to_display_offset(mr.end.saturating_sub(doc_line_start));
+            let s = ds.max(seg_display_range.start).saturating_sub(seg_display_range.start);
+            let e = de.min(seg_display_range.end).saturating_sub(seg_display_range.start);
+            if s < e {
+                out.push((s..e, self.active_match == Some(mi)));
+            }
+        }
+        out
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn paint_code_line(
         &self,
@@ -1780,6 +2078,8 @@ impl EditorCanvas {
 
             let spans = highlight_code_line(language, line_text);
             let runs = build_code_runs(line_text, &spans, mono_font, self.theme);
+            let code_find = self.raw_find_spans(line_start..line_start + line_text.len());
+            let runs = apply_find_to_runs(runs, &code_find, self.theme);
             let shaped = window.text_system().shape_line(
                 SharedString::from(line_text.to_owned()),
                 px(f32::from(base_fs) - 0.5),
@@ -1787,14 +2087,7 @@ impl EditorCanvas {
                 None,
             );
             let code_x = text_origin_x + px(8.0);
-            let _ = shaped.paint(
-                point(code_x, cursor_y),
-                base_lh,
-                TextAlign::Left,
-                None,
-                window,
-                cx,
-            );
+            paint_shaped_line(&shaped, point(code_x, cursor_y), base_lh, window, cx);
             painted_rows.push(PaintedRow {
                 y: cursor_y,
                 height: base_lh,
@@ -1809,6 +2102,18 @@ impl EditorCanvas {
         }
         cursor_y + base_lh
     }
+}
+
+#[inline]
+fn paint_shaped_line(
+    shaped: &ShapedLine,
+    origin: Point<Pixels>,
+    lh: Pixels,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let _ = shaped.paint_background(origin, lh, TextAlign::Left, None, window, cx);
+    let _ = shaped.paint(origin, lh, TextAlign::Left, None, window, cx);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2100,6 +2405,58 @@ fn build_live_runs(
     runs
 }
 
+/// Overlays vivid red background + crisp white foreground onto text runs intersecting Find matches.
+fn apply_find_to_runs(
+    base_runs: Vec<TextRun>,
+    matches: &[(Range<usize>, bool)],
+    theme: EditorTheme,
+) -> Vec<TextRun> {
+    if matches.is_empty() || base_runs.is_empty() {
+        return base_runs;
+    }
+
+    let mut out = Vec::with_capacity(base_runs.len() + matches.len() * 2);
+    let mut cursor = 0usize;
+
+    for run in base_runs {
+        let run_start = cursor;
+        let run_end = cursor + run.len;
+        cursor = run_end;
+
+        let mut split_pts = vec![run_start, run_end];
+        for (mr, _) in matches {
+            if mr.end > run_start && mr.start < run_end {
+                split_pts.push(mr.start.max(run_start));
+                split_pts.push(mr.end.min(run_end));
+            }
+        }
+        split_pts.sort_unstable();
+        split_pts.dedup();
+
+        for win in split_pts.windows(2) {
+            let s = win[0];
+            let e = win[1];
+            if s >= e {
+                continue;
+            }
+            let mut piece = run.clone();
+            piece.len = e - s;
+            if let Some((_, is_active)) = matches.iter().find(|(mr, _)| s >= mr.start && s < mr.end)
+            {
+                piece.color = theme.match_fg;
+                piece.background_color = Some(if *is_active {
+                    theme.match_active_bg
+                } else {
+                    theme.match_bg
+                });
+            }
+            out.push(piece);
+        }
+    }
+
+    out
+}
+
 fn build_code_runs(
     line: &str,
     spans: &[crate::code_highlight::CodeSpan],
@@ -2300,4 +2657,71 @@ fn next_word_boundary(rope: &crop::Rope, offset: usize) -> usize {
         }
     }
     win_end
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deletes_words_backward_and_forward_with_polish_utf8() {
+        let mut buf = EditorBuffer::new(1, Document::from_str_preserving("zażółć gęślą jaźń"));
+        buf.move_doc_end(false);
+        buf.delete_word_backward();
+        assert_eq!(buf.doc.rope().to_string(), "zażółć gęślą ");
+
+        buf.delete_word_backward();
+        assert_eq!(buf.doc.rope().to_string(), "zażółć ");
+
+        buf.move_doc_start(false);
+        buf.delete_word_forward();
+        assert_eq!(buf.doc.rope().to_string(), " ");
+    }
+
+    #[test]
+    fn right_click_and_find_keep_live_preview_unselected() {
+        let text = "# Title\n\n".repeat(40) + "Target **word** here\n";
+        let mut buf = EditorBuffer::new(1, Document::from_str_preserving(&text));
+        buf.clear_active_line();
+        assert!(buf.live_line_unselected);
+
+        buf.set_find_query("word".to_owned());
+        assert_eq!(buf.find_matches.len(), 1);
+        assert!(buf.live_line_unselected);
+        assert!(buf.scroll_y > 0.0);
+    }
+
+    #[test]
+    fn apply_find_to_runs_highlights_red_bg_white_fg() {
+        let theme = EditorTheme::dark();
+        let runs = vec![TextRun {
+            len: 10,
+            font: default_mono_font(),
+            color: theme.fg,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        }];
+        let out = apply_find_to_runs(runs, &[(2..6, true)], theme);
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[1].len, 4);
+        assert_eq!(out[1].color, theme.match_fg);
+        assert_eq!(out[1].background_color, Some(theme.match_active_bg));
+    }
+
+    #[test]
+    fn max_scroll_y_respects_rendered_overflow_for_tall_live_blocks() {
+        let mut buf = EditorBuffer::new(1, Document::from_str_preserving("# H1\n# H2\nlast\n"));
+        {
+            let mut cache = buf.layout.borrow_mut();
+            // Viewport looks taller than line_count * line_height (3 * 22 = 66 < 400),
+            // yet paint reported actual Live Preview overflow.
+            cache.last_bounds.size.height = px(400.0);
+            cache.overflows_bottom = true;
+            cache.observed_max_scroll = 140.0;
+        }
+        assert!(buf.max_scroll_y() >= 140.0);
+        buf.scroll_by(100.0);
+        assert_eq!(buf.scroll_y, 100.0);
+    }
 }

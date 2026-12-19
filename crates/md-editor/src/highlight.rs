@@ -139,6 +139,9 @@ fn compute_highlights(engine: &mut MarkdownEngine, job: HighlightJob) -> Highlig
     let mut lines = vec![Vec::<LineSpan>::new(); end_line - start_line];
 
     if use_ts {
+        // Snapshots arrive coalesced across edits, undo/redo, and tab switches without
+        // per-edit `InputEdit` deltas, so reset before parsing to avoid stale tree offsets.
+        engine.reset();
         if job.rope.byte_len() <= MAX_FULL_PARSE_BYTES {
             engine.parse(&job.rope);
         } else {
@@ -292,14 +295,15 @@ fn push_byte_range(
         return;
     }
     let total = rope.byte_len();
-    let rs = range.start.min(total);
-    let re = range.end.min(total);
+    let rs = floor_char_boundary(rope, range.start.min(total));
+    let re = floor_char_boundary(rope, range.end.min(total));
     if rs >= re {
         return;
     }
 
     let first = rope.line_of_byte(rs).max(start_line);
-    let last = rope.line_of_byte(re.saturating_sub(1)).min(end_line.saturating_sub(1));
+    let last_probe = floor_char_boundary(rope, re.saturating_sub(1));
+    let last = rope.line_of_byte(last_probe).min(end_line.saturating_sub(1));
 
     for line_idx in first..=last {
         let line_start = rope.byte_of_line(line_idx);
@@ -316,6 +320,15 @@ fn push_byte_range(
             });
         }
     }
+}
+
+#[inline]
+fn floor_char_boundary(rope: &Rope, mut offset: usize) -> usize {
+    offset = offset.min(rope.byte_len());
+    while offset > 0 && !rope.is_char_boundary(offset) {
+        offset -= 1;
+    }
+    offset
 }
 
 fn highlight_line_fast(line: &str, out: &mut Vec<LineSpan>) {
@@ -358,5 +371,71 @@ fn highlight_line_fast(line: &str, out: &mut Vec<LineSpan>) {
             bold: false,
             italic: false,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handles_multibyte_utf8_emdash_and_polish_spans() {
+        let text = "## Workspace — zażółć gęślą jaźń\n- `crates/md-core` — Pure Rust.\n";
+        let rope = Rope::from(text);
+        let mut engine = MarkdownEngine::new();
+        let result = compute_highlights(
+            &mut engine,
+            HighlightJob {
+                doc_id: 1,
+                version: 1,
+                rope: rope.clone(),
+                visible_lines: 0..rope.line_len(),
+            },
+        );
+        assert!(!result.lines.is_empty());
+
+        // Mid-character raw range (inside '—') must snap cleanly instead of panicking.
+        let emdash = text.find('—').unwrap();
+        let mut lines = vec![Vec::new(); rope.line_len()];
+        push_byte_range(
+            &rope,
+            0,
+            rope.line_len(),
+            emdash + 1..emdash + 2,
+            TokenKind::Heading,
+            true,
+            false,
+            &mut lines,
+        );
+    }
+
+    #[test]
+    fn switching_and_shrinking_documents_never_uses_stale_tree() {
+        let mut engine = MarkdownEngine::new();
+        let longer = Rope::from("# Longer Heading\n\nParagraph with **bold** text and extra bytes.\n");
+        let r1 = compute_highlights(
+            &mut engine,
+            HighlightJob {
+                doc_id: 1,
+                version: 1,
+                rope: longer.clone(),
+                visible_lines: 0..longer.line_len(),
+            },
+        );
+        assert!(!r1.lines.is_empty());
+
+        // Immediately parse a shorter document / edited snapshot on the same engine.
+        let shorter = Rope::from("# Short\n\nHi\n");
+        let r2 = compute_highlights(
+            &mut engine,
+            HighlightJob {
+                doc_id: 2,
+                version: 1,
+                rope: shorter.clone(),
+                visible_lines: 0..shorter.line_len(),
+            },
+        );
+        assert_eq!(r2.doc_id, 2);
+        assert!(!r2.lines.is_empty());
     }
 }

@@ -84,6 +84,12 @@ impl MarkdownEngine {
         }
     }
 
+    /// Clears any cached syntax tree (call before parsing a different document or un-edited snapshot).
+    #[inline]
+    pub fn reset(&mut self) {
+        self.block_tree = None;
+    }
+
     #[inline]
     pub fn block_tree(&self) -> Option<&Tree> {
         self.block_tree.as_ref()
@@ -294,7 +300,11 @@ fn parse_inline_node(parser: &mut Parser, rope: &Rope, node: Node<'_>) -> Option
     ranges.push(range);
 
     parser.set_included_ranges(&ranges).ok()?;
-    let slice = rope.byte_slice(..node.end_byte());
+    let mut end = node.end_byte().min(rope.byte_len());
+    while end > 0 && !rope.is_char_boundary(end) {
+        end -= 1;
+    }
+    let slice = rope.byte_slice(..end);
     let mut byte_cursor = RopeByteCursor::new(slice);
     parser.parse_with_options(
         &mut |byte_idx, _point| byte_cursor.chunk_at(byte_idx),
