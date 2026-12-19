@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -60,6 +61,17 @@ struct ImageHit {
     key: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct HeightCacheKey {
+    doc_version: u64,
+    view_mode: u8,
+    live_line_unselected: bool,
+    soft_wrap: bool,
+    width_px: u32,
+    font_size_bits: u32,
+    line_height_bits: u32,
+}
+
 #[derive(Default)]
 struct LayoutCache {
     rows: Vec<PaintedRow>,
@@ -71,6 +83,92 @@ struct LayoutCache {
     overflows_bottom: bool,
     /// Minimum scroll limit derived from the actual rendered height of headings, wraps, tables, and SVGs.
     observed_max_scroll: f64,
+    /// Sparse map of `doc_line -> measured height in px` for lines whose height differs from `line_height`.
+    height_overrides: BTreeMap<usize, f32>,
+    height_key: HeightCacheKey,
+}
+
+impl LayoutCache {
+    fn line_height_for(&self, line: usize, default_lh: f32) -> f32 {
+        self.height_overrides.get(&line).copied().unwrap_or(default_lh)
+    }
+
+    fn set_measured_height(&mut self, line: usize, measured_h: f32, default_lh: f32) {
+        if (measured_h - default_lh).abs() < 0.25 {
+            self.height_overrides.remove(&line);
+        } else {
+            self.height_overrides.insert(line, measured_h);
+        }
+    }
+
+    fn total_doc_height(&self, total_lines: usize, default_lh: f32) -> f64 {
+        let base = total_lines as f64 * default_lh as f64;
+        let delta: f64 = self
+            .height_overrides
+            .values()
+            .map(|&h| (h - default_lh) as f64)
+            .sum();
+        (base + delta).max(default_lh as f64)
+    }
+
+    fn y_of_line(&self, target_line: usize, default_lh: f32) -> f64 {
+        let base = target_line as f64 * default_lh as f64;
+        let delta: f64 = self
+            .height_overrides
+            .range(..target_line)
+            .map(|(_, &h)| (h - default_lh) as f64)
+            .sum();
+        (base + delta).max(0.0)
+    }
+
+    fn line_at_scroll_y(&self, scroll_y: f64, total_lines: usize, default_lh: f32) -> (usize, f32) {
+        let lh = default_lh.max(1.0) as f64;
+        let target = scroll_y.max(0.0);
+        if total_lines == 0 {
+            return (0, 0.0);
+        }
+        if self.height_overrides.is_empty() {
+            let line = ((target / lh).floor() as usize).min(total_lines.saturating_sub(1));
+            let sub = (target - line as f64 * lh).max(0.0) as f32;
+            return (line, sub);
+        }
+
+        let mut prev_line = 0usize;
+        let mut y_acc = 0.0f64;
+        for (&ov_line, &ov_h) in &self.height_overrides {
+            if ov_line >= total_lines {
+                break;
+            }
+            if ov_line > prev_line {
+                let gap_lines = ov_line - prev_line;
+                let gap_h = gap_lines as f64 * lh;
+                if y_acc + gap_h > target {
+                    let offset_lines = ((target - y_acc) / lh).floor() as usize;
+                    let line = prev_line + offset_lines;
+                    let sub = (target - (y_acc + offset_lines as f64 * lh)).max(0.0) as f32;
+                    return (line, sub);
+                }
+                y_acc += gap_h;
+            }
+            let h = ov_h.max(0.0) as f64;
+            if y_acc + h > target {
+                return (ov_line, (target - y_acc).max(0.0) as f32);
+            }
+            y_acc += h;
+            prev_line = ov_line + 1;
+        }
+
+        if prev_line < total_lines {
+            let remaining = total_lines - prev_line;
+            let offset_lines = ((target - y_acc) / lh).floor().max(0.0) as usize;
+            let clamped = offset_lines.min(remaining.saturating_sub(1));
+            let line = prev_line + clamped;
+            let sub = (target - (y_acc + clamped as f64 * lh)).max(0.0) as f32;
+            return (line, sub);
+        }
+
+        (total_lines.saturating_sub(1), 0.0)
+    }
 }
 
 /// Heading entry displayed inside the collapsible Outline sidebar.
@@ -549,11 +647,11 @@ impl EditorBuffer {
     pub fn max_scroll_y(&self) -> f64 {
         let cache = self.layout.borrow();
         let viewport_h = f32::from(cache.last_bounds.size.height) as f64;
-        let line_estimate = (self.doc.line_count().max(1) as f64 * self.line_height as f64
+        let line_estimate = (cache.total_doc_height(self.doc.line_count().max(1), self.line_height)
             + TEXT_PADDING_Y as f64 * 2.0
             - viewport_h)
             .max(0.0);
-        // Never clamp below the actual rendered overflow (e.g. tall headings, wraps, tables, SVGs).
+        // Never clamp below the actual rendered overflow (e.g. tall headings, wraps, tables, SVGs, images).
         let observed = if cache.overflows_bottom {
             cache.observed_max_scroll
         } else {
@@ -564,11 +662,17 @@ impl EditorBuffer {
 
     pub fn ensure_caret_visible(&mut self) {
         let head = self.doc.selection().head.min(self.doc.byte_len());
-        let line = self.doc.rope().line_of_byte(head) as f64;
-        let line_top = line * self.line_height as f64;
-        let line_bottom = line_top + self.line_height as f64;
+        let line = self.doc.rope().line_of_byte(head);
+        let (line_top, line_h, viewport_h) = {
+            let cache = self.layout.borrow();
+            (
+                cache.y_of_line(line, self.line_height),
+                cache.line_height_for(line, self.line_height) as f64,
+                f32::from(cache.last_bounds.size.height) as f64,
+            )
+        };
+        let line_bottom = line_top + line_h.max(self.line_height as f64);
 
-        let viewport_h = f32::from(self.layout.borrow().last_bounds.size.height) as f64;
         if viewport_h <= self.line_height as f64 {
             return;
         }
@@ -917,6 +1021,7 @@ impl EditorBuffer {
 /// Low-level custom GPUI `Element` rendering Raw mode or Live Preview with strict viewport culling.
 pub struct EditorCanvas {
     pub doc_id: u64,
+    doc_version: u64,
     rope: crop::Rope,
     view_mode: ViewMode,
     live_line_unselected: bool,
@@ -949,6 +1054,7 @@ impl EditorCanvas {
 
         Self {
             doc_id: buffer.id,
+            doc_version: buffer.doc.version(),
             rope: buffer.doc.snapshot(),
             view_mode: buffer.view_mode,
             live_line_unselected: buffer.live_line_unselected,
@@ -1066,16 +1172,35 @@ impl Element for EditorCanvas {
             window.paint_quad(fill(divider_bounds, self.theme.border));
         }
 
+        let height_key = HeightCacheKey {
+            doc_version: self.doc_version,
+            view_mode: if self.view_mode == ViewMode::Live { 0 } else { 1 },
+            live_line_unselected: self.live_line_unselected,
+            soft_wrap: self.soft_wrap,
+            width_px: f32::from(content_width).round().max(0.0) as u32,
+            font_size_bits: self.font_size.to_bits(),
+            line_height_bits: self.line_height.to_bits(),
+        };
+        let (sub_pixel_y, render_start, overscan_h) = {
+            let mut cache = self.layout.borrow_mut();
+            if cache.height_key != height_key {
+                cache.height_overrides.clear();
+                cache.height_key = height_key;
+            }
+            let (first, sub) = cache.line_at_scroll_y(self.scroll_y, total_lines, self.line_height);
+            let mut start = first;
+            let mut back_h = 0.0f32;
+            let mut back = 0usize;
+            while start > 0 && back < OVERSCAN_LINES {
+                start -= 1;
+                back_h += cache.line_height_for(start, self.line_height);
+                back += 1;
+            }
+            (sub, start, back_h)
+        };
+
         let visible_count =
             ((f32::from(bounds.size.height) / self.line_height).ceil() as usize).saturating_add(1);
-        let first_doc_line = (self.scroll_y / self.line_height as f64).floor().max(0.0) as usize;
-        let render_start = first_doc_line.saturating_sub(OVERSCAN_LINES).min(total_lines);
-        let render_end = first_doc_line
-            .saturating_add(visible_count)
-            .saturating_add(OVERSCAN_LINES)
-            .min(total_lines);
-
-        let sub_pixel_y = (self.scroll_y - first_doc_line as f64 * self.line_height as f64) as f32;
         let base_y = bounds.origin.y + px(TEXT_PADDING_Y - sub_pixel_y);
 
         let (sel_start, sel_end) = self.selection.range();
@@ -1087,18 +1212,20 @@ impl Element for EditorCanvas {
         let mut painted_rows: Vec<PaintedRow> = Vec::with_capacity(visible_count + OVERSCAN_LINES);
         let mut checkboxes: Vec<CheckboxHit> = Vec::new();
         let mut image_hits: Vec<ImageHit> = Vec::new();
-        let mut cursor_y = base_y - px((first_doc_line - render_start) as f32 * self.line_height);
+        let mut measured_heights: Vec<(usize, f32)> = Vec::with_capacity(visible_count + OVERSCAN_LINES);
+        let mut cursor_y = base_y - px(overscan_h);
         let max_y = bounds.origin.y + bounds.size.height + base_lh * 2.0;
         let min_y = bounds.origin.y - base_lh * 6.0;
 
         let mut doc_line = render_start;
-        while doc_line < render_end {
+        while doc_line < total_lines {
             if doc_line >= self.rope.line_len() && doc_line > 0 {
                 break;
             }
             if cursor_y > max_y {
                 break;
             }
+            let line_y_before = cursor_y;
 
             let line_start = line_byte_start(&self.rope, doc_line);
             let line_text = read_line_string(&self.rope, doc_line);
@@ -1189,7 +1316,12 @@ impl Element for EditorCanvas {
                                         jump_to_offset: Some(line_start),
                                     });
                                 }
-                                cursor_y += draw_h + px(12.0);
+                                let block_h = draw_h + px(12.0);
+                                cursor_y += block_h;
+                                measured_heights.push((group.start_line, f32::from(block_h)));
+                                for hidden_line in (group.start_line + 1)..=group.end_line {
+                                    measured_heights.push((hidden_line, 0.0));
+                                }
                                 doc_line = group.end_line + 1;
                                 continue;
                             }
@@ -1386,6 +1518,7 @@ impl Element for EditorCanvas {
                         });
                     }
                     cursor_y = row_start_y + total_h;
+                    measured_heights.push((doc_line, f32::from(total_h)));
                     doc_line += 1;
                     continue;
                 }
@@ -2166,11 +2299,23 @@ impl Element for EditorCanvas {
                 }
             }
 
+            measured_heights.push((doc_line, f32::from(cursor_y - line_y_before)));
             doc_line += 1;
         }
 
-        // Compute actual rendered overflow so variable-height Live blocks (headings, wraps, tables,
-        // Mermaid/LaTeX SVGs) never lock scrolling before the final line is visible.
+        let render_end = doc_line;
+
+        // Update sparse measured line heights so variable-height Live blocks (headings, wraps,
+        // tables, SVGs, images) scroll smoothly without jumping when leaving the overscan window.
+        let total_doc_h = {
+            let mut cache = self.layout.borrow_mut();
+            for (line, h) in measured_heights {
+                cache.set_measured_height(line, h, self.line_height);
+            }
+            cache.total_doc_height(total_lines, self.line_height)
+        };
+
+        // Compute actual rendered overflow so scrolling always reaches the final line cleanly.
         let viewport_bottom = bounds.origin.y + bounds.size.height;
         let remaining_lines = total_lines.saturating_sub(doc_line);
         let pixel_overflow = f32::from(cursor_y - (viewport_bottom - px(TEXT_PADDING_Y)));
@@ -2184,7 +2329,7 @@ impl Element for EditorCanvas {
         };
 
         // Vertical scrollbar thumb
-        let base_estimate = total_lines as f32 * self.line_height + TEXT_PADDING_Y * 2.0;
+        let base_estimate = total_doc_h as f32 + TEXT_PADDING_Y * 2.0;
         let viewport_h = f32::from(bounds.size.height);
         let effective_max_scroll = (base_estimate - viewport_h)
             .max(observed_max_scroll as f32)
@@ -2965,5 +3110,27 @@ mod tests {
         buf.replace_query = "ITEM".to_owned();
         assert_eq!(buf.replace_all(), 2);
         assert_eq!(buf.doc.rope().to_string(), "qux bar foo\nbaz ITEM ITEM\n");
+    }
+
+    #[test]
+    fn variable_height_scroll_does_not_skip_lines_past_tall_image() {
+        let mut cache = LayoutCache::default();
+        let lh = 22.0f32;
+        let total = 30usize;
+        // Line 10 is a 560px image.
+        cache.set_measured_height(10, 560.0, lh);
+
+        assert!((cache.total_doc_height(total, lh) - (29.0 * 22.0 + 560.0)).abs() < 0.01);
+        assert!((cache.y_of_line(11, lh) - (10.0 * 22.0 + 560.0)).abs() < 0.01);
+
+        // Inside the tall image: must stay on line 10 with smooth sub-pixel offset.
+        let (l_mid, sub_mid) = cache.line_at_scroll_y(10.0 * 22.0 + 300.0, total, lh);
+        assert_eq!(l_mid, 10);
+        assert!((sub_mid - 300.0).abs() < 0.01);
+
+        // Right after the image: must land smoothly on line 11 (not jump past sections).
+        let (l_after, sub_after) = cache.line_at_scroll_y(10.0 * 22.0 + 570.0, total, lh);
+        assert_eq!(l_after, 11);
+        assert!((sub_after - 10.0).abs() < 0.01);
     }
 }
