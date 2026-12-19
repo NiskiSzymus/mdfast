@@ -1,6 +1,7 @@
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Instant;
 
@@ -14,6 +15,10 @@ use regex::RegexBuilder;
 
 use crate::code_highlight::highlight_code_line;
 use crate::highlight::{HighlightResult, LineSpan, TokenKind};
+use crate::image_cache::{
+    ImageCache, ImageLookup, InlineSegment, RemoteImagePolicy, hash_image, parse_line_images,
+    split_inline_segments,
+};
 use crate::latex::render_math_svg;
 use crate::live_preview::{
     BlockGroup, BlockGroupKind, LineKind, LiveBlockIndex, LiveLineMap, LiveSpan, LiveStyleRole,
@@ -53,16 +58,120 @@ struct CheckboxHit {
     checked: bool,
 }
 
+struct ImageHit {
+    bounds: Bounds<Pixels>,
+    key: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct HeightCacheKey {
+    doc_version: u64,
+    view_mode: u8,
+    font_size_bits: u32,
+    line_height_bits: u32,
+}
+
 #[derive(Default)]
 struct LayoutCache {
     rows: Vec<PaintedRow>,
     checkboxes: Vec<CheckboxHit>,
+    image_hits: Vec<ImageHit>,
     last_bounds: Bounds<Pixels>,
     visible_lines: Range<usize>,
     /// True when the last rendered frame still had lines or pixels extending past the bottom edge.
     overflows_bottom: bool,
     /// Minimum scroll limit derived from the actual rendered height of headings, wraps, tables, and SVGs.
     observed_max_scroll: f64,
+    /// Sparse map of `doc_line -> measured height in px` for lines whose height differs from `line_height`.
+    height_overrides: BTreeMap<usize, f32>,
+    height_key: HeightCacheKey,
+}
+
+impl LayoutCache {
+    fn line_height_for(&self, line: usize, default_lh: f32) -> f32 {
+        self.height_overrides.get(&line).copied().unwrap_or(default_lh)
+    }
+
+    fn set_measured_height(&mut self, line: usize, measured_h: f32, default_lh: f32) {
+        if (measured_h - default_lh).abs() < 0.25 {
+            self.height_overrides.remove(&line);
+        } else {
+            self.height_overrides.insert(line, measured_h);
+        }
+    }
+
+    fn total_doc_height(&self, total_lines: usize, default_lh: f32) -> f64 {
+        let base = total_lines as f64 * default_lh as f64;
+        let delta: f64 = self
+            .height_overrides
+            .values()
+            .map(|&h| (h - default_lh) as f64)
+            .sum();
+        (base + delta).max(default_lh as f64)
+    }
+
+    fn y_of_line(&self, target_line: usize, default_lh: f32) -> f64 {
+        let base = target_line as f64 * default_lh as f64;
+        let delta: f64 = self
+            .height_overrides
+            .range(..target_line)
+            .map(|(_, &h)| (h - default_lh) as f64)
+            .sum();
+        (base + delta).max(0.0)
+    }
+
+    fn line_at_scroll_y(&self, scroll_y: f64, total_lines: usize, default_lh: f32) -> (usize, f32) {
+        let lh = default_lh.max(1.0) as f64;
+        let target = scroll_y.max(0.0);
+        if total_lines == 0 {
+            return (0, 0.0);
+        }
+        if self.height_overrides.is_empty() {
+            let line = ((target / lh).floor() as usize).min(total_lines.saturating_sub(1));
+            let sub = (target - line as f64 * lh).max(0.0) as f32;
+            return (line, sub);
+        }
+
+        let mut prev_line = 0usize;
+        let mut y_acc = 0.0f64;
+        for (&ov_line, &ov_h) in &self.height_overrides {
+            if ov_line >= total_lines {
+                break;
+            }
+            if ov_line > prev_line {
+                let gap_lines = ov_line - prev_line;
+                let gap_h = gap_lines as f64 * lh;
+                if y_acc + gap_h > target {
+                    let offset_lines = ((target - y_acc) / lh).floor() as usize;
+                    let line = prev_line + offset_lines;
+                    let sub = (target - (y_acc + offset_lines as f64 * lh)).max(0.0) as f32;
+                    return (line, sub);
+                }
+                y_acc += gap_h;
+            }
+            let h = ov_h.max(0.0) as f64;
+            if y_acc + h > target {
+                return (ov_line, (target - y_acc).max(0.0) as f32);
+            }
+            y_acc += h;
+            prev_line = ov_line + 1;
+        }
+
+        if prev_line < total_lines {
+            let remaining = total_lines - prev_line;
+            let offset_lines = ((target - y_acc) / lh).floor().max(0.0) as usize;
+            let clamped = offset_lines.min(remaining.saturating_sub(1));
+            let line = prev_line + clamped;
+            let sub = if offset_lines >= remaining {
+                0.0
+            } else {
+                (target - (y_acc + clamped as f64 * lh)).clamp(0.0, (lh - 1.0).max(0.0)) as f32
+            };
+            return (line, sub);
+        }
+
+        (total_lines.saturating_sub(1), 0.0)
+    }
 }
 
 /// Heading entry displayed inside the collapsible Outline sidebar.
@@ -103,6 +212,9 @@ pub struct EditorBuffer {
     block_index: LiveBlockIndex,
     block_index_valid: bool,
     diagrams: Rc<RefCell<DiagramCache>>,
+    images: Rc<RefCell<ImageCache>>,
+    pub remote_image_policy: RemoteImagePolicy,
+    pub remote_image_policy_ready: bool,
     layout: Rc<RefCell<LayoutCache>>,
 }
 
@@ -137,8 +249,15 @@ impl EditorBuffer {
             block_index: LiveBlockIndex::default(),
             block_index_valid: false,
             diagrams: Rc::new(RefCell::new(DiagramCache::new())),
+            images: Rc::new(RefCell::new(ImageCache::new())),
+            remote_image_policy: RemoteImagePolicy::Auto,
+            remote_image_policy_ready: true,
             layout: Rc::new(RefCell::new(LayoutCache::default())),
         }
+    }
+
+    pub fn set_image_cache(&mut self, cache: Rc<RefCell<ImageCache>>) {
+        self.images = cache;
     }
 
     pub fn ensure_block_index(&mut self) -> &LiveBlockIndex {
@@ -152,6 +271,44 @@ impl EditorBuffer {
 
     pub fn toggle_view_mode(&mut self) {
         self.view_mode = self.view_mode.toggle();
+        self.reanchor_scroll_after_layout_change(true);
+    }
+
+    pub fn toggle_soft_wrap(&mut self) {
+        self.soft_wrap = !self.soft_wrap;
+        self.reanchor_scroll_after_layout_change(false);
+    }
+
+    pub fn toggle_line_numbers(&mut self) {
+        self.show_line_numbers = !self.show_line_numbers;
+        self.reanchor_scroll_after_layout_change(false);
+    }
+
+    /// Anchors scroll to the previously top visible line so toggling Raw/Live, Wrap, or Line
+    /// Numbers keeps the user near the same content instead of jumping to top or blank space.
+    /// When staying in the same view mode (`Wrap` / `Lines`), keep `height_overrides` so
+    /// off-screen images and SVGs don't temporarily collapse and clamp scroll back to 0.
+    fn reanchor_scroll_after_layout_change(&mut self, clear_heights: bool) {
+        let total_lines = self.doc.line_count().max(1);
+        let (top_line, sub_y, viewport_h, total_h) = {
+            let mut cache = self.layout.borrow_mut();
+            let (top, sub) = cache.line_at_scroll_y(self.scroll_y, total_lines, self.line_height);
+            let vh = f32::from(cache.last_bounds.size.height) as f64;
+            if clear_heights {
+                cache.height_overrides.clear();
+            }
+            cache.overflows_bottom = false;
+            cache.observed_max_scroll = 0.0;
+            let th = cache.total_doc_height(total_lines, self.line_height);
+            (top, sub, vh, th)
+        };
+        let new_max = (total_h + TEXT_PADDING_Y as f64 * 2.0 - viewport_h).max(0.0);
+        if clear_heights {
+            self.scroll_y = (top_line as f64 * self.line_height as f64).clamp(0.0, new_max);
+        } else {
+            let top_y = self.layout.borrow().y_of_line(top_line, self.line_height);
+            self.scroll_y = (top_y + sub_y as f64).clamp(0.0, new_max);
+        }
     }
 
     /// Clears active-line edit mode in Live Preview so every line renders formatted.
@@ -533,11 +690,11 @@ impl EditorBuffer {
     pub fn max_scroll_y(&self) -> f64 {
         let cache = self.layout.borrow();
         let viewport_h = f32::from(cache.last_bounds.size.height) as f64;
-        let line_estimate = (self.doc.line_count().max(1) as f64 * self.line_height as f64
+        let line_estimate = (cache.total_doc_height(self.doc.line_count().max(1), self.line_height)
             + TEXT_PADDING_Y as f64 * 2.0
             - viewport_h)
             .max(0.0);
-        // Never clamp below the actual rendered overflow (e.g. tall headings, wraps, tables, SVGs).
+        // Never clamp below the actual rendered overflow (e.g. tall headings, wraps, tables, SVGs, images).
         let observed = if cache.overflows_bottom {
             cache.observed_max_scroll
         } else {
@@ -548,11 +705,17 @@ impl EditorBuffer {
 
     pub fn ensure_caret_visible(&mut self) {
         let head = self.doc.selection().head.min(self.doc.byte_len());
-        let line = self.doc.rope().line_of_byte(head) as f64;
-        let line_top = line * self.line_height as f64;
-        let line_bottom = line_top + self.line_height as f64;
+        let line = self.doc.rope().line_of_byte(head);
+        let (line_top, line_h, viewport_h) = {
+            let cache = self.layout.borrow();
+            (
+                cache.y_of_line(line, self.line_height),
+                cache.line_height_for(line, self.line_height) as f64,
+                f32::from(cache.last_bounds.size.height) as f64,
+            )
+        };
+        let line_bottom = line_top + line_h.max(self.line_height as f64);
 
-        let viewport_h = f32::from(self.layout.borrow().last_bounds.size.height) as f64;
         if viewport_h <= self.line_height as f64 {
             return;
         }
@@ -570,26 +733,38 @@ impl EditorBuffer {
     }
 
     /// Handles a mouse-down click inside the editor canvas.
-    /// Returns `true` if the click toggled a Live Preview task checkbox.
+    /// Returns `true` if the click toggled a Live Preview checkbox or triggered an image load.
     pub fn handle_click(&mut self, pos: Point<Pixels>, extend: bool) -> bool {
         if !extend {
-            let hit = {
+            let (cb_hit, img_hit) = {
                 let cache = self.layout.borrow();
-                cache.checkboxes.iter().find_map(|cb| {
+                let cb = cache.checkboxes.iter().find_map(|cb| {
                     if cb.bounds.contains(&pos) {
                         Some((cb.doc_line, cb.checkbox_range.clone(), cb.checked))
                     } else {
                         None
                     }
-                })
+                });
+                let img = cache.image_hits.iter().find_map(|ih| {
+                    if ih.bounds.contains(&pos) {
+                        Some(ih.key)
+                    } else {
+                        None
+                    }
+                });
+                (cb, img)
             };
-            if let Some((doc_line, range, checked)) = hit {
+            if let Some((doc_line, range, checked)) = cb_hit {
                 let line_start = self.doc.rope().byte_of_line(doc_line);
                 let replacement = if checked { "[ ]" } else { "[x]" };
                 let _ = self
                     .doc
                     .replace_range(line_start + range.start, line_start + range.end, replacement);
                 self.block_index_valid = false;
+                return true;
+            }
+            if let Some(key) = img_hit {
+                self.images.borrow_mut().allow_and_retry(key);
                 return true;
             }
         }
@@ -907,6 +1082,7 @@ impl EditorBuffer {
 /// Low-level custom GPUI `Element` rendering Raw mode or Live Preview with strict viewport culling.
 pub struct EditorCanvas {
     pub doc_id: u64,
+    doc_version: u64,
     rope: crop::Rope,
     view_mode: ViewMode,
     live_line_unselected: bool,
@@ -923,6 +1099,10 @@ pub struct EditorCanvas {
     find_matches: Vec<Range<usize>>,
     active_match: Option<usize>,
     diagrams: Rc<RefCell<DiagramCache>>,
+    images: Rc<RefCell<ImageCache>>,
+    doc_base_dir: Option<PathBuf>,
+    remote_image_policy: RemoteImagePolicy,
+    remote_image_policy_ready: bool,
     layout: Rc<RefCell<LayoutCache>>,
 }
 
@@ -936,6 +1116,7 @@ impl EditorCanvas {
 
         Self {
             doc_id: buffer.id,
+            doc_version: buffer.doc.version(),
             rope: buffer.doc.snapshot(),
             view_mode: buffer.view_mode,
             live_line_unselected: buffer.live_line_unselected,
@@ -952,6 +1133,10 @@ impl EditorCanvas {
             find_matches: buffer.find_matches.clone(),
             active_match: buffer.active_match,
             diagrams: Rc::clone(&buffer.diagrams),
+            images: Rc::clone(&buffer.images),
+            doc_base_dir: buffer.doc.path().and_then(|p| p.parent().map(Path::to_path_buf)),
+            remote_image_policy: buffer.remote_image_policy,
+            remote_image_policy_ready: buffer.remote_image_policy_ready,
             layout: Rc::clone(&buffer.layout),
         }
     }
@@ -1050,16 +1235,32 @@ impl Element for EditorCanvas {
             window.paint_quad(fill(divider_bounds, self.theme.border));
         }
 
+        let height_key = HeightCacheKey {
+            doc_version: self.doc_version,
+            view_mode: if self.view_mode == ViewMode::Live { 0 } else { 1 },
+            font_size_bits: self.font_size.to_bits(),
+            line_height_bits: self.line_height.to_bits(),
+        };
+        let (sub_pixel_y, render_start, overscan_h) = {
+            let mut cache = self.layout.borrow_mut();
+            if cache.height_key != height_key {
+                cache.height_overrides.clear();
+                cache.height_key = height_key;
+            }
+            let (first, sub) = cache.line_at_scroll_y(self.scroll_y, total_lines, self.line_height);
+            let mut start = first;
+            let mut back_h = 0.0f32;
+            let mut back = 0usize;
+            while start > 0 && back < OVERSCAN_LINES {
+                start -= 1;
+                back_h += cache.line_height_for(start, self.line_height);
+                back += 1;
+            }
+            (sub, start, back_h)
+        };
+
         let visible_count =
             ((f32::from(bounds.size.height) / self.line_height).ceil() as usize).saturating_add(1);
-        let first_doc_line = (self.scroll_y / self.line_height as f64).floor().max(0.0) as usize;
-        let render_start = first_doc_line.saturating_sub(OVERSCAN_LINES).min(total_lines);
-        let render_end = first_doc_line
-            .saturating_add(visible_count)
-            .saturating_add(OVERSCAN_LINES)
-            .min(total_lines);
-
-        let sub_pixel_y = (self.scroll_y - first_doc_line as f64 * self.line_height as f64) as f32;
         let base_y = bounds.origin.y + px(TEXT_PADDING_Y - sub_pixel_y);
 
         let (sel_start, sel_end) = self.selection.range();
@@ -1070,18 +1271,21 @@ impl Element for EditorCanvas {
 
         let mut painted_rows: Vec<PaintedRow> = Vec::with_capacity(visible_count + OVERSCAN_LINES);
         let mut checkboxes: Vec<CheckboxHit> = Vec::new();
-        let mut cursor_y = base_y - px((first_doc_line - render_start) as f32 * self.line_height);
+        let mut image_hits: Vec<ImageHit> = Vec::new();
+        let mut measured_heights: Vec<(usize, f32)> = Vec::with_capacity(visible_count + OVERSCAN_LINES);
+        let mut cursor_y = base_y - px(overscan_h);
         let max_y = bounds.origin.y + bounds.size.height + base_lh * 2.0;
         let min_y = bounds.origin.y - base_lh * 6.0;
 
         let mut doc_line = render_start;
-        while doc_line < render_end {
+        while doc_line < total_lines {
             if doc_line >= self.rope.line_len() && doc_line > 0 {
                 break;
             }
             if cursor_y > max_y {
                 break;
             }
+            let line_y_before = cursor_y;
 
             let line_start = line_byte_start(&self.rope, doc_line);
             let line_text = read_line_string(&self.rope, doc_line);
@@ -1172,7 +1376,12 @@ impl Element for EditorCanvas {
                                         jump_to_offset: Some(line_start),
                                     });
                                 }
-                                cursor_y += draw_h + px(12.0);
+                                let block_h = draw_h + px(12.0);
+                                cursor_y += block_h;
+                                measured_heights.push((group.start_line, f32::from(block_h)));
+                                for hidden_line in (group.start_line + 1)..=group.end_line {
+                                    measured_heights.push((hidden_line, 0.0));
+                                }
                                 doc_line = group.end_line + 1;
                                 continue;
                             }
@@ -1200,6 +1409,396 @@ impl Element for EditorCanvas {
                         continue;
                     }
                     // Subsequent lines of a rendered SVG block are already visually consumed.
+                    doc_line += 1;
+                    continue;
+                }
+            }
+
+            // Standalone image or README badge row (`![alt](url)` / `[![alt](url)](link)`)
+            if matches!(line_kind, LineKind::Normal) {
+                let imgs = parse_line_images(&line_text);
+                if !imgs.is_empty() {
+                    let max_w = f32::from(content_width).max(120.0);
+                    let row_start_y = cursor_y;
+                    let mut x = text_origin_x;
+                    let mut y = cursor_y + px(4.0);
+                    let mut row_h = px(0.0);
+                    let gap = px(8.0);
+                    let base_dir = self.doc_base_dir.as_deref();
+
+                    if cursor_y >= min_y {
+                        paint_gutter_number(
+                            window,
+                            cx,
+                            self.show_line_numbers,
+                            doc_line,
+                            false,
+                            bounds.origin.x,
+                            gutter_width,
+                            cursor_y,
+                            base_lh,
+                            self.font_size,
+                            &mono_font,
+                            self.theme,
+                        );
+                    }
+
+                    for img in &imgs {
+                        let key = hash_image(&img.url, base_dir);
+                        let state = self.images.borrow_mut().request_or_get(
+                            img,
+                            base_dir,
+                            self.remote_image_policy,
+                            self.remote_image_policy_ready,
+                            2.0,
+                        );
+                        match state {
+                            ImageLookup::Loaded(cached) => {
+                                let scale = (max_w / cached.width as f32).min(1.0);
+                                let draw_w = px((cached.width as f32 * scale).max(1.0));
+                                let draw_h = px((cached.height as f32 * scale).max(1.0));
+                                if x > text_origin_x && x + draw_w > text_origin_x + content_width {
+                                    x = text_origin_x;
+                                    y += row_h + gap;
+                                    row_h = px(0.0);
+                                }
+                                let img_bounds = Bounds {
+                                    origin: point(x, y),
+                                    size: size(draw_w, draw_h),
+                                };
+                                if y + draw_h >= min_y && y <= max_y {
+                                    let _ = window.paint_image(
+                                        img_bounds,
+                                        img_bounds,
+                                        Corners::all(px(4.0)),
+                                        cached.image,
+                                        0,
+                                        false,
+                                    );
+                                }
+                                x += draw_w + gap;
+                                if draw_h > row_h {
+                                    row_h = draw_h;
+                                }
+                            }
+                            ImageLookup::Deferred | ImageLookup::Loading | ImageLookup::Failed(_) => {
+                                let label = if img.alt.is_empty() {
+                                    img.url.as_str()
+                                } else {
+                                    img.alt.as_str()
+                                };
+                                let short_label: String = label.chars().take(60).collect();
+                                let (text, clickable, text_color) = match &state {
+                                    ImageLookup::Deferred => (
+                                        format!("Click to load image: {short_label}"),
+                                        true,
+                                        self.theme.syn_link,
+                                    ),
+                                    ImageLookup::Loading => (
+                                        format!("Loading image: {short_label}..."),
+                                        false,
+                                        self.theme.fg_muted,
+                                    ),
+                                    ImageLookup::Failed(err) => (
+                                        format!("Image unavailable ({err}): {short_label} (click to retry)"),
+                                        true,
+                                        self.theme.diff_remove,
+                                    ),
+                                    ImageLookup::Loaded(_) => unreachable!(),
+                                };
+                                let runs = vec![TextRun {
+                                    len: text.len(),
+                                    font: ui_font.clone(),
+                                    color: text_color,
+                                    background_color: None,
+                                    underline: None,
+                                    strikethrough: None,
+                                }];
+                                let shaped = window.text_system().shape_line(
+                                    SharedString::from(text),
+                                    px((self.font_size - 1.5).max(10.0)),
+                                    &runs,
+                                    None,
+                                );
+                                let pad_x = px(10.0);
+                                let pill_w = (shaped.width + pad_x * 2.0).min(content_width);
+                                let pill_h = base_lh + px(8.0);
+                                if x > text_origin_x && x + pill_w > text_origin_x + content_width {
+                                    x = text_origin_x;
+                                    y += row_h + gap;
+                                    row_h = px(0.0);
+                                }
+                                let pill_bounds = Bounds {
+                                    origin: point(x, y),
+                                    size: size(pill_w, pill_h),
+                                };
+                                if y + pill_h >= min_y && y <= max_y {
+                                    window.paint_quad(gpui_kit::quad(
+                                        pill_bounds,
+                                        Corners::all(px(6.0)),
+                                        self.theme.code_bg,
+                                        gpui_kit::Edges::all(px(1.0)),
+                                        self.theme.border,
+                                        gpui_kit::BorderStyle::Solid,
+                                    ));
+                                    let _ = shaped.paint(
+                                        point(x + pad_x, y + px(4.0)),
+                                        base_lh,
+                                        TextAlign::Left,
+                                        None,
+                                        window,
+                                        cx,
+                                    );
+                                    if clickable {
+                                        image_hits.push(ImageHit {
+                                            bounds: pill_bounds,
+                                            key,
+                                        });
+                                    }
+                                }
+                                x += pill_w + gap;
+                                if pill_h > row_h {
+                                    row_h = pill_h;
+                                }
+                            }
+                        }
+                    }
+
+                    let total_h = (y - row_start_y) + row_h + px(6.0);
+                    if row_start_y + total_h >= min_y {
+                        painted_rows.push(PaintedRow {
+                            y: row_start_y,
+                            height: total_h,
+                            text_x: text_origin_x,
+                            doc_line_start: line_start,
+                            seg_byte_start: 0,
+                            seg_byte_end: 0,
+                            live_map: None,
+                            shaped: None,
+                            jump_to_offset: Some(line_start),
+                        });
+                    }
+                    cursor_y = row_start_y + total_h;
+                    measured_heights.push((doc_line, f32::from(total_h)));
+                    doc_line += 1;
+                    continue;
+                }
+
+                // Prose line containing one or more inline `![alt](url)` images.
+                if let Some(segments) = split_inline_segments(&line_text) {
+                    let row_start_y = cursor_y;
+                    let mut x = text_origin_x;
+                    let mut y = cursor_y;
+                    let mut row_h = base_lh;
+                    let base_dir = self.doc_base_dir.as_deref();
+                    let max_inline_h = (self.line_height * 1.4).max(24.0);
+                    let max_inline_w = (f32::from(content_width) * 0.5).max(80.0);
+                    let chip_gap = px(4.0);
+
+                    if cursor_y >= min_y {
+                        paint_gutter_number(
+                            window,
+                            cx,
+                            self.show_line_numbers,
+                            doc_line,
+                            false,
+                            bounds.origin.x,
+                            gutter_width,
+                            cursor_y,
+                            base_lh,
+                            self.font_size,
+                            &mono_font,
+                            self.theme,
+                        );
+                    }
+
+                    for seg in &segments {
+                        match seg {
+                            InlineSegment::Text(raw_piece) => {
+                                let live_map = project_inline_line(raw_piece, 0);
+                                if live_map.display_text.is_empty() {
+                                    continue;
+                                }
+                                let runs = build_live_runs(
+                                    &live_map.display_text,
+                                    0,
+                                    &live_map.spans,
+                                    &ui_font,
+                                    &mono_font,
+                                    self.theme,
+                                    self.theme.fg,
+                                    false,
+                                    false,
+                                );
+                                let shaped = window.text_system().shape_line(
+                                    SharedString::from(live_map.display_text),
+                                    base_fs,
+                                    &runs,
+                                    None,
+                                );
+                                if x > text_origin_x && x + shaped.width > text_origin_x + content_width {
+                                    x = text_origin_x;
+                                    y += row_h + px(2.0);
+                                    row_h = base_lh;
+                                }
+                                if y + base_lh >= min_y && y <= max_y {
+                                    let text_y = y + (row_h - base_lh) * 0.5;
+                                    paint_shaped_line(
+                                        &shaped,
+                                        point(x, text_y),
+                                        base_lh,
+                                        window,
+                                        cx,
+                                    );
+                                }
+                                x += shaped.width;
+                            }
+                            InlineSegment::Image(img) => {
+                                let key = hash_image(&img.url, base_dir);
+                                let state = self.images.borrow_mut().request_or_get(
+                                    img,
+                                    base_dir,
+                                    self.remote_image_policy,
+                                    self.remote_image_policy_ready,
+                                    2.0,
+                                );
+                                match state {
+                                    ImageLookup::Loaded(cached) => {
+                                        let sx = max_inline_w / cached.width.max(1) as f32;
+                                        let sy = max_inline_h / cached.height.max(1) as f32;
+                                        let scale = sx.min(sy).min(1.0);
+                                        let draw_w = px((cached.width as f32 * scale).max(1.0));
+                                        let draw_h = px((cached.height as f32 * scale).max(1.0));
+                                        if x > text_origin_x
+                                            && x + draw_w > text_origin_x + content_width
+                                        {
+                                            x = text_origin_x;
+                                            y += row_h + px(2.0);
+                                            row_h = base_lh;
+                                        }
+                                        if draw_h > row_h {
+                                            row_h = draw_h;
+                                        }
+                                        let img_y = y + (row_h - draw_h) * 0.5;
+                                        let img_bounds = Bounds {
+                                            origin: point(x, img_y),
+                                            size: size(draw_w, draw_h),
+                                        };
+                                        if img_y + draw_h >= min_y && img_y <= max_y {
+                                            let _ = window.paint_image(
+                                                img_bounds,
+                                                img_bounds,
+                                                Corners::all(px(3.0)),
+                                                cached.image,
+                                                0,
+                                                false,
+                                            );
+                                        }
+                                        x += draw_w + chip_gap;
+                                    }
+                                    ImageLookup::Deferred
+                                    | ImageLookup::Loading
+                                    | ImageLookup::Failed(_) => {
+                                        let label = if img.alt.is_empty() {
+                                            "image"
+                                        } else {
+                                            img.alt.as_str()
+                                        };
+                                        let short: String = label.chars().take(32).collect();
+                                        let (text, clickable, text_color) = match &state {
+                                            ImageLookup::Deferred => (
+                                                format!("Load: {short}"),
+                                                true,
+                                                self.theme.syn_link,
+                                            ),
+                                            ImageLookup::Loading => (
+                                                format!("Loading: {short}..."),
+                                                false,
+                                                self.theme.fg_muted,
+                                            ),
+                                            ImageLookup::Failed(_) => (
+                                                format!("Retry: {short}"),
+                                                true,
+                                                self.theme.diff_remove,
+                                            ),
+                                            ImageLookup::Loaded(_) => unreachable!(),
+                                        };
+                                        let runs = vec![TextRun {
+                                            len: text.len(),
+                                            font: ui_font.clone(),
+                                            color: text_color,
+                                            background_color: None,
+                                            underline: None,
+                                            strikethrough: None,
+                                        }];
+                                        let shaped = window.text_system().shape_line(
+                                            SharedString::from(text),
+                                            px((self.font_size - 2.0).max(10.0)),
+                                            &runs,
+                                            None,
+                                        );
+                                        let pad_x = px(6.0);
+                                        let chip_w = (shaped.width + pad_x * 2.0).min(content_width);
+                                        let chip_h = base_lh;
+                                        if x > text_origin_x
+                                            && x + chip_w > text_origin_x + content_width
+                                        {
+                                            x = text_origin_x;
+                                            y += row_h + px(2.0);
+                                            row_h = base_lh;
+                                        }
+                                        let chip_y = y + (row_h - chip_h) * 0.5;
+                                        let chip_bounds = Bounds {
+                                            origin: point(x, chip_y),
+                                            size: size(chip_w, chip_h),
+                                        };
+                                        if chip_y + chip_h >= min_y && chip_y <= max_y {
+                                            window.paint_quad(gpui_kit::quad(
+                                                chip_bounds,
+                                                Corners::all(px(4.0)),
+                                                self.theme.code_bg,
+                                                gpui_kit::Edges::all(px(1.0)),
+                                                self.theme.border,
+                                                gpui_kit::BorderStyle::Solid,
+                                            ));
+                                            let _ = shaped.paint(
+                                                point(x + pad_x, chip_y + px(1.0)),
+                                                chip_h,
+                                                TextAlign::Left,
+                                                None,
+                                                window,
+                                                cx,
+                                            );
+                                            if clickable {
+                                                image_hits.push(ImageHit {
+                                                    bounds: chip_bounds,
+                                                    key,
+                                                });
+                                            }
+                                        }
+                                        x += chip_w + chip_gap;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    let total_h = (y - row_start_y) + row_h + px(4.0);
+                    if row_start_y + total_h >= min_y {
+                        painted_rows.push(PaintedRow {
+                            y: row_start_y,
+                            height: total_h,
+                            text_x: text_origin_x,
+                            doc_line_start: line_start,
+                            seg_byte_start: 0,
+                            seg_byte_end: 0,
+                            live_map: None,
+                            shaped: None,
+                            jump_to_offset: Some(line_start),
+                        });
+                    }
+                    cursor_y = row_start_y + total_h;
+                    measured_heights.push((doc_line, f32::from(total_h)));
                     doc_line += 1;
                     continue;
                 }
@@ -1980,11 +2579,23 @@ impl Element for EditorCanvas {
                 }
             }
 
+            measured_heights.push((doc_line, f32::from(cursor_y - line_y_before)));
             doc_line += 1;
         }
 
-        // Compute actual rendered overflow so variable-height Live blocks (headings, wraps, tables,
-        // Mermaid/LaTeX SVGs) never lock scrolling before the final line is visible.
+        let render_end = doc_line;
+
+        // Update sparse measured line heights so variable-height Live blocks (headings, wraps,
+        // tables, SVGs, images) scroll smoothly without jumping when leaving the overscan window.
+        let total_doc_h = {
+            let mut cache = self.layout.borrow_mut();
+            for (line, h) in measured_heights {
+                cache.set_measured_height(line, h, self.line_height);
+            }
+            cache.total_doc_height(total_lines, self.line_height)
+        };
+
+        // Compute actual rendered overflow so scrolling always reaches the final line cleanly.
         let viewport_bottom = bounds.origin.y + bounds.size.height;
         let remaining_lines = total_lines.saturating_sub(doc_line);
         let pixel_overflow = f32::from(cursor_y - (viewport_bottom - px(TEXT_PADDING_Y)));
@@ -1998,7 +2609,7 @@ impl Element for EditorCanvas {
         };
 
         // Vertical scrollbar thumb
-        let base_estimate = total_lines as f32 * self.line_height + TEXT_PADDING_Y * 2.0;
+        let base_estimate = total_doc_h as f32 + TEXT_PADDING_Y * 2.0;
         let viewport_h = f32::from(bounds.size.height);
         let effective_max_scroll = (base_estimate - viewport_h)
             .max(observed_max_scroll as f32)
@@ -2021,6 +2632,7 @@ impl Element for EditorCanvas {
         let mut cache = self.layout.borrow_mut();
         cache.rows = painted_rows;
         cache.checkboxes = checkboxes;
+        cache.image_hits = image_hits;
         cache.last_bounds = bounds;
         cache.visible_lines = render_start..render_end;
         cache.overflows_bottom = overflows_bottom;
@@ -2838,6 +3450,71 @@ mod tests {
         buf.replace_query = "ITEM".to_owned();
         assert_eq!(buf.replace_all(), 2);
         assert_eq!(buf.doc.rope().to_string(), "qux bar foo\nbaz ITEM ITEM\n");
+    }
+
+    #[test]
+    fn variable_height_scroll_does_not_skip_lines_past_tall_image() {
+        let mut cache = LayoutCache::default();
+        let lh = 22.0f32;
+        let total = 30usize;
+        // Line 10 is a 560px image.
+        cache.set_measured_height(10, 560.0, lh);
+
+        assert!((cache.total_doc_height(total, lh) - (29.0 * 22.0 + 560.0)).abs() < 0.01);
+        assert!((cache.y_of_line(11, lh) - (10.0 * 22.0 + 560.0)).abs() < 0.01);
+
+        // Inside the tall image: must stay on line 10 with smooth sub-pixel offset.
+        let (l_mid, sub_mid) = cache.line_at_scroll_y(10.0 * 22.0 + 300.0, total, lh);
+        assert_eq!(l_mid, 10);
+        assert!((sub_mid - 300.0).abs() < 0.01);
+
+        // Right after the image: must land smoothly on line 11 (not jump past sections).
+        let (l_after, sub_after) = cache.line_at_scroll_y(10.0 * 22.0 + 570.0, total, lh);
+        assert_eq!(l_after, 11);
+        assert!((sub_after - 10.0).abs() < 0.01);
+
+        // Even if scroll_y far exceeds document height (e.g. after deleting lines or toggling mode),
+        // never return a giant sub-pixel offset that paints the whole file off the top edge.
+        let (l_end, sub_end) = cache.line_at_scroll_y(99_999.0, total, lh);
+        assert_eq!(l_end, total - 1);
+        assert_eq!(sub_end, 0.0);
+    }
+
+    #[test]
+    fn toggling_view_mode_clamps_scroll_instead_of_showing_blank_space() {
+        let text = (0..30).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
+        let mut buf = EditorBuffer::new(1, Document::from_str_preserving(&text));
+        {
+            let mut cache = buf.layout.borrow_mut();
+            cache.last_bounds.size.height = px(500.0);
+            cache.set_measured_height(10, 800.0, buf.line_height);
+            cache.overflows_bottom = true;
+            cache.observed_max_scroll = 1100.0;
+        }
+        buf.scroll_y = 1000.0;
+
+        buf.toggle_view_mode();
+        assert_eq!(buf.view_mode, ViewMode::Raw);
+        assert!(buf.scroll_y <= buf.max_scroll_y());
+        assert!(buf.scroll_y < 400.0);
+        assert!(buf.layout.borrow().height_overrides.is_empty());
+    }
+
+    #[test]
+    fn toggling_wrap_or_lines_in_live_preserves_scroll_position_with_tall_image() {
+        let text = (0..30).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
+        let mut buf = EditorBuffer::new(1, Document::from_str_preserving(&text));
+        {
+            let mut cache = buf.layout.borrow_mut();
+            cache.last_bounds.size.height = px(500.0);
+            cache.set_measured_height(10, 800.0, buf.line_height);
+        }
+        buf.scroll_y = 700.0;
+
+        buf.toggle_soft_wrap();
+        assert!((buf.scroll_y - 700.0).abs() < 1.0);
+        buf.toggle_line_numbers();
+        assert!((buf.scroll_y - 700.0).abs() < 1.0);
     }
 
     #[test]

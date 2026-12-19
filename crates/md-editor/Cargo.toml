@@ -11,4 +11,6 @@ image.workspace = true
 md-core.workspace = true
 regex.workspace = true
 resvg.workspace = true
+rustls.workspace = true
 tiny-skia.workspace = true
+ureq.workspace = true

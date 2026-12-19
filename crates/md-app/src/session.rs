@@ -6,10 +6,26 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 /// Persisted Notepad++-style session state (open tabs + crash-safe scratch backups).
-#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SessionState {
     pub active_tab: usize,
     pub tabs: Vec<SessionTab>,
+    #[serde(default = "default_remote_images_auto")]
+    pub remote_images_auto: bool,
+}
+
+impl Default for SessionState {
+    fn default() -> Self {
+        Self {
+            active_tab: 0,
+            tabs: Vec::new(),
+            remote_images_auto: true,
+        }
+    }
+}
+
+fn default_remote_images_auto() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -111,6 +127,7 @@ mod tests {
                 has_bom: true,
                 scroll_y: 42.5,
             }],
+            remote_images_auto: false,
         };
         let json = serde_json::to_string(&state).unwrap();
         let parsed: SessionState = serde_json::from_str(&json).unwrap();

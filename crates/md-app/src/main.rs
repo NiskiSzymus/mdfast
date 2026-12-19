@@ -1,6 +1,7 @@
 mod session;
 mod watcher;
 
+use std::cell::RefCell;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -15,7 +16,8 @@ use gpui_kit::{
 };
 use md_core::{Document, LineEnding, TextEncoding};
 use md_editor::{
-    DiagramCache, EditorBuffer, EditorCanvas, EditorTheme, HighlightWorker, export_markdown_to_html,
+    DiagramCache, EditorBuffer, EditorCanvas, EditorTheme, HighlightWorker, ImageCache,
+    RemoteImagePolicy, export_markdown_to_html,
 };
 use md_ipc::{ForwardResult, IpcRequest, IpcServer, default_endpoint_name, try_forward};
 
@@ -72,6 +74,7 @@ enum PaletteCommand {
     SaveFileAs,
     CloseTab,
     ToggleMode,
+    ToggleRemoteImages,
     ToggleOutline,
     ToggleFolderTree,
     ToggleFind,
@@ -100,6 +103,7 @@ impl PaletteCommand {
         (Self::ReopenIso88592, "Encoding: Reopen as ISO-8859-2", ""),
         (Self::ToggleLineEnding, "Line Ending: Toggle CRLF / LF", ""),
         (Self::ToggleMode, "View: Toggle Live Preview / Raw", "Ctrl+E"),
+        (Self::ToggleRemoteImages, "Images: Toggle Remote Auto-Load / Click-to-Load", ""),
         (Self::ToggleOutline, "View: Toggle Heading Outline", "Ctrl+Shift+O"),
         (Self::ToggleFolderTree, "View: Toggle Folder Sidebar", "Ctrl+Shift+E"),
         (Self::ToggleWrap, "View: Toggle Soft Wrap", "Alt+Z"),
@@ -168,6 +172,9 @@ struct WorkspaceView {
     dragging_selection: bool,
     last_backup_at: Instant,
     last_session_sig: Vec<(u64, u64, bool, usize)>,
+    image_cache: Rc<RefCell<ImageCache>>,
+    remote_image_policy: RemoteImagePolicy,
+    remote_image_policy_ready: bool,
     saw_font_db_ready: bool,
     pending_session_restore: bool,
     persist_session: bool,
@@ -223,6 +230,9 @@ impl WorkspaceView {
             dragging_selection: false,
             last_backup_at: Instant::now(),
             last_session_sig: Vec::new(),
+            image_cache: Rc::new(RefCell::new(ImageCache::new())),
+            remote_image_policy: RemoteImagePolicy::Auto,
+            remote_image_policy_ready: exit_after_frame1,
             saw_font_db_ready: DiagramCache::is_font_db_ready(),
             pending_session_restore: !exit_after_frame1,
             persist_session: !exit_after_frame1,
@@ -266,10 +276,11 @@ impl WorkspaceView {
                         // Restore previous Notepad++-style session cleanly AFTER Frame 1.
                         if view.pending_session_restore && view.reported_frame1 {
                             view.pending_session_restore = false;
-                            if view.restore_session_tabs() {
+                            let restored = view.restore_session_tabs();
+                            if restored {
                                 view.request_active_highlight();
-                                changed = true;
                             }
+                            changed = true;
                         }
 
                         for res in view.highlighter.poll_latest() {
@@ -327,6 +338,10 @@ impl WorkspaceView {
                             changed = true;
                         }
 
+                        if view.image_cache.borrow_mut().poll_ready() {
+                            changed = true;
+                        }
+
                         if view.persist_session && view.last_backup_at.elapsed() >= BACKUP_INTERVAL {
                             view.last_backup_at = Instant::now();
                             view.persist_session_state_if_changed();
@@ -357,10 +372,32 @@ impl WorkspaceView {
         &mut self.tabs[idx]
     }
 
-    fn push_new_empty_tab(&mut self) {
+    fn make_buffer(&mut self, doc: Document) -> EditorBuffer {
         let id = self.next_doc_id;
         self.next_doc_id += 1;
-        self.tabs.push(EditorBuffer::new(id, Document::new_empty()));
+        let mut buf = EditorBuffer::new(id, doc);
+        buf.set_image_cache(Rc::clone(&self.image_cache));
+        buf.remote_image_policy = self.remote_image_policy;
+        buf.remote_image_policy_ready = self.remote_image_policy_ready;
+        buf
+    }
+
+    fn toggle_remote_image_policy(&mut self) {
+        self.remote_image_policy = self.remote_image_policy.toggle();
+        if self.remote_image_policy == RemoteImagePolicy::ClickToLoad {
+            self.image_cache.borrow_mut().clear_allowed_remote();
+        }
+        for tab in &mut self.tabs {
+            tab.remote_image_policy = self.remote_image_policy;
+        }
+        if self.persist_session {
+            self.persist_session_state();
+        }
+    }
+
+    fn push_new_empty_tab(&mut self) {
+        let buf = self.make_buffer(Document::new_empty());
+        self.tabs.push(buf);
         self.active_tab = self.tabs.len() - 1;
     }
 
@@ -387,14 +424,11 @@ impl WorkspaceView {
             Ok(doc) => {
                 self.watcher.watch_file(&canonical);
                 if self.is_single_untouched_empty() {
-                    let id = self.next_doc_id;
-                    self.next_doc_id += 1;
-                    self.tabs[0] = EditorBuffer::new(id, doc);
+                    self.tabs[0] = self.make_buffer(doc);
                     self.active_tab = 0;
                 } else {
-                    let id = self.next_doc_id;
-                    self.next_doc_id += 1;
-                    self.tabs.push(EditorBuffer::new(id, doc));
+                    let buf = self.make_buffer(doc);
+                    self.tabs.push(buf);
                     self.active_tab = self.tabs.len() - 1;
                 }
                 self.status_message = None;
@@ -435,7 +469,16 @@ impl WorkspaceView {
     }
 
     fn restore_session_tabs(&mut self) -> bool {
-        let Some(state) = load_session() else {
+        let state = load_session();
+        self.remote_image_policy_ready = true;
+        if let Some(ref s) = state {
+            self.remote_image_policy = RemoteImagePolicy::from_bool(s.remote_images_auto);
+        }
+        for tab in &mut self.tabs {
+            tab.remote_image_policy = self.remote_image_policy;
+            tab.remote_image_policy_ready = true;
+        }
+        let Some(state) = state else {
             return false;
         };
         let keep_empty_only = !self.is_single_untouched_empty();
@@ -462,12 +505,10 @@ impl WorkspaceView {
                 } else if tab.line_ending == "LF" {
                     doc.set_line_ending(LineEnding::Lf);
                 }
-                let id = self.next_doc_id;
-                self.next_doc_id += 1;
                 if let Some(p) = &path {
                     self.watcher.watch_file(p);
                 }
-                let mut buf = EditorBuffer::new(id, doc);
+                let mut buf = self.make_buffer(doc);
                 buf.scroll_y = tab.scroll_y;
                 if !keep_empty_only && self.is_single_untouched_empty() && !restored_any {
                     self.tabs[0] = buf;
@@ -532,6 +573,7 @@ impl WorkspaceView {
         save_session(&SessionState {
             active_tab: self.active_tab,
             tabs: saved_tabs,
+            remote_images_auto: self.remote_image_policy.is_auto(),
         });
         self.last_session_sig = self.session_signature();
     }
@@ -755,6 +797,7 @@ impl WorkspaceView {
             }
             PaletteCommand::ExportHtml => self.export_html_dialog(cx),
             PaletteCommand::ToggleMode => self.active_tab_mut().toggle_view_mode(),
+            PaletteCommand::ToggleRemoteImages => self.toggle_remote_image_policy(),
             PaletteCommand::ToggleOutline => self.outline_open = !self.outline_open,
             PaletteCommand::ToggleFolderTree => {
                 self.folder_open = !self.folder_open;
@@ -774,14 +817,8 @@ impl WorkspaceView {
                 self.replace_open = true;
                 self.find_field = FindField::Find;
             }
-            PaletteCommand::ToggleWrap => {
-                let t = self.active_tab_mut();
-                t.soft_wrap = !t.soft_wrap;
-            }
-            PaletteCommand::ToggleLineNumbers => {
-                let t = self.active_tab_mut();
-                t.show_line_numbers = !t.show_line_numbers;
-            }
+            PaletteCommand::ToggleWrap => self.active_tab_mut().toggle_soft_wrap(),
+            PaletteCommand::ToggleLineNumbers => self.active_tab_mut().toggle_line_numbers(),
             PaletteCommand::ReopenUtf8 => {
                 let res = self.active_tab_mut().reload_with_encoding(TextEncoding::Utf8);
                 self.status_message = Some(match res {
@@ -1791,8 +1828,7 @@ impl Render for WorkspaceView {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|view, _, _, cx| {
-                                    let tab = view.active_tab_mut();
-                                    tab.soft_wrap = !tab.soft_wrap;
+                                    view.active_tab_mut().toggle_soft_wrap();
                                     cx.notify();
                                 }),
                             )
@@ -1806,8 +1842,7 @@ impl Render for WorkspaceView {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|view, _, _, cx| {
-                                    let tab = view.active_tab_mut();
-                                    tab.show_line_numbers = !tab.show_line_numbers;
+                                    view.active_tab_mut().toggle_line_numbers();
                                     cx.notify();
                                 }),
                             )
@@ -1815,6 +1850,21 @@ impl Render for WorkspaceView {
                     )
                     .child(enc_label)
                     .child(eol)
+                    .child(
+                        div()
+                            .id("toggle-remote-images")
+                            .cursor_pointer()
+                            .text_color(theme.fg_muted)
+                            .hover(|s| s.text_color(theme.fg))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|view, _, _, cx| {
+                                    view.toggle_remote_image_policy();
+                                    cx.notify();
+                                }),
+                            )
+                            .child(self.remote_image_policy.label()),
+                    )
                     .child(
                         div()
                             .id("toggle-mode")
@@ -1929,13 +1979,11 @@ impl Render for WorkspaceView {
                 cx.notify();
             }))
             .on_action(cx.listener(|view, _: &ToggleWrap, _, cx| {
-                let tab = view.active_tab_mut();
-                tab.soft_wrap = !tab.soft_wrap;
+                view.active_tab_mut().toggle_soft_wrap();
                 cx.notify();
             }))
             .on_action(cx.listener(|view, _: &ToggleLineNumbers, _, cx| {
-                let tab = view.active_tab_mut();
-                tab.show_line_numbers = !tab.show_line_numbers;
+                view.active_tab_mut().toggle_line_numbers();
                 cx.notify();
             }))
             .on_action(cx.listener(|view, _: &ExportHtml, _, cx| {

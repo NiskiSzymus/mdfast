@@ -435,6 +435,47 @@ pub fn project_inline_line(raw: &str, content_start: usize) -> LiveLineMap {
             }
         }
 
+        // Inline image: `![alt](url)` (rendered cleanly as placeholder text when mixed in prose)
+        if bytes[i] == b'!'
+            && bytes.get(i + 1) == Some(&b'[')
+            && let Some(close_bracket) = slice[i + 2..].find(']')
+        {
+            let alt_start = i + 2;
+            let alt_end = alt_start + close_bracket;
+            if slice.as_bytes().get(alt_end + 1) == Some(&b'(')
+                && let Some(close_paren) = slice[alt_end + 2..].find(')')
+            {
+                let ds = display_text.len();
+                let alt_slice = &slice[alt_start..alt_end];
+                if alt_slice.is_empty() {
+                    for ch in "image".chars() {
+                        push_char(&mut display_text, &mut display_to_doc, ch, start + i);
+                    }
+                } else {
+                    for (off, ch) in alt_slice.char_indices() {
+                        push_char(
+                            &mut display_text,
+                            &mut display_to_doc,
+                            ch,
+                            start + alt_start + off,
+                        );
+                    }
+                }
+                let de = display_text.len();
+                if ds < de {
+                    spans.push(LiveSpan {
+                        range: ds..de,
+                        role: LiveStyleRole::Marker,
+                        bold: false,
+                        italic: false,
+                        strike: false,
+                    });
+                }
+                i = alt_end + 2 + close_paren + 1;
+                continue;
+            }
+        }
+
         // Inline link: `[label](url)`
         if bytes[i] == b'['
             && let Some(close_bracket) = slice[i + 1..].find(']')
