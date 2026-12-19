@@ -3,7 +3,9 @@
 ; Compile installer:  iscc packaging\windows\mdfast.iss
 
 #define AppName "mdfast"
+#ifndef AppVersion
 #define AppVersion "0.1.0"
+#endif
 #define AppExe "mdfast.exe"
 
 [Setup]
