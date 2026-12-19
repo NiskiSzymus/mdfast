@@ -16,7 +16,8 @@ use regex::RegexBuilder;
 use crate::code_highlight::highlight_code_line;
 use crate::highlight::{HighlightResult, LineSpan, TokenKind};
 use crate::image_cache::{
-    ImageCache, ImageLookup, RemoteImagePolicy, hash_image, parse_line_images,
+    ImageCache, ImageLookup, InlineSegment, RemoteImagePolicy, hash_image, parse_line_images,
+    split_inline_segments,
 };
 use crate::latex::render_math_svg;
 use crate::live_preview::{
@@ -211,6 +212,7 @@ pub struct EditorBuffer {
     diagrams: Rc<RefCell<DiagramCache>>,
     images: Rc<RefCell<ImageCache>>,
     pub remote_image_policy: RemoteImagePolicy,
+    pub remote_image_policy_ready: bool,
     layout: Rc<RefCell<LayoutCache>>,
 }
 
@@ -247,6 +249,7 @@ impl EditorBuffer {
             diagrams: Rc::new(RefCell::new(DiagramCache::new())),
             images: Rc::new(RefCell::new(ImageCache::new())),
             remote_image_policy: RemoteImagePolicy::Auto,
+            remote_image_policy_ready: true,
             layout: Rc::new(RefCell::new(LayoutCache::default())),
         }
     }
@@ -1041,6 +1044,7 @@ pub struct EditorCanvas {
     images: Rc<RefCell<ImageCache>>,
     doc_base_dir: Option<PathBuf>,
     remote_image_policy: RemoteImagePolicy,
+    remote_image_policy_ready: bool,
     layout: Rc<RefCell<LayoutCache>>,
 }
 
@@ -1074,6 +1078,7 @@ impl EditorCanvas {
             images: Rc::clone(&buffer.images),
             doc_base_dir: buffer.doc.path().and_then(|p| p.parent().map(Path::to_path_buf)),
             remote_image_policy: buffer.remote_image_policy,
+            remote_image_policy_ready: buffer.remote_image_policy_ready,
             layout: Rc::clone(&buffer.layout),
         }
     }
@@ -1389,6 +1394,7 @@ impl Element for EditorCanvas {
                             img,
                             base_dir,
                             self.remote_image_policy,
+                            self.remote_image_policy_ready,
                             2.0,
                         );
                         match state {
@@ -1504,6 +1510,225 @@ impl Element for EditorCanvas {
                     }
 
                     let total_h = (y - row_start_y) + row_h + px(6.0);
+                    if row_start_y + total_h >= min_y {
+                        painted_rows.push(PaintedRow {
+                            y: row_start_y,
+                            height: total_h,
+                            text_x: text_origin_x,
+                            doc_line_start: line_start,
+                            seg_byte_start: 0,
+                            seg_byte_end: 0,
+                            live_map: None,
+                            shaped: None,
+                            jump_to_offset: Some(line_start),
+                        });
+                    }
+                    cursor_y = row_start_y + total_h;
+                    measured_heights.push((doc_line, f32::from(total_h)));
+                    doc_line += 1;
+                    continue;
+                }
+
+                // Prose line containing one or more inline `![alt](url)` images.
+                if let Some(segments) = split_inline_segments(&line_text) {
+                    let row_start_y = cursor_y;
+                    let mut x = text_origin_x;
+                    let mut y = cursor_y;
+                    let mut row_h = base_lh;
+                    let base_dir = self.doc_base_dir.as_deref();
+                    let max_inline_h = (self.line_height * 1.4).max(24.0);
+                    let max_inline_w = (f32::from(content_width) * 0.5).max(80.0);
+                    let chip_gap = px(4.0);
+
+                    if cursor_y >= min_y {
+                        paint_gutter_number(
+                            window,
+                            cx,
+                            self.show_line_numbers,
+                            doc_line,
+                            false,
+                            bounds.origin.x,
+                            gutter_width,
+                            cursor_y,
+                            base_lh,
+                            self.font_size,
+                            &mono_font,
+                            self.theme,
+                        );
+                    }
+
+                    for seg in &segments {
+                        match seg {
+                            InlineSegment::Text(raw_piece) => {
+                                let live_map = project_inline_line(raw_piece, 0);
+                                if live_map.display_text.is_empty() {
+                                    continue;
+                                }
+                                let runs = build_live_runs(
+                                    &live_map.display_text,
+                                    0,
+                                    &live_map.spans,
+                                    &ui_font,
+                                    &mono_font,
+                                    self.theme,
+                                    self.theme.fg,
+                                    false,
+                                    false,
+                                );
+                                let shaped = window.text_system().shape_line(
+                                    SharedString::from(live_map.display_text),
+                                    base_fs,
+                                    &runs,
+                                    None,
+                                );
+                                if x > text_origin_x && x + shaped.width > text_origin_x + content_width {
+                                    x = text_origin_x;
+                                    y += row_h + px(2.0);
+                                    row_h = base_lh;
+                                }
+                                if y + base_lh >= min_y && y <= max_y {
+                                    let text_y = y + (row_h - base_lh) * 0.5;
+                                    paint_shaped_line(
+                                        &shaped,
+                                        point(x, text_y),
+                                        base_lh,
+                                        window,
+                                        cx,
+                                    );
+                                }
+                                x += shaped.width;
+                            }
+                            InlineSegment::Image(img) => {
+                                let key = hash_image(&img.url, base_dir);
+                                let state = self.images.borrow_mut().request_or_get(
+                                    img,
+                                    base_dir,
+                                    self.remote_image_policy,
+                                    self.remote_image_policy_ready,
+                                    2.0,
+                                );
+                                match state {
+                                    ImageLookup::Loaded(cached) => {
+                                        let sx = max_inline_w / cached.width.max(1) as f32;
+                                        let sy = max_inline_h / cached.height.max(1) as f32;
+                                        let scale = sx.min(sy).min(1.0);
+                                        let draw_w = px((cached.width as f32 * scale).max(1.0));
+                                        let draw_h = px((cached.height as f32 * scale).max(1.0));
+                                        if x > text_origin_x
+                                            && x + draw_w > text_origin_x + content_width
+                                        {
+                                            x = text_origin_x;
+                                            y += row_h + px(2.0);
+                                            row_h = base_lh;
+                                        }
+                                        if draw_h > row_h {
+                                            row_h = draw_h;
+                                        }
+                                        let img_y = y + (row_h - draw_h) * 0.5;
+                                        let img_bounds = Bounds {
+                                            origin: point(x, img_y),
+                                            size: size(draw_w, draw_h),
+                                        };
+                                        if img_y + draw_h >= min_y && img_y <= max_y {
+                                            let _ = window.paint_image(
+                                                img_bounds,
+                                                img_bounds,
+                                                Corners::all(px(3.0)),
+                                                cached.image,
+                                                0,
+                                                false,
+                                            );
+                                        }
+                                        x += draw_w + chip_gap;
+                                    }
+                                    ImageLookup::Deferred
+                                    | ImageLookup::Loading
+                                    | ImageLookup::Failed(_) => {
+                                        let label = if img.alt.is_empty() {
+                                            "image"
+                                        } else {
+                                            img.alt.as_str()
+                                        };
+                                        let short: String = label.chars().take(32).collect();
+                                        let (text, clickable, text_color) = match &state {
+                                            ImageLookup::Deferred => (
+                                                format!("Load: {short}"),
+                                                true,
+                                                self.theme.syn_link,
+                                            ),
+                                            ImageLookup::Loading => (
+                                                format!("Loading: {short}..."),
+                                                false,
+                                                self.theme.fg_muted,
+                                            ),
+                                            ImageLookup::Failed(_) => (
+                                                format!("Retry: {short}"),
+                                                true,
+                                                self.theme.diff_remove,
+                                            ),
+                                            ImageLookup::Loaded(_) => unreachable!(),
+                                        };
+                                        let runs = vec![TextRun {
+                                            len: text.len(),
+                                            font: ui_font.clone(),
+                                            color: text_color,
+                                            background_color: None,
+                                            underline: None,
+                                            strikethrough: None,
+                                        }];
+                                        let shaped = window.text_system().shape_line(
+                                            SharedString::from(text),
+                                            px((self.font_size - 2.0).max(10.0)),
+                                            &runs,
+                                            None,
+                                        );
+                                        let pad_x = px(6.0);
+                                        let chip_w = (shaped.width + pad_x * 2.0).min(content_width);
+                                        let chip_h = base_lh;
+                                        if x > text_origin_x
+                                            && x + chip_w > text_origin_x + content_width
+                                        {
+                                            x = text_origin_x;
+                                            y += row_h + px(2.0);
+                                            row_h = base_lh;
+                                        }
+                                        let chip_y = y + (row_h - chip_h) * 0.5;
+                                        let chip_bounds = Bounds {
+                                            origin: point(x, chip_y),
+                                            size: size(chip_w, chip_h),
+                                        };
+                                        if chip_y + chip_h >= min_y && chip_y <= max_y {
+                                            window.paint_quad(gpui_kit::quad(
+                                                chip_bounds,
+                                                Corners::all(px(4.0)),
+                                                self.theme.code_bg,
+                                                gpui_kit::Edges::all(px(1.0)),
+                                                self.theme.border,
+                                                gpui_kit::BorderStyle::Solid,
+                                            ));
+                                            let _ = shaped.paint(
+                                                point(x + pad_x, chip_y + px(1.0)),
+                                                chip_h,
+                                                TextAlign::Left,
+                                                None,
+                                                window,
+                                                cx,
+                                            );
+                                            if clickable {
+                                                image_hits.push(ImageHit {
+                                                    bounds: chip_bounds,
+                                                    key,
+                                                });
+                                            }
+                                        }
+                                        x += chip_w + chip_gap;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    let total_h = (y - row_start_y) + row_h + px(4.0);
                     if row_start_y + total_h >= min_y {
                         painted_rows.push(PaintedRow {
                             y: row_start_y,

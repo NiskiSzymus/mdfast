@@ -195,26 +195,42 @@ impl ImageCache {
         }
     }
 
+    /// Clears per-image remote approvals (e.g. when explicitly switching Auto -> Click-to-Load)
+    /// while keeping decoded textures cached for instant reload.
+    pub fn clear_allowed_remote(&mut self) {
+        self.allowed_remote.clear();
+    }
+
     pub fn request_or_get(
         &mut self,
         img: &ParsedImage,
         base_dir: Option<&Path>,
         policy: RemoteImagePolicy,
+        policy_ready: bool,
         scale: f32,
     ) -> ImageLookup {
         let key = hash_image(&img.url, base_dir);
-        match self.entries.get(&key) {
-            Some(CacheEntry::Loaded(cached)) => return ImageLookup::Loaded(cached.clone()),
-            Some(CacheEntry::Loading) => return ImageLookup::Loading,
-            Some(CacheEntry::Failed(msg)) => return ImageLookup::Failed(msg.clone()),
-            None => {}
+
+        // Wait until session.json has restored the user's remote image policy before
+        // checking cache or issuing any network request (prevents Frame-1 Auto leak).
+        if img.is_remote && !policy_ready {
+            return ImageLookup::Loading;
         }
 
+        // Enforce ClickToLoad BEFORE returning a cached `Loaded` entry so toggling
+        // Auto -> Click immediately hides remote images without evicting their textures.
         if img.is_remote
             && policy == RemoteImagePolicy::ClickToLoad
             && !self.allowed_remote.contains(&key)
         {
             return ImageLookup::Deferred;
+        }
+
+        match self.entries.get(&key) {
+            Some(CacheEntry::Loaded(cached)) => return ImageLookup::Loaded(cached.clone()),
+            Some(CacheEntry::Loading) => return ImageLookup::Loading,
+            Some(CacheEntry::Failed(msg)) => return ImageLookup::Failed(msg.clone()),
+            None => {}
         }
 
         // Reject unsupported URL schemes early without spawning the worker thread.
@@ -396,6 +412,72 @@ fn fetch_remote_image(
         return Err("Image exceeds 10 MB limit".to_owned());
     }
     Ok((body, content_type))
+}
+
+/// A piece of a prose line that mixes normal Markdown text with inline images.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InlineSegment {
+    Text(String),
+    Image(ParsedImage),
+}
+
+/// Splits a prose line into alternating text and inline image segments.
+/// Returns `None` when the line contains no images (fast zero-allocation path).
+pub fn split_inline_segments(raw: &str) -> Option<Vec<InlineSegment>> {
+    if !raw.contains("![") {
+        return None;
+    }
+
+    let bytes = raw.as_bytes();
+    let mut segments = Vec::new();
+    let mut text_start = 0usize;
+    let mut i = 0usize;
+    let mut found_image = false;
+
+    while i < bytes.len() {
+        // Ignore `![...](...)` inside backtick code spans.
+        if bytes[i] == b'`' {
+            let tick_count = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+            let search_from = i + tick_count;
+            let delim = &raw[i..i + tick_count];
+            if let Some(rel_end) = raw[search_from..].find(delim) {
+                i = search_from + rel_end + tick_count;
+                continue;
+            }
+            i = search_from;
+            continue;
+        }
+
+        let candidate = if bytes[i] == b'[' && bytes.get(i + 1) == Some(&b'!') {
+            parse_linked_image(&raw[i..])
+        } else if bytes[i] == b'!' && bytes.get(i + 1) == Some(&b'[') {
+            parse_single_image(&raw[i..])
+        } else {
+            None
+        };
+
+        if let Some((img, consumed)) = candidate {
+            if i > text_start {
+                segments.push(InlineSegment::Text(raw[text_start..i].to_owned()));
+            }
+            segments.push(InlineSegment::Image(img));
+            found_image = true;
+            i += consumed;
+            text_start = i;
+            continue;
+        }
+
+        let ch = raw[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+    }
+
+    if !found_image {
+        return None;
+    }
+    if text_start < raw.len() {
+        segments.push(InlineSegment::Text(raw[text_start..].to_owned()));
+    }
+    Some(segments)
 }
 
 /// Parses a line that consists solely of Markdown images (`![alt](url)`) and/or
@@ -652,5 +734,57 @@ mod tests {
         assert!(looks_like_svg_bytes(b"  <svg xmlns='http://www.w3.org/2000/svg'></svg>"));
         assert!(looks_like_svg_bytes(b"<?xml version='1.0'?><svg></svg>"));
         assert!(!looks_like_svg_bytes(b"\x89PNG\r\n\x1a\n"));
+    }
+
+    #[test]
+    fn splits_prose_lines_with_inline_images_and_skips_code_spans() {
+        assert!(split_inline_segments("plain text only").is_none());
+        assert!(split_inline_segments("literal `![alt](a.png)` inside code").is_none());
+
+        let segs = split_inline_segments("Tutaj jest ![ikona](local-badge.svg) w zdaniu.").unwrap();
+        assert_eq!(segs.len(), 3);
+        assert_eq!(segs[0], InlineSegment::Text("Tutaj jest ".to_owned()));
+        assert!(matches!(&segs[1], InlineSegment::Image(img) if img.alt == "ikona" && img.url == "local-badge.svg"));
+        assert_eq!(segs[2], InlineSegment::Text(" w zdaniu.".to_owned()));
+    }
+
+    #[test]
+    fn click_to_load_policy_gates_cached_remote_images_and_unready_state() {
+        let mut cache = ImageCache::new();
+        let img = ParsedImage {
+            alt: "Logo".to_owned(),
+            url: "https://example.com/logo.png".to_owned(),
+            link: None,
+            is_remote: true,
+        };
+        let key = hash_image(&img.url, None);
+        let dummy_rgba = RgbaImage::from_raw(1, 1, vec![0, 0, 0, 255]).unwrap();
+        cache.insert_loaded(
+            key,
+            CachedImage {
+                image: Arc::new(RenderImage::new([Frame::new(dummy_rgba)])),
+                width: 1,
+                height: 1,
+            },
+        );
+
+        // Before session policy is ready, remote image must stay in Loading.
+        assert!(matches!(
+            cache.request_or_get(&img, None, RemoteImagePolicy::Auto, false, 1.0),
+            ImageLookup::Loading
+        ));
+
+        // Even when already cached, ClickToLoad hides it without evicting it.
+        assert!(matches!(
+            cache.request_or_get(&img, None, RemoteImagePolicy::ClickToLoad, true, 1.0),
+            ImageLookup::Deferred
+        ));
+
+        // Explicit click (or switching back to Auto) serves the cached texture immediately.
+        cache.allow_and_retry(key);
+        assert!(matches!(
+            cache.request_or_get(&img, None, RemoteImagePolicy::ClickToLoad, true, 1.0),
+            ImageLookup::Loaded(_)
+        ));
     }
 }

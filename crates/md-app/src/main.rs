@@ -174,6 +174,7 @@ struct WorkspaceView {
     last_session_sig: Vec<(u64, u64, bool, usize)>,
     image_cache: Rc<RefCell<ImageCache>>,
     remote_image_policy: RemoteImagePolicy,
+    remote_image_policy_ready: bool,
     saw_font_db_ready: bool,
     pending_session_restore: bool,
     persist_session: bool,
@@ -231,6 +232,7 @@ impl WorkspaceView {
             last_session_sig: Vec::new(),
             image_cache: Rc::new(RefCell::new(ImageCache::new())),
             remote_image_policy: RemoteImagePolicy::Auto,
+            remote_image_policy_ready: exit_after_frame1,
             saw_font_db_ready: DiagramCache::is_font_db_ready(),
             pending_session_restore: !exit_after_frame1,
             persist_session: !exit_after_frame1,
@@ -274,10 +276,11 @@ impl WorkspaceView {
                         // Restore previous Notepad++-style session cleanly AFTER Frame 1.
                         if view.pending_session_restore && view.reported_frame1 {
                             view.pending_session_restore = false;
-                            if view.restore_session_tabs() {
+                            let restored = view.restore_session_tabs();
+                            if restored {
                                 view.request_active_highlight();
-                                changed = true;
                             }
+                            changed = true;
                         }
 
                         for res in view.highlighter.poll_latest() {
@@ -375,11 +378,15 @@ impl WorkspaceView {
         let mut buf = EditorBuffer::new(id, doc);
         buf.set_image_cache(Rc::clone(&self.image_cache));
         buf.remote_image_policy = self.remote_image_policy;
+        buf.remote_image_policy_ready = self.remote_image_policy_ready;
         buf
     }
 
     fn toggle_remote_image_policy(&mut self) {
         self.remote_image_policy = self.remote_image_policy.toggle();
+        if self.remote_image_policy == RemoteImagePolicy::ClickToLoad {
+            self.image_cache.borrow_mut().clear_allowed_remote();
+        }
         for tab in &mut self.tabs {
             tab.remote_image_policy = self.remote_image_policy;
         }
@@ -462,13 +469,18 @@ impl WorkspaceView {
     }
 
     fn restore_session_tabs(&mut self) -> bool {
-        let Some(state) = load_session() else {
-            return false;
-        };
-        self.remote_image_policy = RemoteImagePolicy::from_bool(state.remote_images_auto);
+        let state = load_session();
+        self.remote_image_policy_ready = true;
+        if let Some(ref s) = state {
+            self.remote_image_policy = RemoteImagePolicy::from_bool(s.remote_images_auto);
+        }
         for tab in &mut self.tabs {
             tab.remote_image_policy = self.remote_image_policy;
+            tab.remote_image_policy_ready = true;
         }
+        let Some(state) = state else {
+            return false;
+        };
         let keep_empty_only = !self.is_single_untouched_empty();
         let mut restored_any = false;
         for tab in state.tabs {

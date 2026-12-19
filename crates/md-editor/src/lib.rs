@@ -14,8 +14,8 @@ pub use editor_view::{EditorBuffer, EditorCanvas, OutlineEntry};
 pub use export_html::export_markdown_to_html;
 pub use highlight::{HighlightResult, HighlightWorker, LineSpan, TokenKind};
 pub use image_cache::{
-    CachedImage, ImageCache, ImageLookup, ParsedImage, RemoteImagePolicy, hash_image,
-    parse_line_images,
+    CachedImage, ImageCache, ImageLookup, InlineSegment, ParsedImage, RemoteImagePolicy,
+    hash_image, parse_line_images, split_inline_segments,
 };
 pub use latex::{latex_to_unicode, render_math_svg};
 pub use live_preview::{
