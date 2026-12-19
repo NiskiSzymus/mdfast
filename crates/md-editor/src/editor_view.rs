@@ -66,9 +66,6 @@ struct ImageHit {
 struct HeightCacheKey {
     doc_version: u64,
     view_mode: u8,
-    live_line_unselected: bool,
-    soft_wrap: bool,
-    width_px: u32,
     font_size_bits: u32,
     line_height_bits: u32,
 }
@@ -273,37 +270,44 @@ impl EditorBuffer {
 
     pub fn toggle_view_mode(&mut self) {
         self.view_mode = self.view_mode.toggle();
-        self.reanchor_scroll_after_layout_change();
+        self.reanchor_scroll_after_layout_change(true);
     }
 
     pub fn toggle_soft_wrap(&mut self) {
         self.soft_wrap = !self.soft_wrap;
-        self.reanchor_scroll_after_layout_change();
+        self.reanchor_scroll_after_layout_change(false);
     }
 
     pub fn toggle_line_numbers(&mut self) {
         self.show_line_numbers = !self.show_line_numbers;
-        self.reanchor_scroll_after_layout_change();
+        self.reanchor_scroll_after_layout_change(false);
     }
 
-    /// Anchors scroll to the previously top visible line and clears stale variable-height
-    /// cache entries so toggling Raw/Live, Wrap, or Line Numbers never scrolls into blank space.
-    fn reanchor_scroll_after_layout_change(&mut self) {
+    /// Anchors scroll to the previously top visible line so toggling Raw/Live, Wrap, or Line
+    /// Numbers keeps the user near the same content instead of jumping to top or blank space.
+    /// When staying in the same view mode (`Wrap` / `Lines`), keep `height_overrides` so
+    /// off-screen images and SVGs don't temporarily collapse and clamp scroll back to 0.
+    fn reanchor_scroll_after_layout_change(&mut self, clear_heights: bool) {
         let total_lines = self.doc.line_count().max(1);
-        let (top_line, viewport_h) = {
+        let (top_line, sub_y, viewport_h, total_h) = {
             let mut cache = self.layout.borrow_mut();
-            let (top, _) = cache.line_at_scroll_y(self.scroll_y, total_lines, self.line_height);
+            let (top, sub) = cache.line_at_scroll_y(self.scroll_y, total_lines, self.line_height);
             let vh = f32::from(cache.last_bounds.size.height) as f64;
-            cache.height_overrides.clear();
+            if clear_heights {
+                cache.height_overrides.clear();
+            }
             cache.overflows_bottom = false;
             cache.observed_max_scroll = 0.0;
-            (top, vh)
+            let th = cache.total_doc_height(total_lines, self.line_height);
+            (top, sub, vh, th)
         };
-        let base_max = (total_lines as f64 * self.line_height as f64
-            + TEXT_PADDING_Y as f64 * 2.0
-            - viewport_h)
-            .max(0.0);
-        self.scroll_y = (top_line as f64 * self.line_height as f64).clamp(0.0, base_max);
+        let new_max = (total_h + TEXT_PADDING_Y as f64 * 2.0 - viewport_h).max(0.0);
+        if clear_heights {
+            self.scroll_y = (top_line as f64 * self.line_height as f64).clamp(0.0, new_max);
+        } else {
+            let top_y = self.layout.borrow().y_of_line(top_line, self.line_height);
+            self.scroll_y = (top_y + sub_y as f64).clamp(0.0, new_max);
+        }
     }
 
     /// Clears active-line edit mode in Live Preview so every line renders formatted.
@@ -1215,9 +1219,6 @@ impl Element for EditorCanvas {
         let height_key = HeightCacheKey {
             doc_version: self.doc_version,
             view_mode: if self.view_mode == ViewMode::Live { 0 } else { 1 },
-            live_line_unselected: self.live_line_unselected,
-            soft_wrap: self.soft_wrap,
-            width_px: f32::from(content_width).round().max(0.0) as u32,
             font_size_bits: self.font_size.to_bits(),
             line_height_bits: self.line_height.to_bits(),
         };
@@ -3418,5 +3419,22 @@ mod tests {
         assert!(buf.scroll_y <= buf.max_scroll_y());
         assert!(buf.scroll_y < 400.0);
         assert!(buf.layout.borrow().height_overrides.is_empty());
+    }
+
+    #[test]
+    fn toggling_wrap_or_lines_in_live_preserves_scroll_position_with_tall_image() {
+        let text = (0..30).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
+        let mut buf = EditorBuffer::new(1, Document::from_str_preserving(&text));
+        {
+            let mut cache = buf.layout.borrow_mut();
+            cache.last_bounds.size.height = px(500.0);
+            cache.set_measured_height(10, 800.0, buf.line_height);
+        }
+        buf.scroll_y = 700.0;
+
+        buf.toggle_soft_wrap();
+        assert!((buf.scroll_y - 700.0).abs() < 1.0);
+        buf.toggle_line_numbers();
+        assert!((buf.scroll_y - 700.0).abs() < 1.0);
     }
 }
