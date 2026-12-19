@@ -21,26 +21,20 @@ pub use mermaid::render_mermaid_svg;
 pub use svg_render::{CachedSvg, DiagramCache, hash_diagram};
 pub use theme::EditorTheme;
 
-use md_core::Document;
-
-/// Viewport geometry helper retained from Phase 0.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ViewportLines {
-    pub first_line: usize,
-    pub visible_count: usize,
-    pub overscan: usize,
+/// Escapes XML/HTML special characters.
+pub fn escape_xml(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
 }
 
-impl ViewportLines {
-    /// Returns the clamped line range covering the active viewport plus overscan.
-    pub fn line_range(self, doc: &Document) -> std::ops::Range<usize> {
-        let total = doc.line_count();
-        let start = self.first_line.saturating_sub(self.overscan).min(total);
-        let end = self
-            .first_line
-            .saturating_add(self.visible_count)
-            .saturating_add(self.overscan)
-            .min(total);
-        start..end
+/// Copies line `line_idx` from `rope` into a reusable `String` buffer (without trailing EOL).
+pub fn read_rope_line_into(rope: &crop::Rope, line_idx: usize, buf: &mut String) {
+    buf.clear();
+    if line_idx < rope.line_len() {
+        for chunk in rope.line(line_idx).chunks() {
+            buf.push_str(chunk);
+        }
     }
 }

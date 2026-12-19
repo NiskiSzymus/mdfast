@@ -1,5 +1,7 @@
 use std::collections::HashMap;
 
+use crate::escape_xml;
+
 /// Renders core Mermaid diagram types (`flowchart`/`graph`, `sequenceDiagram`,
 /// `stateDiagram`/`stateDiagram-v2`) directly to pure SVG without WebView.
 ///
@@ -463,13 +465,6 @@ fn truncate_label(s: &str, max_chars: usize) -> String {
         out.push('…');
         out
     }
-}
-
-fn escape_xml(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
 }
 
 #[cfg(test)]
