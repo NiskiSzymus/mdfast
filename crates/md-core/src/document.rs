@@ -181,10 +181,19 @@ impl Document {
         self.line_ending
     }
 
-    #[inline]
+    /// Converts all line breaks in the buffer to `line_ending` and locks it for future edits.
+    /// Records an undoable replacement transaction when existing text changes.
     pub fn set_line_ending(&mut self, line_ending: LineEnding) {
-        if self.line_ending != line_ending {
-            self.line_ending = line_ending;
+        if self.line_ending == line_ending {
+            return;
+        }
+        let current = self.rope.to_string();
+        let converted = normalize_line_endings(&current, line_ending);
+        let len = self.rope.byte_len();
+        self.line_ending = line_ending;
+        if converted.as_ref() != current {
+            let _ = self.replace_range(0, len, converted.as_ref());
+        } else {
             self.dirty = true;
             self.version += 1;
         }
@@ -207,15 +216,6 @@ impl Document {
     #[inline]
     pub fn has_bom(&self) -> bool {
         self.has_bom
-    }
-
-    #[inline]
-    pub fn set_has_bom(&mut self, has_bom: bool) {
-        if self.has_bom != has_bom {
-            self.has_bom = has_bom;
-            self.dirty = true;
-            self.version += 1;
-        }
     }
 
     #[inline]
