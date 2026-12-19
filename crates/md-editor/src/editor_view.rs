@@ -20,6 +20,7 @@ use crate::live_preview::{
     ViewMode, classify_line, project_inline_line,
 };
 use crate::mermaid::render_mermaid_svg;
+use crate::read_rope_line_into;
 use crate::svg_render::{DiagramCache, hash_diagram};
 use crate::theme::EditorTheme;
 
@@ -598,48 +599,66 @@ impl EditorBuffer {
     }
 
     pub fn set_caret_from_point(&mut self, pos: Point<Pixels>, extend: bool) {
-        let target_offset = {
-            let cache = self.layout.borrow();
-            if cache.rows.is_empty() {
-                return;
-            }
+        if let Some(target_offset) = self.hit_test_offset(pos) {
+            self.set_caret(target_offset.min(self.doc.byte_len()), extend);
+        }
+    }
 
-            let mut best_row = &cache.rows[0];
-            let mut best_dist = f32::MAX;
-            for row in &cache.rows {
-                let top = f32::from(row.y);
-                let bottom = top + f32::from(row.height);
-                let py = f32::from(pos.y);
-                let dist = if py >= top && py <= bottom {
-                    0.0
-                } else {
-                    (py - top).abs().min((py - bottom).abs())
-                };
-                if dist < best_dist {
-                    best_dist = dist;
-                    best_row = row;
-                }
-            }
+    pub fn select_word_at_point(&mut self, pos: Point<Pixels>) {
+        if let Some(offset) = self.hit_test_offset(pos) {
+            self.select_word_at(offset);
+        }
+    }
 
-            if let Some(jump) = best_row.jump_to_offset {
-                jump
-            } else if let Some(shaped) = &best_row.shaped {
-                let local_x = (pos.x - best_row.text_x).max(px(0.0));
-                let rel_byte = shaped.closest_index_for_x(local_x);
-                let max_rel = best_row.seg_byte_end.saturating_sub(best_row.seg_byte_start);
-                let clamped_rel = rel_byte.min(max_rel);
-                if let Some(live_map) = &best_row.live_map {
-                    let doc_rel = live_map.display_to_doc_offset(best_row.seg_byte_start + clamped_rel);
-                    best_row.doc_line_start + doc_rel
-                } else {
-                    best_row.seg_byte_start + clamped_rel
-                }
+    pub fn select_word_at(&mut self, offset: usize) {
+        let range = word_range_at(self.doc.rope(), offset);
+        self.live_line_unselected = false;
+        let _ = self.doc.set_selection(Selection {
+            anchor: range.start,
+            head: range.end,
+        });
+        self.ensure_caret_visible();
+    }
+
+    fn hit_test_offset(&self, pos: Point<Pixels>) -> Option<usize> {
+        let cache = self.layout.borrow();
+        if cache.rows.is_empty() {
+            return None;
+        }
+
+        let mut best_row = &cache.rows[0];
+        let mut best_dist = f32::MAX;
+        for row in &cache.rows {
+            let top = f32::from(row.y);
+            let bottom = top + f32::from(row.height);
+            let py = f32::from(pos.y);
+            let dist = if py >= top && py <= bottom {
+                0.0
             } else {
-                best_row.doc_line_start
+                (py - top).abs().min((py - bottom).abs())
+            };
+            if dist < best_dist {
+                best_dist = dist;
+                best_row = row;
             }
-        };
+        }
 
-        self.set_caret(target_offset.min(self.doc.byte_len()), extend);
+        if let Some(jump) = best_row.jump_to_offset {
+            Some(jump)
+        } else if let Some(shaped) = &best_row.shaped {
+            let local_x = (pos.x - best_row.text_x).max(px(0.0));
+            let rel_byte = shaped.closest_index_for_x(local_x);
+            let max_rel = best_row.seg_byte_end.saturating_sub(best_row.seg_byte_start);
+            let clamped_rel = rel_byte.min(max_rel);
+            if let Some(live_map) = &best_row.live_map {
+                let doc_rel = live_map.display_to_doc_offset(best_row.seg_byte_start + clamped_rel);
+                Some(best_row.doc_line_start + doc_rel)
+            } else {
+                Some(best_row.seg_byte_start + clamped_rel)
+            }
+        } else {
+            Some(best_row.doc_line_start)
+        }
     }
 
     pub fn set_find_query(&mut self, query: String) {
@@ -2612,6 +2631,66 @@ fn next_char_boundary(rope: &crop::Rope, offset: usize) -> usize {
     i
 }
 
+fn is_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
+}
+
+fn word_range_at(rope: &crop::Rope, offset: usize) -> Range<usize> {
+    let clamped = offset.min(rope.byte_len());
+    let line_idx = rope.line_of_byte(clamped);
+    let line_start = rope.byte_of_line(line_idx);
+    let mut line = String::new();
+    read_rope_line_into(rope, line_idx, &mut line);
+    if line.is_empty() {
+        return line_start..line_start;
+    }
+
+    let mut rel = clamped.saturating_sub(line_start).min(line.len());
+    while rel > 0 && !line.is_char_boundary(rel) {
+        rel -= 1;
+    }
+
+    let after = line[rel..].chars().next();
+    let before = line[..rel].chars().next_back();
+    let (anchor, class_ch) = match (after, before) {
+        (Some(ch), _) if is_word_char(ch) => (rel, ch),
+        (None | Some(' ' | '\t'), Some(prev)) if is_word_char(prev) => {
+            (rel - prev.len_utf8(), prev)
+        }
+        (Some(ch), _) => (rel, ch),
+        (None, Some(prev)) => (rel - prev.len_utf8(), prev),
+        (None, None) => return line_start..line_start,
+    };
+
+    let same_class = |c: char| {
+        if is_word_char(class_ch) {
+            is_word_char(c)
+        } else if class_ch.is_whitespace() {
+            c.is_whitespace()
+        } else {
+            !is_word_char(c) && !c.is_whitespace()
+        }
+    };
+
+    let mut start = anchor;
+    for (idx, ch) in line[..anchor].char_indices().rev() {
+        if !same_class(ch) {
+            break;
+        }
+        start = idx;
+    }
+
+    let mut end = anchor;
+    for (idx, ch) in line[anchor..].char_indices() {
+        if !same_class(ch) {
+            break;
+        }
+        end = anchor + idx + ch.len_utf8();
+    }
+
+    (line_start + start)..(line_start + end)
+}
+
 fn prev_word_boundary(rope: &crop::Rope, offset: usize) -> usize {
     let end = offset.min(rope.byte_len());
     if end == 0 {
@@ -2627,9 +2706,9 @@ fn prev_word_boundary(rope: &crop::Rope, offset: usize) -> usize {
     while let Some((idx, ch)) = iter.next() {
         if !ch.is_whitespace() {
             pos = win_start + idx;
-            let is_word = ch.is_alphanumeric() || ch == '_';
+            let is_word = is_word_char(ch);
             for (i2, c2) in iter {
-                let w2 = c2.is_alphanumeric() || c2 == '_';
+                let w2 = is_word_char(c2);
                 if c2.is_whitespace() || w2 != is_word {
                     break;
                 }
@@ -2661,9 +2740,9 @@ fn next_word_boundary(rope: &crop::Rope, offset: usize) -> usize {
                 return start + idx + ch.len_utf8();
             }
         } else {
-            let is_word = ch.is_alphanumeric() || ch == '_';
+            let is_word = is_word_char(ch);
             for (i2, c2) in iter {
-                let w2 = c2.is_alphanumeric() || c2 == '_';
+                let w2 = is_word_char(c2);
                 if c2.is_whitespace() || w2 != is_word {
                     return start + i2;
                 }
@@ -2759,5 +2838,46 @@ mod tests {
         buf.replace_query = "ITEM".to_owned();
         assert_eq!(buf.replace_all(), 2);
         assert_eq!(buf.doc.rope().to_string(), "qux bar foo\nbaz ITEM ITEM\n");
+    }
+
+    #[test]
+    fn double_click_selects_full_word_including_utf8_and_line_end() {
+        let text = "zażółć foo_bar, baz!\n\nend";
+        let mut buf = EditorBuffer::new(1, Document::from_str_preserving(text));
+
+        // Middle of Polish UTF-8 word
+        let pos_pl = text.find('ó').unwrap();
+        buf.select_word_at(pos_pl);
+        let sel = buf.doc.selection();
+        assert_eq!(&text[sel.anchor..sel.head], "zażółć");
+
+        // Right edge of word before space snaps to preceding word
+        let after_pl = text.find(' ').unwrap();
+        buf.select_word_at(after_pl);
+        let sel = buf.doc.selection();
+        assert_eq!(&text[sel.anchor..sel.head], "zażółć");
+
+        // Underscore stays inside the same word
+        let pos_ident = text.find('_').unwrap();
+        buf.select_word_at(pos_ident);
+        let sel = buf.doc.selection();
+        assert_eq!(&text[sel.anchor..sel.head], "foo_bar");
+
+        // Punctuation selects punctuation run
+        let pos_comma = text.find(',').unwrap();
+        buf.select_word_at(pos_comma);
+        let sel = buf.doc.selection();
+        assert_eq!(&text[sel.anchor..sel.head], ",");
+
+        // Empty line returns empty selection on that line
+        let empty_line = text.find("\n\n").unwrap() + 1;
+        buf.select_word_at(empty_line);
+        let sel = buf.doc.selection();
+        assert_eq!(sel.anchor..sel.head, empty_line..empty_line);
+
+        // End of last line selects preceding word
+        buf.select_word_at(text.len());
+        let sel = buf.doc.selection();
+        assert_eq!(&text[sel.anchor..sel.head], "end");
     }
 }
