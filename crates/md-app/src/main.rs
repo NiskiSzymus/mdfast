@@ -817,14 +817,8 @@ impl WorkspaceView {
                 self.replace_open = true;
                 self.find_field = FindField::Find;
             }
-            PaletteCommand::ToggleWrap => {
-                let t = self.active_tab_mut();
-                t.soft_wrap = !t.soft_wrap;
-            }
-            PaletteCommand::ToggleLineNumbers => {
-                let t = self.active_tab_mut();
-                t.show_line_numbers = !t.show_line_numbers;
-            }
+            PaletteCommand::ToggleWrap => self.active_tab_mut().toggle_soft_wrap(),
+            PaletteCommand::ToggleLineNumbers => self.active_tab_mut().toggle_line_numbers(),
             PaletteCommand::ReopenUtf8 => {
                 let res = self.active_tab_mut().reload_with_encoding(TextEncoding::Utf8);
                 self.status_message = Some(match res {
@@ -1834,8 +1828,7 @@ impl Render for WorkspaceView {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|view, _, _, cx| {
-                                    let tab = view.active_tab_mut();
-                                    tab.soft_wrap = !tab.soft_wrap;
+                                    view.active_tab_mut().toggle_soft_wrap();
                                     cx.notify();
                                 }),
                             )
@@ -1849,8 +1842,7 @@ impl Render for WorkspaceView {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|view, _, _, cx| {
-                                    let tab = view.active_tab_mut();
-                                    tab.show_line_numbers = !tab.show_line_numbers;
+                                    view.active_tab_mut().toggle_line_numbers();
                                     cx.notify();
                                 }),
                             )
@@ -1987,13 +1979,11 @@ impl Render for WorkspaceView {
                 cx.notify();
             }))
             .on_action(cx.listener(|view, _: &ToggleWrap, _, cx| {
-                let tab = view.active_tab_mut();
-                tab.soft_wrap = !tab.soft_wrap;
+                view.active_tab_mut().toggle_soft_wrap();
                 cx.notify();
             }))
             .on_action(cx.listener(|view, _: &ToggleLineNumbers, _, cx| {
-                let tab = view.active_tab_mut();
-                tab.show_line_numbers = !tab.show_line_numbers;
+                view.active_tab_mut().toggle_line_numbers();
                 cx.notify();
             }))
             .on_action(cx.listener(|view, _: &ExportHtml, _, cx| {

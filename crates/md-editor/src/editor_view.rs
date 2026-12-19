@@ -164,7 +164,11 @@ impl LayoutCache {
             let offset_lines = ((target - y_acc) / lh).floor().max(0.0) as usize;
             let clamped = offset_lines.min(remaining.saturating_sub(1));
             let line = prev_line + clamped;
-            let sub = (target - (y_acc + clamped as f64 * lh)).max(0.0) as f32;
+            let sub = if offset_lines >= remaining {
+                0.0
+            } else {
+                (target - (y_acc + clamped as f64 * lh)).clamp(0.0, (lh - 1.0).max(0.0)) as f32
+            };
             return (line, sub);
         }
 
@@ -269,6 +273,37 @@ impl EditorBuffer {
 
     pub fn toggle_view_mode(&mut self) {
         self.view_mode = self.view_mode.toggle();
+        self.reanchor_scroll_after_layout_change();
+    }
+
+    pub fn toggle_soft_wrap(&mut self) {
+        self.soft_wrap = !self.soft_wrap;
+        self.reanchor_scroll_after_layout_change();
+    }
+
+    pub fn toggle_line_numbers(&mut self) {
+        self.show_line_numbers = !self.show_line_numbers;
+        self.reanchor_scroll_after_layout_change();
+    }
+
+    /// Anchors scroll to the previously top visible line and clears stale variable-height
+    /// cache entries so toggling Raw/Live, Wrap, or Line Numbers never scrolls into blank space.
+    fn reanchor_scroll_after_layout_change(&mut self) {
+        let total_lines = self.doc.line_count().max(1);
+        let (top_line, viewport_h) = {
+            let mut cache = self.layout.borrow_mut();
+            let (top, _) = cache.line_at_scroll_y(self.scroll_y, total_lines, self.line_height);
+            let vh = f32::from(cache.last_bounds.size.height) as f64;
+            cache.height_overrides.clear();
+            cache.overflows_bottom = false;
+            cache.observed_max_scroll = 0.0;
+            (top, vh)
+        };
+        let base_max = (total_lines as f64 * self.line_height as f64
+            + TEXT_PADDING_Y as f64 * 2.0
+            - viewport_h)
+            .max(0.0);
+        self.scroll_y = (top_line as f64 * self.line_height as f64).clamp(0.0, base_max);
     }
 
     /// Clears active-line edit mode in Live Preview so every line renders formatted.
@@ -3357,5 +3392,31 @@ mod tests {
         let (l_after, sub_after) = cache.line_at_scroll_y(10.0 * 22.0 + 570.0, total, lh);
         assert_eq!(l_after, 11);
         assert!((sub_after - 10.0).abs() < 0.01);
+
+        // Even if scroll_y far exceeds document height (e.g. after deleting lines or toggling mode),
+        // never return a giant sub-pixel offset that paints the whole file off the top edge.
+        let (l_end, sub_end) = cache.line_at_scroll_y(99_999.0, total, lh);
+        assert_eq!(l_end, total - 1);
+        assert_eq!(sub_end, 0.0);
+    }
+
+    #[test]
+    fn toggling_view_mode_clamps_scroll_instead_of_showing_blank_space() {
+        let text = (0..30).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
+        let mut buf = EditorBuffer::new(1, Document::from_str_preserving(&text));
+        {
+            let mut cache = buf.layout.borrow_mut();
+            cache.last_bounds.size.height = px(500.0);
+            cache.set_measured_height(10, 800.0, buf.line_height);
+            cache.overflows_bottom = true;
+            cache.observed_max_scroll = 1100.0;
+        }
+        buf.scroll_y = 1000.0;
+
+        buf.toggle_view_mode();
+        assert_eq!(buf.view_mode, ViewMode::Raw);
+        assert!(buf.scroll_y <= buf.max_scroll_y());
+        assert!(buf.scroll_y < 400.0);
+        assert!(buf.layout.borrow().height_overrides.is_empty());
     }
 }
