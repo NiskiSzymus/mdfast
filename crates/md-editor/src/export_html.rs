@@ -1,4 +1,5 @@
 use crate::escape_xml as escape_html;
+use crate::image_cache::parse_line_images;
 use crate::latex::render_math_svg;
 use crate::live_preview::{
     BlockGroupKind, LineKind, LiveBlockIndex, LiveStyleRole, classify_line, project_inline_line,
@@ -177,6 +178,8 @@ pub fn export_markdown_to_html(title: &str, rope: &crop::Rope, is_dark: bool) ->
                 close_list(&mut body, &mut list_mode);
                 if buf.trim().is_empty() {
                     body.push('\n');
+                } else if let Some(images_html) = render_image_line_html(&buf) {
+                    body.push_str(&images_html);
                 } else {
                     let inner = render_inline_html(&buf, 0);
                     body.push_str(&format!("<p>{inner}</p>\n"));
@@ -216,7 +219,8 @@ pub fn export_markdown_to_html(title: &str, rope: &crop::Rope, is_dark: bool) ->
   ul.tasks {{ list-style: none; padding-left: 0.25rem; }}
   hr {{ border: none; border-top: 1px solid {border}; margin: 1.5rem 0; }}
   a {{ color: {link_fg}; }}
-  .diagram, .math {{ margin: 1rem 0; overflow-x: auto; }}
+  img {{ max-width: 100%; height: auto; border-radius: 6px; vertical-align: middle; }}
+  .diagram, .math, .images {{ margin: 1rem 0; overflow-x: auto; }}
 </style>
 </head>
 <body>
@@ -250,6 +254,35 @@ fn is_safe_url(url: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
     })
+}
+
+fn render_image_line_html(raw: &str) -> Option<String> {
+    let imgs = parse_line_images(raw);
+    if imgs.is_empty() {
+        return None;
+    }
+    let rendered: Vec<String> = imgs
+        .into_iter()
+        .filter_map(|img| {
+            if !is_safe_url(&img.url) {
+                return None;
+            }
+            let tag = format!(
+                "<img src=\"{}\" alt=\"{}\"/>",
+                escape_html(&img.url),
+                escape_html(&img.alt)
+            );
+            Some(match img.link.filter(|l| is_safe_url(l)) {
+                Some(href) => format!("<a href=\"{}\">{tag}</a>", escape_html(&href)),
+                None => tag,
+            })
+        })
+        .collect();
+    if rendered.is_empty() {
+        None
+    } else {
+        Some(format!("<p class=\"images\">{}</p>\n", rendered.join(" ")))
+    }
 }
 
 fn render_inline_html(raw: &str, content_start: usize) -> String {
@@ -351,5 +384,23 @@ let unclosed = 1;
         assert!(html.contains("<table><thead><tr><th>A</th><th>B</th></tr></thead>"));
         assert!(html.contains("<svg"));
         assert!(html.contains("</code></pre>"));
+    }
+
+    #[test]
+    fn exports_standalone_and_linked_images_safely() {
+        let md = "\
+![Logo](assets/logo.png)
+
+[![CI](https://img.shields.io/badge/ci-ok-green)](https://github.com/a/b)
+
+![Bad](javascript:alert(1))
+";
+        let rope = crop::Rope::from(md);
+        let html = export_markdown_to_html("Images", &rope, false);
+        assert!(html.contains("<img src=\"assets/logo.png\" alt=\"Logo\"/>"));
+        assert!(html.contains(
+            "<a href=\"https://github.com/a/b\"><img src=\"https://img.shields.io/badge/ci-ok-green\" alt=\"CI\"/></a>"
+        ));
+        assert!(!html.contains("javascript:"));
     }
 }

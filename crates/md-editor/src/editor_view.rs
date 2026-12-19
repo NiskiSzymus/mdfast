@@ -1,6 +1,6 @@
 use std::cell::RefCell;
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Instant;
 
@@ -14,6 +14,9 @@ use regex::RegexBuilder;
 
 use crate::code_highlight::highlight_code_line;
 use crate::highlight::{HighlightResult, LineSpan, TokenKind};
+use crate::image_cache::{
+    ImageCache, ImageLookup, RemoteImagePolicy, hash_image, parse_line_images,
+};
 use crate::latex::render_math_svg;
 use crate::live_preview::{
     BlockGroup, BlockGroupKind, LineKind, LiveBlockIndex, LiveLineMap, LiveSpan, LiveStyleRole,
@@ -52,10 +55,16 @@ struct CheckboxHit {
     checked: bool,
 }
 
+struct ImageHit {
+    bounds: Bounds<Pixels>,
+    key: u64,
+}
+
 #[derive(Default)]
 struct LayoutCache {
     rows: Vec<PaintedRow>,
     checkboxes: Vec<CheckboxHit>,
+    image_hits: Vec<ImageHit>,
     last_bounds: Bounds<Pixels>,
     visible_lines: Range<usize>,
     /// True when the last rendered frame still had lines or pixels extending past the bottom edge.
@@ -102,6 +111,8 @@ pub struct EditorBuffer {
     block_index: LiveBlockIndex,
     block_index_valid: bool,
     diagrams: Rc<RefCell<DiagramCache>>,
+    images: Rc<RefCell<ImageCache>>,
+    pub remote_image_policy: RemoteImagePolicy,
     layout: Rc<RefCell<LayoutCache>>,
 }
 
@@ -136,8 +147,14 @@ impl EditorBuffer {
             block_index: LiveBlockIndex::default(),
             block_index_valid: false,
             diagrams: Rc::new(RefCell::new(DiagramCache::new())),
+            images: Rc::new(RefCell::new(ImageCache::new())),
+            remote_image_policy: RemoteImagePolicy::Auto,
             layout: Rc::new(RefCell::new(LayoutCache::default())),
         }
+    }
+
+    pub fn set_image_cache(&mut self, cache: Rc<RefCell<ImageCache>>) {
+        self.images = cache;
     }
 
     pub fn ensure_block_index(&mut self) -> &LiveBlockIndex {
@@ -569,26 +586,38 @@ impl EditorBuffer {
     }
 
     /// Handles a mouse-down click inside the editor canvas.
-    /// Returns `true` if the click toggled a Live Preview task checkbox.
+    /// Returns `true` if the click toggled a Live Preview checkbox or triggered an image load.
     pub fn handle_click(&mut self, pos: Point<Pixels>, extend: bool) -> bool {
         if !extend {
-            let hit = {
+            let (cb_hit, img_hit) = {
                 let cache = self.layout.borrow();
-                cache.checkboxes.iter().find_map(|cb| {
+                let cb = cache.checkboxes.iter().find_map(|cb| {
                     if cb.bounds.contains(&pos) {
                         Some((cb.doc_line, cb.checkbox_range.clone(), cb.checked))
                     } else {
                         None
                     }
-                })
+                });
+                let img = cache.image_hits.iter().find_map(|ih| {
+                    if ih.bounds.contains(&pos) {
+                        Some(ih.key)
+                    } else {
+                        None
+                    }
+                });
+                (cb, img)
             };
-            if let Some((doc_line, range, checked)) = hit {
+            if let Some((doc_line, range, checked)) = cb_hit {
                 let line_start = self.doc.rope().byte_of_line(doc_line);
                 let replacement = if checked { "[ ]" } else { "[x]" };
                 let _ = self
                     .doc
                     .replace_range(line_start + range.start, line_start + range.end, replacement);
                 self.block_index_valid = false;
+                return true;
+            }
+            if let Some(key) = img_hit {
+                self.images.borrow_mut().allow_and_retry(key);
                 return true;
             }
         }
@@ -904,6 +933,9 @@ pub struct EditorCanvas {
     find_matches: Vec<Range<usize>>,
     active_match: Option<usize>,
     diagrams: Rc<RefCell<DiagramCache>>,
+    images: Rc<RefCell<ImageCache>>,
+    doc_base_dir: Option<PathBuf>,
+    remote_image_policy: RemoteImagePolicy,
     layout: Rc<RefCell<LayoutCache>>,
 }
 
@@ -933,6 +965,9 @@ impl EditorCanvas {
             find_matches: buffer.find_matches.clone(),
             active_match: buffer.active_match,
             diagrams: Rc::clone(&buffer.diagrams),
+            images: Rc::clone(&buffer.images),
+            doc_base_dir: buffer.doc.path().and_then(|p| p.parent().map(Path::to_path_buf)),
+            remote_image_policy: buffer.remote_image_policy,
             layout: Rc::clone(&buffer.layout),
         }
     }
@@ -1051,6 +1086,7 @@ impl Element for EditorCanvas {
 
         let mut painted_rows: Vec<PaintedRow> = Vec::with_capacity(visible_count + OVERSCAN_LINES);
         let mut checkboxes: Vec<CheckboxHit> = Vec::new();
+        let mut image_hits: Vec<ImageHit> = Vec::new();
         let mut cursor_y = base_y - px((first_doc_line - render_start) as f32 * self.line_height);
         let max_y = bounds.origin.y + bounds.size.height + base_lh * 2.0;
         let min_y = bounds.origin.y - base_lh * 6.0;
@@ -1181,6 +1217,175 @@ impl Element for EditorCanvas {
                         continue;
                     }
                     // Subsequent lines of a rendered SVG block are already visually consumed.
+                    doc_line += 1;
+                    continue;
+                }
+            }
+
+            // Standalone image or README badge row (`![alt](url)` / `[![alt](url)](link)`)
+            if matches!(line_kind, LineKind::Normal) {
+                let imgs = parse_line_images(&line_text);
+                if !imgs.is_empty() {
+                    let max_w = f32::from(content_width).max(120.0);
+                    let row_start_y = cursor_y;
+                    let mut x = text_origin_x;
+                    let mut y = cursor_y + px(4.0);
+                    let mut row_h = px(0.0);
+                    let gap = px(8.0);
+                    let base_dir = self.doc_base_dir.as_deref();
+
+                    if cursor_y >= min_y {
+                        paint_gutter_number(
+                            window,
+                            cx,
+                            self.show_line_numbers,
+                            doc_line,
+                            false,
+                            bounds.origin.x,
+                            gutter_width,
+                            cursor_y,
+                            base_lh,
+                            self.font_size,
+                            &mono_font,
+                            self.theme,
+                        );
+                    }
+
+                    for img in &imgs {
+                        let key = hash_image(&img.url, base_dir);
+                        let state = self.images.borrow_mut().request_or_get(
+                            img,
+                            base_dir,
+                            self.remote_image_policy,
+                            2.0,
+                        );
+                        match state {
+                            ImageLookup::Loaded(cached) => {
+                                let scale = (max_w / cached.width as f32).min(1.0);
+                                let draw_w = px((cached.width as f32 * scale).max(1.0));
+                                let draw_h = px((cached.height as f32 * scale).max(1.0));
+                                if x > text_origin_x && x + draw_w > text_origin_x + content_width {
+                                    x = text_origin_x;
+                                    y += row_h + gap;
+                                    row_h = px(0.0);
+                                }
+                                let img_bounds = Bounds {
+                                    origin: point(x, y),
+                                    size: size(draw_w, draw_h),
+                                };
+                                if y + draw_h >= min_y && y <= max_y {
+                                    let _ = window.paint_image(
+                                        img_bounds,
+                                        img_bounds,
+                                        Corners::all(px(4.0)),
+                                        cached.image,
+                                        0,
+                                        false,
+                                    );
+                                }
+                                x += draw_w + gap;
+                                if draw_h > row_h {
+                                    row_h = draw_h;
+                                }
+                            }
+                            ImageLookup::Deferred | ImageLookup::Loading | ImageLookup::Failed(_) => {
+                                let label = if img.alt.is_empty() {
+                                    img.url.as_str()
+                                } else {
+                                    img.alt.as_str()
+                                };
+                                let short_label: String = label.chars().take(60).collect();
+                                let (text, clickable, text_color) = match &state {
+                                    ImageLookup::Deferred => (
+                                        format!("Click to load image: {short_label}"),
+                                        true,
+                                        self.theme.syn_link,
+                                    ),
+                                    ImageLookup::Loading => (
+                                        format!("Loading image: {short_label}..."),
+                                        false,
+                                        self.theme.fg_muted,
+                                    ),
+                                    ImageLookup::Failed(err) => (
+                                        format!("Image unavailable ({err}): {short_label} (click to retry)"),
+                                        true,
+                                        self.theme.diff_remove,
+                                    ),
+                                    ImageLookup::Loaded(_) => unreachable!(),
+                                };
+                                let runs = vec![TextRun {
+                                    len: text.len(),
+                                    font: ui_font.clone(),
+                                    color: text_color,
+                                    background_color: None,
+                                    underline: None,
+                                    strikethrough: None,
+                                }];
+                                let shaped = window.text_system().shape_line(
+                                    SharedString::from(text),
+                                    px((self.font_size - 1.5).max(10.0)),
+                                    &runs,
+                                    None,
+                                );
+                                let pad_x = px(10.0);
+                                let pill_w = (shaped.width + pad_x * 2.0).min(content_width);
+                                let pill_h = base_lh + px(8.0);
+                                if x > text_origin_x && x + pill_w > text_origin_x + content_width {
+                                    x = text_origin_x;
+                                    y += row_h + gap;
+                                    row_h = px(0.0);
+                                }
+                                let pill_bounds = Bounds {
+                                    origin: point(x, y),
+                                    size: size(pill_w, pill_h),
+                                };
+                                if y + pill_h >= min_y && y <= max_y {
+                                    window.paint_quad(gpui_kit::quad(
+                                        pill_bounds,
+                                        Corners::all(px(6.0)),
+                                        self.theme.code_bg,
+                                        gpui_kit::Edges::all(px(1.0)),
+                                        self.theme.border,
+                                        gpui_kit::BorderStyle::Solid,
+                                    ));
+                                    let _ = shaped.paint(
+                                        point(x + pad_x, y + px(4.0)),
+                                        base_lh,
+                                        TextAlign::Left,
+                                        None,
+                                        window,
+                                        cx,
+                                    );
+                                    if clickable {
+                                        image_hits.push(ImageHit {
+                                            bounds: pill_bounds,
+                                            key,
+                                        });
+                                    }
+                                }
+                                x += pill_w + gap;
+                                if pill_h > row_h {
+                                    row_h = pill_h;
+                                }
+                            }
+                        }
+                    }
+
+                    let total_h = (y - row_start_y) + row_h + px(6.0);
+                    if row_start_y + total_h >= min_y {
+                        painted_rows.push(PaintedRow {
+                            y: row_start_y,
+                            height: total_h,
+                            text_x: text_origin_x,
+                            doc_line_start: line_start,
+                            seg_byte_start: 0,
+                            seg_byte_end: 0,
+                            live_map: None,
+                            shaped: None,
+                            jump_to_offset: Some(line_start),
+                        });
+                    }
+                    cursor_y = row_start_y + total_h;
                     doc_line += 1;
                     continue;
                 }
@@ -2002,6 +2207,7 @@ impl Element for EditorCanvas {
         let mut cache = self.layout.borrow_mut();
         cache.rows = painted_rows;
         cache.checkboxes = checkboxes;
+        cache.image_hits = image_hits;
         cache.last_bounds = bounds;
         cache.visible_lines = render_start..render_end;
         cache.overflows_bottom = overflows_bottom;
