@@ -19,7 +19,7 @@ Fast, standalone, native Markdown editor written in **Rust + GPUI Kit** (zero We
 ## Key Shortcuts
 | Shortcut | Action |
 | --- | --- |
-| `Ctrl+N` / `Ctrl+O` / `Ctrl+W` | New / Open / Close tab |
+| `Ctrl+T` / `Ctrl+O` / `Ctrl+W` | New / Open / Close tab |
 | `Ctrl+S` / `Ctrl+Shift+S` | Save / Save As (atomic) |
 | `Ctrl+E` | Toggle Live Preview / Raw mode |
 | `Ctrl+F` / `Ctrl+H` | Find / Find & Replace (regex + case) |

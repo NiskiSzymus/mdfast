@@ -88,7 +88,7 @@ enum PaletteCommand {
 
 impl PaletteCommand {
     const ALL: &'static [(Self, &'static str, &'static str)] = &[
-        (Self::NewTab, "File: New Tab", "Ctrl+N"),
+        (Self::NewTab, "File: New Tab", "Ctrl+T"),
         (Self::OpenFile, "File: Open File...", "Ctrl+O"),
         (Self::OpenFolder, "File: Open Folder (Lazy Tree)...", "Ctrl+Shift+E"),
         (Self::SaveFile, "File: Save", "Ctrl+S"),
@@ -1958,7 +1958,7 @@ fn pop_last_word(s: &mut String) {
 
 fn bind_keys(cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new("ctrl-n", NewTab, Some("Editor")),
+        KeyBinding::new("ctrl-t", NewTab, Some("Editor")),
         KeyBinding::new("ctrl-o", OpenFile, Some("Editor")),
         KeyBinding::new("ctrl-shift-e", ToggleFolderTree, Some("Editor")),
         KeyBinding::new("ctrl-shift-o", ToggleOutline, Some("Editor")),
