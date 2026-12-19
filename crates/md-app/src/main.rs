@@ -2086,12 +2086,20 @@ impl Render for WorkspaceView {
                                 cx.listener(|view, event: &MouseDownEvent, window, cx| {
                                     window.focus(&view.focus_handle, cx);
                                     view.find_input_focused = false;
-                                    let toggled = view
-                                        .active_tab_mut()
-                                        .handle_click(event.position, event.modifiers.shift);
-                                    if toggled {
+                                    let is_double_click =
+                                        event.click_count == 2 && !event.modifiers.shift;
+                                    let toggled = if is_double_click {
+                                        view.active_tab_mut().select_word_at_point(event.position);
+                                        false
+                                    } else {
+                                        view.active_tab_mut()
+                                            .handle_click(event.position, event.modifiers.shift)
+                                    };
+                                    if toggled || is_double_click {
                                         view.dragging_selection = false;
-                                        view.request_active_highlight();
+                                        if toggled {
+                                            view.request_active_highlight();
+                                        }
                                     } else {
                                         view.dragging_selection = true;
                                     }
