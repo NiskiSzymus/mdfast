@@ -1,5 +1,5 @@
 param(
-    [string]$ExePath = (Resolve-Path "$PSScriptRoot\..\..\target\release\mdfast.exe").Path,
+    [string]$ExePath = "",
     [switch]$Uninstall
 )
 
@@ -8,10 +8,17 @@ $classes = "HKCU:\Software\Classes"
 
 if ($Uninstall) {
     Remove-Item "$classes\mdfast.Markdown" -Recurse -Force -ErrorAction SilentlyContinue
+    foreach ($ext in @(".md", ".markdown")) {
+        Remove-ItemProperty -Path "$classes\$ext\OpenWithProgids" -Name "mdfast.Markdown" -ErrorAction SilentlyContinue
+    }
     Remove-Item "$classes\SystemFileAssociations\.md\shell\OpenWithMdfast" -Recurse -Force -ErrorAction SilentlyContinue
     Remove-Item "$classes\*\shell\OpenWithMdfast" -Recurse -Force -ErrorAction SilentlyContinue
     Write-Host "Removed mdfast file association and context menu entries for current user."
     exit 0
+}
+
+if ([string]::IsNullOrWhiteSpace($ExePath)) {
+    $ExePath = (Resolve-Path "$PSScriptRoot\..\..\target\release\mdfast.exe").Path
 }
 
 if (-not (Test-Path $ExePath)) {
