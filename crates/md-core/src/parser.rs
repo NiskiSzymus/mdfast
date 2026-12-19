@@ -49,8 +49,6 @@ pub struct DocumentFeatures {
 pub struct MarkdownEngine {
     block_parser: Parser,
     inline_parser: Parser,
-    block_language: Language,
-    inline_language: Language,
     block_tree: Option<Tree>,
 }
 
@@ -78,8 +76,6 @@ impl MarkdownEngine {
         Self {
             block_parser,
             inline_parser,
-            block_language,
-            inline_language,
             block_tree: None,
         }
     }
@@ -93,16 +89,6 @@ impl MarkdownEngine {
     #[inline]
     pub fn block_tree(&self) -> Option<&Tree> {
         self.block_tree.as_ref()
-    }
-
-    #[inline]
-    pub fn block_language(&self) -> &Language {
-        &self.block_language
-    }
-
-    #[inline]
-    pub fn inline_language(&self) -> &Language {
-        &self.inline_language
     }
 
     /// Incrementally parses the full document block AST against the previous block tree.

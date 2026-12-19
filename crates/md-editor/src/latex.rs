@@ -1,3 +1,5 @@
+use crate::escape_xml;
+
 /// Converts common LaTeX math commands into clean Unicode typography for inline Live Preview
 /// and builds clean native SVGs (including real stacked fractions and radicals) for `$$...$$`
 /// display math blocks.
@@ -385,13 +387,6 @@ fn to_subscript(ch: char) -> Option<char> {
         'x' => 'ₓ',
         _ => return None,
     })
-}
-
-fn escape_xml(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
 }
 
 #[cfg(test)]

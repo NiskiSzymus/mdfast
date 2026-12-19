@@ -15,7 +15,7 @@ use gpui_kit::{
 };
 use md_core::{Document, LineEnding, TextEncoding};
 use md_editor::{
-    EditorBuffer, EditorCanvas, EditorTheme, HighlightWorker, export_markdown_to_html,
+    DiagramCache, EditorBuffer, EditorCanvas, EditorTheme, HighlightWorker, export_markdown_to_html,
 };
 use md_ipc::{ForwardResult, IpcRequest, IpcServer, default_endpoint_name, try_forward};
 
@@ -164,8 +164,11 @@ struct WorkspaceView {
     palette_query: String,
     palette_selected: usize,
     status_message: Option<String>,
+    pending_close_tab: Option<u64>,
     dragging_selection: bool,
     last_backup_at: Instant,
+    last_session_sig: Vec<(u64, u64, bool, usize)>,
+    saw_font_db_ready: bool,
     pending_session_restore: bool,
     persist_session: bool,
     startup_origin: Instant,
@@ -216,8 +219,11 @@ impl WorkspaceView {
             palette_query: String::new(),
             palette_selected: 0,
             status_message: None,
+            pending_close_tab: None,
             dragging_selection: false,
             last_backup_at: Instant::now(),
+            last_session_sig: Vec::new(),
+            saw_font_db_ready: DiagramCache::is_font_db_ready(),
             pending_session_restore: !exit_after_frame1,
             persist_session: !exit_after_frame1,
             startup_origin,
@@ -316,9 +322,14 @@ impl WorkspaceView {
                             }
                         }
 
+                        if !view.saw_font_db_ready && DiagramCache::is_font_db_ready() {
+                            view.saw_font_db_ready = true;
+                            changed = true;
+                        }
+
                         if view.persist_session && view.last_backup_at.elapsed() >= BACKUP_INTERVAL {
                             view.last_backup_at = Instant::now();
-                            view.persist_session_state();
+                            view.persist_session_state_if_changed();
                         }
 
                         if changed {
@@ -361,19 +372,20 @@ impl WorkspaceView {
     }
 
     fn open_path(&mut self, path: &Path) {
+        let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         if let Some(existing) = self
             .tabs
             .iter()
-            .position(|t| t.doc.path().is_some_and(|p| p == path))
+            .position(|t| t.doc.path().is_some_and(|p| p == canonical))
         {
             self.active_tab = existing;
             self.status_message = None;
             return;
         }
 
-        match Document::open(path) {
+        match Document::open(&canonical) {
             Ok(doc) => {
-                self.watcher.watch_file(path);
+                self.watcher.watch_file(&canonical);
                 if self.is_single_untouched_empty() {
                     let id = self.next_doc_id;
                     self.next_doc_id += 1;
@@ -432,13 +444,27 @@ impl WorkspaceView {
             if let Some(backup) = tab.backup_file.as_ref().filter(|p| p.exists())
                 && let Ok(raw) = fs::read(backup)
             {
-                let mut doc = Document::from_bytes(&raw, tab.path.clone());
+                let path = tab
+                    .path
+                    .as_ref()
+                    .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone()));
+                let mut doc = Document::from_bytes(&raw, path.clone());
+                let restored_encoding = match tab.encoding.as_str() {
+                    "Windows-1250" => TextEncoding::Windows1250,
+                    "ISO-8859-2" => TextEncoding::Iso88592,
+                    _ => TextEncoding::Utf8,
+                };
+                if restored_encoding != TextEncoding::Utf8 {
+                    doc.set_encoding(restored_encoding);
+                }
                 if tab.line_ending == "CRLF" {
                     doc.set_line_ending(LineEnding::CrLf);
+                } else if tab.line_ending == "LF" {
+                    doc.set_line_ending(LineEnding::Lf);
                 }
                 let id = self.next_doc_id;
                 self.next_doc_id += 1;
-                if let Some(p) = &tab.path {
+                if let Some(p) = &path {
                     self.watcher.watch_file(p);
                 }
                 let mut buf = EditorBuffer::new(id, doc);
@@ -449,11 +475,12 @@ impl WorkspaceView {
                     self.tabs.push(buf);
                 }
                 restored_any = true;
-            } else if let Some(path) = tab.path.as_ref().filter(|p| p.exists())
-                && !self.tabs.iter().any(|t| t.doc.path() == Some(path.as_path()))
-            {
-                self.open_path(path);
-                restored_any = true;
+            } else if let Some(path) = tab.path.as_ref().filter(|p| p.exists()) {
+                let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+                if !self.tabs.iter().any(|t| t.doc.path() == Some(canonical.as_path())) {
+                    self.open_path(&canonical);
+                    restored_any = true;
+                }
             }
         }
         if !keep_empty_only && restored_any && state.active_tab < self.tabs.len() {
@@ -462,7 +489,23 @@ impl WorkspaceView {
         restored_any
     }
 
-    fn persist_session_state(&self) {
+    fn session_signature(&self) -> Vec<(u64, u64, bool, usize)> {
+        self.tabs
+            .iter()
+            .map(|t| (t.id, t.doc.version(), t.doc.is_dirty(), self.active_tab))
+            .collect()
+    }
+
+    fn persist_session_state_if_changed(&mut self) {
+        let sig = self.session_signature();
+        if sig == self.last_session_sig {
+            return;
+        }
+        self.persist_session_state();
+        self.last_session_sig = sig;
+    }
+
+    fn persist_session_state(&mut self) {
         let mut saved_tabs = Vec::with_capacity(self.tabs.len());
         let mut keep_backups = Vec::new();
         for tab in &self.tabs {
@@ -480,6 +523,8 @@ impl WorkspaceView {
                 backup_file,
                 dirty: tab.doc.is_dirty(),
                 line_ending: tab.doc.line_ending().label().to_owned(),
+                encoding: tab.doc.encoding().label().to_owned(),
+                has_bom: tab.doc.has_bom(),
                 scroll_y: tab.scroll_y,
             });
         }
@@ -488,6 +533,7 @@ impl WorkspaceView {
             active_tab: self.active_tab,
             tabs: saved_tabs,
         });
+        self.last_session_sig = self.session_signature();
     }
 
     fn request_active_highlight(&mut self) {
@@ -513,12 +559,34 @@ impl WorkspaceView {
         if idx >= self.tabs.len() {
             return;
         }
+        if self.tabs[idx].doc.is_dirty() && self.tabs[idx].doc.byte_len() > 0 {
+            self.active_tab = idx;
+            self.pending_close_tab = Some(self.tabs[idx].id);
+            return;
+        }
+        self.force_close_tab_at(idx);
+    }
+
+    fn force_close_tab_at(&mut self, idx: usize) {
+        if idx >= self.tabs.len() {
+            return;
+        }
+        let closed_id = self.tabs[idx].id;
+        if self.pending_close_tab == Some(closed_id) {
+            self.pending_close_tab = None;
+        }
         self.tabs.remove(idx);
         if self.tabs.is_empty() {
             self.push_new_empty_tab();
         } else if self.active_tab >= self.tabs.len() {
             self.active_tab = self.tabs.len() - 1;
         }
+        let open_paths: Vec<PathBuf> = self
+            .tabs
+            .iter()
+            .filter_map(|t| t.doc.path().map(Path::to_path_buf))
+            .collect();
+        self.watcher.sync_watched_dirs(&open_paths);
         self.request_active_highlight();
     }
 
@@ -541,8 +609,9 @@ impl WorkspaceView {
                         if let Some(tab) = view.tabs.iter_mut().find(|t| t.id == tab_id) {
                             match tab.save_to(&path) {
                                 Ok(()) => {
-                                    view.watcher.watch_file(&path);
-                                    view.status_message = Some(format!("Saved {}", path.display()));
+                                    let canonical = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                                    view.watcher.watch_file(&canonical);
+                                    view.status_message = Some(format!("Saved {}", canonical.display()));
                                 }
                                 Err(err) => {
                                     view.status_message = Some(format!("Save failed: {err}"));
@@ -1112,6 +1181,7 @@ impl Render for WorkspaceView {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |view, _, _, cx| {
+                                    cx.stop_propagation();
                                     view.close_tab_at(idx);
                                     cx.notify();
                                 }),
@@ -1141,6 +1211,80 @@ impl Render for WorkspaceView {
                     )
                     .child("+"),
             );
+
+        let close_confirm_banner = self.pending_close_tab.and_then(|tab_id| {
+            let idx = self.tabs.iter().position(|t| t.id == tab_id)?;
+            let title = self.tabs[idx].display_title();
+            Some(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .h(px(32.0))
+                    .px(px(12.0))
+                    .bg(theme.table_header_bg)
+                    .border_b_1()
+                    .border_color(theme.match_active_bg)
+                    .text_size(px(12.0))
+                    .child(format!("Unsaved changes in {title}. Save before closing?"))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(12.0))
+                            .child(
+                                div()
+                                    .id("close-save")
+                                    .cursor_pointer()
+                                    .text_color(theme.accent)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |view, _, _, cx| {
+                                            view.active_tab = idx;
+                                            let has_path = view.active_tab().doc.path().is_some();
+                                            view.save_active(cx);
+                                            if has_path && !view.active_tab().doc.is_dirty() {
+                                                view.force_close_tab_at(idx);
+                                            } else {
+                                                view.pending_close_tab = None;
+                                            }
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child("Save"),
+                            )
+                            .child(
+                                div()
+                                    .id("close-discard")
+                                    .cursor_pointer()
+                                    .text_color(theme.match_active_bg)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |view, _, _, cx| {
+                                            view.force_close_tab_at(idx);
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child("Discard"),
+                            )
+                            .child(
+                                div()
+                                    .id("close-cancel")
+                                    .cursor_pointer()
+                                    .text_color(theme.fg_muted)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|view, _, _, cx| {
+                                            view.pending_close_tab = None;
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child("Cancel"),
+                            ),
+                    ),
+            )
+        });
 
         let external_banner = self.active_tab().external_change_pending.then(|| {
             div()
@@ -1869,6 +2013,7 @@ impl Render for WorkspaceView {
                 cx.notify();
             }))
             .child(tab_bar)
+            .when_some(close_confirm_banner, |el, b| el.child(b))
             .when_some(palette_overlay, |el, p| el.child(p))
             .when_some(external_banner, |el, b| el.child(b))
             .when_some(find_bar, |el, bar| el.child(bar))
@@ -2027,7 +2172,7 @@ fn main() {
                 println!("  t+window_cb    : {:.2} ms", startup_origin.elapsed().as_secs_f64() * 1_000.0);
             }
             window.set_window_title("mdfast");
-            cx.new(|cx| {
+            let view = cx.new(|cx| {
                 WorkspaceView::new(
                     files,
                     ipc_server,
@@ -2037,7 +2182,18 @@ fn main() {
                     window,
                     cx,
                 )
-            })
+            });
+            // Persist session and unsaved scratch backups immediately when closing via OS button.
+            let view_for_close = view.clone();
+            window.on_window_should_close(cx, move |_window, cx| {
+                view_for_close.update(cx, |v, _| {
+                    if v.persist_session {
+                        v.persist_session_state();
+                    }
+                });
+                true
+            });
+            view
         })
         .detach_and_log_err(cx);
     });

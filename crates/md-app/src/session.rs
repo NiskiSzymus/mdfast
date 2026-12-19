@@ -1,24 +1,32 @@
 use std::collections::hash_map::DefaultHasher;
 use std::fs;
 use std::hash::{Hash, Hasher};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 /// Persisted Notepad++-style session state (open tabs + crash-safe scratch backups).
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SessionState {
     pub active_tab: usize,
     pub tabs: Vec<SessionTab>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SessionTab {
     pub path: Option<PathBuf>,
     pub backup_file: Option<PathBuf>,
     pub dirty: bool,
     pub line_ending: String,
+    #[serde(default = "default_encoding_label")]
+    pub encoding: String,
+    #[serde(default)]
+    pub has_bom: bool,
     pub scroll_y: f64,
+}
+
+fn default_encoding_label() -> String {
+    "UTF-8".to_owned()
 }
 
 pub fn config_dir() -> PathBuf {
@@ -61,7 +69,7 @@ pub fn save_session(state: &SessionState) {
     }
 }
 
-pub fn write_backup(tab_id: u64, path: Option<&std::path::Path>, contents: &str) -> Option<PathBuf> {
+pub fn write_backup(tab_id: u64, path: Option<&Path>, contents: &str) -> Option<PathBuf> {
     let dir = backup_dir();
     fs::create_dir_all(&dir).ok()?;
     let mut hasher = DefaultHasher::new();
@@ -83,5 +91,29 @@ pub fn clear_old_backups(keep: &[PathBuf]) {
         if !keep.iter().any(|k| k == &path) {
             let _ = fs::remove_file(&path);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_json_roundtrip_preserves_encoding_and_bom() {
+        let state = SessionState {
+            active_tab: 1,
+            tabs: vec![SessionTab {
+                path: Some(PathBuf::from("polish.md")),
+                backup_file: Some(PathBuf::from("draft-1.bak")),
+                dirty: true,
+                line_ending: "CRLF".to_owned(),
+                encoding: "Windows-1250".to_owned(),
+                has_bom: true,
+                scroll_y: 42.5,
+            }],
+        };
+        let json = serde_json::to_string(&state).unwrap();
+        let parsed: SessionState = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, state);
     }
 }

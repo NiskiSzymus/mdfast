@@ -235,3 +235,21 @@ fn ignores_dollar_signs_inside_code_blocks_and_spans() {
     assert!(features.math_blocks.is_empty());
     assert!(!engine.has_rich_blocks(doc.rope()));
 }
+
+#[test]
+fn converts_buffer_line_endings_on_set_line_ending_and_supports_undo() {
+    let mut doc = Document::from_str_preserving("one\r\ntwo\r\nthree\r\n");
+    assert_eq!(doc.line_ending(), LineEnding::CrLf);
+
+    doc.set_line_ending(LineEnding::Lf);
+    assert_eq!(doc.line_ending(), LineEnding::Lf);
+    assert_eq!(doc.rope().to_string(), "one\ntwo\nthree\n");
+    assert!(doc.is_dirty());
+
+    doc.set_line_ending(LineEnding::CrLf);
+    assert_eq!(doc.line_ending(), LineEnding::CrLf);
+    assert_eq!(doc.rope().to_string(), "one\r\ntwo\r\nthree\r\n");
+
+    doc.undo();
+    assert_eq!(doc.rope().to_string(), "one\ntwo\nthree\n");
+}

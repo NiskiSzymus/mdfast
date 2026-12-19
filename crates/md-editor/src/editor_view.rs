@@ -760,9 +760,8 @@ impl EditorBuffer {
             return;
         }
 
-        let text = self.doc.rope().to_string();
-
         if self.find_regex {
+            let text = self.doc.rope().to_string();
             match RegexBuilder::new(&self.find_query)
                 .case_insensitive(!self.find_case_sensitive)
                 .build()
@@ -784,17 +783,27 @@ impl EditorBuffer {
             return;
         }
 
+        // Stream line-by-line so literal Find never allocates a full-document String per keystroke.
+        let rope = self.doc.rope();
+        let total = rope.line_len();
+        let mut line_buf = String::with_capacity(256);
+
         if self.find_case_sensitive {
             let needle = &self.find_query;
-            let mut offset = 0usize;
-            while let Some(pos) = text[offset..].find(needle) {
-                let start = offset + pos;
-                let end = start + needle.len();
-                self.find_matches.push(start..end);
-                if self.find_matches.len() >= 10_000 {
-                    break;
+            let step = needle.len().max(1);
+            for line_idx in 0..total {
+                crate::read_rope_line_into(rope, line_idx, &mut line_buf);
+                let line_start = rope.byte_of_line(line_idx);
+                let mut offset = 0usize;
+                while let Some(pos) = line_buf[offset..].find(needle) {
+                    let s = offset + pos;
+                    let e = s + needle.len();
+                    self.find_matches.push((line_start + s)..(line_start + e));
+                    if self.find_matches.len() >= 10_000 {
+                        return;
+                    }
+                    offset = s + step;
                 }
-                offset = start + needle.len().max(1);
             }
             return;
         }
@@ -804,30 +813,40 @@ impl EditorBuffer {
         if needle_bytes == 0 {
             return;
         }
-        let lower = text.to_lowercase();
-        if lower.len() == text.len() {
-            let mut offset = 0usize;
-            while let Some(pos) = lower[offset..].find(&needle) {
-                let start = offset + pos;
-                let end = start + needle_bytes;
-                if text.is_char_boundary(start) && text.is_char_boundary(end) {
-                    self.find_matches.push(start..end);
-                    if self.find_matches.len() >= 10_000 {
-                        break;
-                    }
+        let mut lower_buf = String::with_capacity(256);
+        for line_idx in 0..total {
+            crate::read_rope_line_into(rope, line_idx, &mut line_buf);
+            let line_start = rope.byte_of_line(line_idx);
+            lower_buf.clear();
+            for ch in line_buf.chars() {
+                for lc in ch.to_lowercase() {
+                    lower_buf.push(lc);
                 }
-                offset = start + needle_bytes.max(1);
             }
-        } else {
-            let mut offset = 0usize;
-            while let Some(pos) = text[offset..].find(&self.find_query) {
-                let start = offset + pos;
-                let end = start + self.find_query.len();
-                self.find_matches.push(start..end);
-                if self.find_matches.len() >= 10_000 {
-                    break;
+            if lower_buf.len() == line_buf.len() {
+                let mut offset = 0usize;
+                while let Some(pos) = lower_buf[offset..].find(&needle) {
+                    let s = offset + pos;
+                    let e = s + needle_bytes;
+                    if line_buf.is_char_boundary(s) && line_buf.is_char_boundary(e) {
+                        self.find_matches.push((line_start + s)..(line_start + e));
+                        if self.find_matches.len() >= 10_000 {
+                            return;
+                        }
+                    }
+                    offset = s + needle_bytes.max(1);
                 }
-                offset = start + self.find_query.len().max(1);
+            } else {
+                let mut offset = 0usize;
+                while let Some(pos) = line_buf[offset..].find(&self.find_query) {
+                    let s = offset + pos;
+                    let e = s + self.find_query.len();
+                    self.find_matches.push((line_start + s)..(line_start + e));
+                    if self.find_matches.len() >= 10_000 {
+                        return;
+                    }
+                    offset = s + self.find_query.len().max(1);
+                }
             }
         }
     }
@@ -2235,11 +2254,7 @@ fn line_byte_start(rope: &crop::Rope, line: usize) -> usize {
 
 fn read_line_string(rope: &crop::Rope, line: usize) -> String {
     let mut buf = String::new();
-    if line < rope.line_len() {
-        for chunk in rope.line(line).chunks() {
-            buf.push_str(chunk);
-        }
-    }
+    crate::read_rope_line_into(rope, line, &mut buf);
     buf
 }
 
@@ -2723,5 +2738,26 @@ mod tests {
         assert!(buf.max_scroll_y() >= 140.0);
         buf.scroll_by(100.0);
         assert_eq!(buf.scroll_y, 100.0);
+    }
+
+    #[test]
+    fn replaces_literal_and_regex_matches() {
+        let mut buf = EditorBuffer::new(
+            1,
+            Document::from_str_preserving("Foo bar foo\nbaz item-12 item-34\n"),
+        );
+        buf.set_find_query("foo".to_owned());
+        assert_eq!(buf.find_matches.len(), 2);
+        buf.replace_query = "qux".to_owned();
+        assert!(buf.replace_current());
+        assert_eq!(buf.doc.rope().to_string(), "qux bar foo\nbaz item-12 item-34\n");
+
+        buf.clear_find();
+        buf.toggle_regex();
+        buf.set_find_query(r"item-\d+".to_owned());
+        assert_eq!(buf.find_matches.len(), 2);
+        buf.replace_query = "ITEM".to_owned();
+        assert_eq!(buf.replace_all(), 2);
+        assert_eq!(buf.doc.rope().to_string(), "qux bar foo\nbaz ITEM ITEM\n");
     }
 }

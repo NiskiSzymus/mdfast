@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 /// Caret and selection anchor expressed as UTF-8 byte offsets.
@@ -70,7 +71,7 @@ pub struct Transaction {
 /// Bounded transactional undo/redo stack with time-based typing coalescing.
 #[derive(Debug, Clone)]
 pub struct History {
-    undo_stack: Vec<Transaction>,
+    undo_stack: VecDeque<Transaction>,
     redo_stack: Vec<Transaction>,
     max_entries: usize,
     coalesce_window: Duration,
@@ -86,7 +87,7 @@ impl Default for History {
 impl History {
     pub fn new(max_entries: usize, coalesce_window: Duration) -> Self {
         Self {
-            undo_stack: Vec::new(),
+            undo_stack: VecDeque::new(),
             redo_stack: Vec::new(),
             max_entries: max_entries.max(1),
             coalesce_window,
@@ -109,22 +110,6 @@ impl History {
         !self.redo_stack.is_empty()
     }
 
-    #[inline]
-    pub fn undo_len(&self) -> usize {
-        self.undo_stack.len()
-    }
-
-    #[inline]
-    pub fn redo_len(&self) -> usize {
-        self.redo_stack.len()
-    }
-
-    pub fn clear(&mut self) {
-        self.undo_stack.clear();
-        self.redo_stack.clear();
-        self.break_next = false;
-    }
-
     pub fn record(
         &mut self,
         edit: TextEdit,
@@ -139,21 +124,21 @@ impl History {
             && kind != EditKind::Replace
             && self
                 .undo_stack
-                .last()
+                .back()
                 .is_some_and(|prev| self.can_coalesce(prev, &edit, kind, now));
 
         self.break_next = false;
 
         if should_coalesce {
-            let prev = self.undo_stack.last_mut().expect("checked above");
+            let prev = self.undo_stack.back_mut().expect("checked above");
             prev.edits.push(edit);
             prev.selection_after = selection_after;
             prev.timestamp = now;
         } else {
             if self.undo_stack.len() >= self.max_entries {
-                self.undo_stack.remove(0);
+                self.undo_stack.pop_front();
             }
-            self.undo_stack.push(Transaction {
+            self.undo_stack.push_back(Transaction {
                 edits: vec![edit],
                 selection_before,
                 selection_after,
@@ -165,7 +150,7 @@ impl History {
 
     pub fn pop_undo(&mut self) -> Option<Transaction> {
         self.break_next = true;
-        let tx = self.undo_stack.pop()?;
+        let tx = self.undo_stack.pop_back()?;
         self.redo_stack.push(tx.clone());
         Some(tx)
     }
@@ -173,7 +158,7 @@ impl History {
     pub fn pop_redo(&mut self) -> Option<Transaction> {
         self.break_next = true;
         let tx = self.redo_stack.pop()?;
-        self.undo_stack.push(tx.clone());
+        self.undo_stack.push_back(tx.clone());
         Some(tx)
     }
 

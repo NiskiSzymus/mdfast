@@ -1,6 +1,7 @@
 use std::ops::Range;
 
 use crate::latex::latex_to_unicode;
+use crate::read_rope_line_into as read_line_into;
 
 /// Editor rendering mode toggled via `Ctrl+E` or the status bar badge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -645,13 +646,6 @@ fn is_horizontal_rule(trimmed: &str) -> bool {
     }
     let count = t.bytes().filter(|&b| b == first).count();
     count >= 3 && t.bytes().all(|b| b == first || b == b' ')
-}
-
-fn read_line_into(rope: &crop::Rope, line_idx: usize, buf: &mut String) {
-    buf.clear();
-    for chunk in rope.line(line_idx).chunks() {
-        buf.push_str(chunk);
-    }
 }
 
 #[cfg(test)]

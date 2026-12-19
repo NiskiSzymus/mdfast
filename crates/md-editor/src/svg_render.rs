@@ -1,7 +1,9 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
 
 use gpui_kit::RenderImage;
 use image::{Frame, RgbaImage};
@@ -9,6 +11,9 @@ use resvg::tiny_skia::{Pixmap, Transform};
 use resvg::usvg;
 
 const MAX_CACHED_DIAGRAMS: usize = 64;
+
+static FONT_DB: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
+static FONT_DB_LOADING: AtomicBool = AtomicBool::new(false);
 
 /// Rasterized SVG cached for direct GPU painting inside GPUI.
 #[derive(Clone)]
@@ -21,10 +26,11 @@ pub struct CachedSvg {
 /// Lazy SVG-to-BGRA `RenderImage` cache backed by `resvg` + `tiny-skia`.
 ///
 /// Allocates zero resources until a document containing Mermaid or display LaTeX
-/// actually enters the active viewport.
+/// actually enters the active viewport, loads system fonts off the UI thread, and
+/// evicts one oldest entry at a time when full.
 pub struct DiagramCache {
     entries: HashMap<u64, CachedSvg>,
-    font_db: Option<Arc<usvg::fontdb::Database>>,
+    order: VecDeque<u64>,
 }
 
 impl Default for DiagramCache {
@@ -37,7 +43,7 @@ impl DiagramCache {
     pub fn new() -> Self {
         Self {
             entries: HashMap::new(),
-            font_db: None,
+            order: VecDeque::new(),
         }
     }
 
@@ -46,18 +52,31 @@ impl DiagramCache {
             return Some(cached.clone());
         }
 
-        if self.entries.len() >= MAX_CACHED_DIAGRAMS {
-            self.entries.clear();
+        // Load system fonts once on a background thread so the first diagram never blocks paint.
+        let font_db = match FONT_DB.get() {
+            Some(db) => Arc::clone(db),
+            None => {
+                if !FONT_DB_LOADING.swap(true, Ordering::AcqRel) {
+                    let _ = thread::Builder::new()
+                        .name("mdfast-fontdb".to_owned())
+                        .spawn(|| {
+                            let mut db = usvg::fontdb::Database::new();
+                            db.load_system_fonts();
+                            let _ = FONT_DB.set(Arc::new(db));
+                        });
+                }
+                return None;
+            }
+        };
+
+        if self.entries.len() >= MAX_CACHED_DIAGRAMS
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.entries.remove(&oldest);
         }
 
-        let font_db = self.font_db.get_or_insert_with(|| {
-            let mut db = usvg::fontdb::Database::new();
-            db.load_system_fonts();
-            Arc::new(db)
-        });
-
         let options = usvg::Options {
-            fontdb: Arc::clone(font_db),
+            fontdb: font_db,
             ..usvg::Options::default()
         };
 
@@ -85,7 +104,12 @@ impl DiagramCache {
             height: tree_size.height().ceil().max(16.0) as u32,
         };
         self.entries.insert(key, cached.clone());
+        self.order.push_back(key);
         Some(cached)
+    }
+
+    pub fn is_font_db_ready() -> bool {
+        FONT_DB.get().is_some()
     }
 }
 

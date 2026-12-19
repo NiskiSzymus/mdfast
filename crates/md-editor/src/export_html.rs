@@ -1,31 +1,38 @@
+use crate::escape_xml as escape_html;
 use crate::latex::render_math_svg;
 use crate::live_preview::{
     BlockGroupKind, LineKind, LiveBlockIndex, LiveStyleRole, classify_line, project_inline_line,
 };
 use crate::mermaid::render_mermaid_svg;
+use crate::read_rope_line_into;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ListMode {
+    None,
+    Bullet,
+    Task,
+}
 
 /// Exports a Markdown document to a standalone HTML5 page with inline CSS,
-/// GFM tables, task lists, embedded Mermaid SVGs, and display LaTeX SVGs.
+/// GFM tables, task lists, real links, embedded Mermaid SVGs, and display LaTeX SVGs.
 pub fn export_markdown_to_html(title: &str, rope: &crop::Rope, is_dark: bool) -> String {
     let index = LiveBlockIndex::build(rope, 0);
     let total = rope.line_len();
     let mut body = String::with_capacity(rope.byte_len().saturating_mul(2));
     let mut line_idx = 0usize;
-    let mut in_ul = false;
+    let mut list_mode = ListMode::None;
+    let mut in_code_fence = false;
     let mut buf = String::new();
 
-    let close_ul = |out: &mut String, flag: &mut bool| {
-        if *flag {
+    let close_list = |out: &mut String, mode: &mut ListMode| {
+        if *mode != ListMode::None {
             out.push_str("</ul>\n");
-            *flag = false;
+            *mode = ListMode::None;
         }
     };
 
     while line_idx < total {
-        buf.clear();
-        for chunk in rope.line(line_idx).chunks() {
-            buf.push_str(chunk);
-        }
+        read_rope_line_into(rope, line_idx, &mut buf);
 
         let kind = classify_line(line_idx, &buf, &index);
         match kind {
@@ -33,26 +40,27 @@ pub fn export_markdown_to_html(title: &str, rope: &crop::Rope, is_dark: bool) ->
                 level,
                 content_start,
             } => {
-                close_ul(&mut body, &mut in_ul);
+                close_list(&mut body, &mut list_mode);
                 let inner = render_inline_html(&buf, content_start);
                 body.push_str(&format!("<h{level}>{inner}</h{level}>\n"));
                 line_idx += 1;
             }
             LineKind::HorizontalRule => {
-                close_ul(&mut body, &mut in_ul);
+                close_list(&mut body, &mut list_mode);
                 body.push_str("<hr/>\n");
                 line_idx += 1;
             }
             LineKind::Blockquote { content_start, .. } => {
-                close_ul(&mut body, &mut in_ul);
+                close_list(&mut body, &mut list_mode);
                 let inner = render_inline_html(&buf, content_start);
                 body.push_str(&format!("<blockquote>{inner}</blockquote>\n"));
                 line_idx += 1;
             }
             LineKind::BulletList { content_start, .. } => {
-                if !in_ul {
+                if list_mode != ListMode::Bullet {
+                    close_list(&mut body, &mut list_mode);
                     body.push_str("<ul>\n");
-                    in_ul = true;
+                    list_mode = ListMode::Bullet;
                 }
                 let inner = render_inline_html(&buf, content_start);
                 body.push_str(&format!("<li>{inner}</li>\n"));
@@ -63,9 +71,10 @@ pub fn export_markdown_to_html(title: &str, rope: &crop::Rope, is_dark: bool) ->
                 content_start,
                 ..
             } => {
-                if !in_ul {
+                if list_mode != ListMode::Task {
+                    close_list(&mut body, &mut list_mode);
                     body.push_str("<ul class=\"tasks\">\n");
-                    in_ul = true;
+                    list_mode = ListMode::Task;
                 }
                 let attr = if checked { " checked" } else { "" };
                 let inner = render_inline_html(&buf, content_start);
@@ -75,16 +84,20 @@ pub fn export_markdown_to_html(title: &str, rope: &crop::Rope, is_dark: bool) ->
                 line_idx += 1;
             }
             LineKind::CodeOpen { language } => {
-                close_ul(&mut body, &mut in_ul);
+                close_list(&mut body, &mut list_mode);
                 let cls = language
                     .as_deref()
                     .map(|l| format!(" class=\"language-{}\"", escape_html(l)))
                     .unwrap_or_default();
                 body.push_str(&format!("<pre><code{cls}>"));
+                in_code_fence = true;
                 line_idx += 1;
             }
             LineKind::CodeClose => {
-                body.push_str("</code></pre>\n");
+                if in_code_fence {
+                    body.push_str("</code></pre>\n");
+                    in_code_fence = false;
+                }
                 line_idx += 1;
             }
             LineKind::CodeBody { .. } => {
@@ -97,7 +110,7 @@ pub fn export_markdown_to_html(title: &str, rope: &crop::Rope, is_dark: bool) ->
                 is_first,
             } => {
                 if is_first {
-                    close_ul(&mut body, &mut in_ul);
+                    close_list(&mut body, &mut list_mode);
                     let group = &index.groups[group_idx];
                     let src = collect_lines(rope, group.start_line + 1, group.end_line.saturating_sub(1));
                     if let Some(svg) = render_mermaid_svg(&src, is_dark) {
@@ -118,7 +131,7 @@ pub fn export_markdown_to_html(title: &str, rope: &crop::Rope, is_dark: bool) ->
                 is_first,
             } => {
                 if is_first {
-                    close_ul(&mut body, &mut in_ul);
+                    close_list(&mut body, &mut list_mode);
                     let group = &index.groups[group_idx];
                     let src = if group.start_line == group.end_line {
                         buf.trim().trim_matches('$').trim().to_owned()
@@ -138,7 +151,7 @@ pub fn export_markdown_to_html(title: &str, rope: &crop::Rope, is_dark: bool) ->
                 is_header,
                 is_separator,
             } => {
-                close_ul(&mut body, &mut in_ul);
+                close_list(&mut body, &mut list_mode);
                 let group = &index.groups[group_idx];
                 if is_header {
                     body.push_str("<table><thead><tr>");
@@ -161,7 +174,7 @@ pub fn export_markdown_to_html(title: &str, rope: &crop::Rope, is_dark: bool) ->
                 line_idx += 1;
             }
             LineKind::Normal => {
-                close_ul(&mut body, &mut in_ul);
+                close_list(&mut body, &mut list_mode);
                 if buf.trim().is_empty() {
                     body.push('\n');
                 } else {
@@ -172,7 +185,10 @@ pub fn export_markdown_to_html(title: &str, rope: &crop::Rope, is_dark: bool) ->
             }
         }
     }
-    close_ul(&mut body, &mut in_ul);
+    close_list(&mut body, &mut list_mode);
+    if in_code_fence {
+        body.push_str("</code></pre>\n");
+    }
 
     let (bg, fg, border, code_bg, link_fg) = if is_dark {
         ("#181a1e", "#dbe0e8", "#2b2f36", "#1d2026", "#58a6ff")
@@ -212,6 +228,30 @@ pub fn export_markdown_to_html(title: &str, rope: &crop::Rope, is_dark: bool) ->
     )
 }
 
+fn is_safe_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("mailto:")
+        || lower.starts_with('#')
+        || lower.starts_with('/')
+        || lower.starts_with("./")
+        || lower.starts_with("../")
+    {
+        return true;
+    }
+    // Reject unknown schemes such as `javascript:` or `data:`.
+    !lower.split_once(':').is_some_and(|(scheme, _)| {
+        scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    })
+}
+
 fn render_inline_html(raw: &str, content_start: usize) -> String {
     let map = project_inline_line(raw, content_start);
     let text = &map.display_text;
@@ -221,7 +261,7 @@ fn render_inline_html(raw: &str, content_start: usize) -> String {
 
     let mut out = String::with_capacity(text.len() + 32);
     let mut cursor = 0usize;
-    let mut spans = map.spans;
+    let mut spans = map.spans.clone();
     spans.sort_by_key(|s| s.range.start);
 
     for span in spans {
@@ -232,7 +272,14 @@ fn render_inline_html(raw: &str, content_start: usize) -> String {
         let chunk = escape_html(&text[span.range.start..span.range.end]);
         let wrapped = match span.role {
             LiveStyleRole::Code => format!("<code>{chunk}</code>"),
-            LiveStyleRole::Link => format!("<span class=\"link\">{chunk}</span>"),
+            LiveStyleRole::Link => {
+                let raw_label_start = map.display_to_doc_offset(span.range.start);
+                let url = extract_link_url(raw, raw_label_start);
+                match url.filter(|u| is_safe_url(u)) {
+                    Some(href) => format!("<a href=\"{}\">{chunk}</a>", escape_html(href)),
+                    None => format!("<span class=\"link\">{chunk}</span>"),
+                }
+            }
             LiveStyleRole::Math => format!("<span class=\"math-inline\">{chunk}</span>"),
             _ if span.bold && span.italic => format!("<strong><em>{chunk}</em></strong>"),
             _ if span.bold => format!("<strong>{chunk}</strong>"),
@@ -247,23 +294,25 @@ fn render_inline_html(raw: &str, content_start: usize) -> String {
     out
 }
 
+fn extract_link_url(raw: &str, label_start: usize) -> Option<&str> {
+    let tail = raw.get(label_start..)?;
+    let close_bracket = tail.find("](")?;
+    let url_start = close_bracket + 2;
+    let rest = &tail[url_start..];
+    let close_paren = rest.find(')')?;
+    Some(rest[..close_paren].trim())
+}
+
 fn collect_lines(rope: &crop::Rope, start: usize, end: usize) -> String {
     let mut out = String::new();
+    let mut line = String::new();
     let max = rope.line_len().saturating_sub(1);
     for idx in start..=end.min(max) {
-        for chunk in rope.line(idx).chunks() {
-            out.push_str(chunk);
-        }
+        read_rope_line_into(rope, idx, &mut line);
+        out.push_str(&line);
         out.push('\n');
     }
     out
-}
-
-fn escape_html(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
 }
 
 #[cfg(test)]
@@ -271,13 +320,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn exports_headings_tables_and_diagrams_to_html() {
-        let md = "# Title\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\n```mermaid\nflowchart LR\n  A --> B\n```\n";
+    fn exports_headings_tables_links_lists_and_unclosed_fences() {
+        let md = "\
+# Title
+
+See [docs](https://example.com) and [bad](javascript:alert(1)).
+
+- bullet
+- [x] task
+
+| A | B |
+| --- | --- |
+| 1 | 2 |
+
+```mermaid
+flowchart LR
+  A --> B
+```
+
+```rust
+let unclosed = 1;
+";
         let rope = crop::Rope::from(md);
         let html = export_markdown_to_html("Test", &rope, true);
         assert!(html.contains("<!DOCTYPE html>"));
         assert!(html.contains("<h1>Title</h1>"));
+        assert!(html.contains("<a href=\"https://example.com\">docs</a>"));
+        assert!(!html.contains("javascript:"));
+        assert!(html.contains("<ul>\n<li>bullet</li>\n</ul>\n<ul class=\"tasks\">"));
         assert!(html.contains("<table><thead><tr><th>A</th><th>B</th></tr></thead>"));
         assert!(html.contains("<svg"));
+        assert!(html.contains("</code></pre>"));
     }
 }
