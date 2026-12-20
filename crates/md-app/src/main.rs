@@ -6,6 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui_kit::{
@@ -32,6 +33,7 @@ const POLL_ACTIVE_INTERVAL: Duration = Duration::from_millis(16);
 const POLL_IDLE_INTERVAL: Duration = Duration::from_millis(150);
 const BACKUP_INTERVAL: Duration = Duration::from_secs(3);
 static SESSION_IO_LOCK: Mutex<()> = Mutex::new(());
+static SESSION_GEN: AtomicU64 = AtomicU64::new(0);
 const HELP_MARKDOWN: &str = include_str!("help.md");
 const HELP_TITLE: &str = "Help.md";
 const PALETTE_VISIBLE_ROWS: usize = 10;
@@ -232,12 +234,16 @@ fn parse_args() -> StartupArgs {
 }
 
 struct PendingBackup {
+    generation: u64,
     state: SessionState,
     snapshots: Vec<(PathBuf, md_core::Rope)>,
 }
 
 fn flush_pending_backup(mut backup: PendingBackup) {
     let _guard = SESSION_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if backup.generation < SESSION_GEN.load(Ordering::Acquire) {
+        return;
+    }
     let mut keep_backups = Vec::with_capacity(backup.snapshots.len());
     for (file, rope) in backup.snapshots {
         if write_backup_at(&file, &rope.to_string()) {
@@ -919,6 +925,7 @@ impl WorkspaceView {
             });
         }
         PendingBackup {
+            generation: SESSION_GEN.fetch_add(1, Ordering::AcqRel) + 1,
             state: SessionState {
                 active_tab: saved_active_tab,
                 tabs: saved_tabs,
