@@ -273,6 +273,7 @@ struct WorkspaceView {
     pending_close_tab: Option<u64>,
     dragging_selection: bool,
     scrollbar_drag_offset: Option<f32>,
+    hovering_scrollbar: bool,
     last_backup_at: Instant,
     last_session_sig: Vec<(u64, u64, bool, usize)>,
     image_cache: Rc<RefCell<ImageCache>>,
@@ -352,6 +353,7 @@ impl WorkspaceView {
             pending_close_tab: None,
             dragging_selection: false,
             scrollbar_drag_offset: None,
+            hovering_scrollbar: false,
             last_backup_at: Instant::now(),
             last_session_sig: Vec::new(),
             image_cache: Rc::new(RefCell::new(ImageCache::new())),
@@ -2998,7 +3000,8 @@ impl Render for WorkspaceView {
                             .flex_1()
                             .h_full()
                             .overflow_hidden()
-                            .cursor_text()
+                            .when(self.hovering_scrollbar, |el| el.cursor_default())
+                            .when(!self.hovering_scrollbar, |el| el.cursor_text())
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|view, event: &MouseDownEvent, window, cx| {
@@ -3053,19 +3056,28 @@ impl Render for WorkspaceView {
                             .on_mouse_move(cx.listener(|view, event: &MouseMoveEvent, _, cx| {
                                 if let Some(grab) = view.scrollbar_drag_offset {
                                     view.active_tab_mut().scrollbar_drag(event.position, grab);
+                                    view.hovering_scrollbar = true;
                                     view.request_active_highlight();
                                     cx.notify();
                                 } else if view.dragging_selection {
                                     view.active_tab_mut()
                                         .set_caret_from_point(event.position, true);
                                     cx.notify();
+                                } else {
+                                    let over = view.active_tab().is_over_scrollbar(event.position);
+                                    if over != view.hovering_scrollbar {
+                                        view.hovering_scrollbar = over;
+                                        cx.notify();
+                                    }
                                 }
                             }))
                             .on_mouse_up(
                                 MouseButton::Left,
-                                cx.listener(|view, _: &MouseUpEvent, _, _| {
+                                cx.listener(|view, _: &MouseUpEvent, _, cx| {
                                     view.dragging_selection = false;
-                                    view.scrollbar_drag_offset = None;
+                                    if view.scrollbar_drag_offset.take().is_some() {
+                                        cx.notify();
+                                    }
                                 }),
                             )
                             .on_scroll(cx.listener(|view, event: &ScrollEvent, _, cx| {
