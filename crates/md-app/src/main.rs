@@ -53,6 +53,9 @@ actions!(
         ToggleLineNumbers,
         ExportHtml,
         OpenHelp,
+        Bold,
+        Italic,
+        InsertLink,
         Undo,
         Redo,
         SelectAll,
@@ -87,6 +90,9 @@ enum PaletteCommand {
     ToggleLineNumbers,
     ExportHtml,
     OpenHelp,
+    Bold,
+    Italic,
+    InsertLink,
     ReopenUtf8,
     ReopenWin1250,
     ReopenIso88592,
@@ -115,6 +121,9 @@ impl PaletteCommand {
         (Self::ToggleLineNumbers, "View: Toggle Line Numbers", "Alt+L"),
         (Self::ToggleFind, "Edit: Find", "Ctrl+F"),
         (Self::ToggleReplace, "Edit: Find and Replace", "Ctrl+H"),
+        (Self::Bold, "Format: Bold", "Ctrl+B"),
+        (Self::Italic, "Format: Italic", "Ctrl+I"),
+        (Self::InsertLink, "Format: Insert Link", "Ctrl+K"),
         (Self::OpenHelp, "Help: Open Help", "F1"),
         (Self::Quit, "App: Quit", "Ctrl+Q"),
     ];
@@ -166,6 +175,8 @@ struct WorkspaceView {
     find_input_focused: bool,
     replace_open: bool,
     find_field: FindField,
+    find_edit: LineEditState,
+    replace_edit: LineEditState,
     outline_open: bool,
     outline_scroll: usize,
     folder_open: bool,
@@ -174,6 +185,7 @@ struct WorkspaceView {
     folder_entries: Vec<FolderEntry>,
     palette_open: bool,
     palette_query: String,
+    palette_edit: LineEditState,
     palette_selected: usize,
     palette_scroll: usize,
     tab_scroll: usize,
@@ -229,6 +241,8 @@ impl WorkspaceView {
             find_input_focused: false,
             replace_open: false,
             find_field: FindField::Find,
+            find_edit: LineEditState::default(),
+            replace_edit: LineEditState::default(),
             outline_open: false,
             outline_scroll: 0,
             folder_open: false,
@@ -237,6 +251,7 @@ impl WorkspaceView {
             folder_entries: Vec::new(),
             palette_open: false,
             palette_query: String::new(),
+            palette_edit: LineEditState::default(),
             palette_selected: 0,
             palette_scroll: 0,
             tab_scroll: 0,
@@ -911,6 +926,7 @@ impl WorkspaceView {
     fn execute_palette_command(&mut self, cmd: PaletteCommand, cx: &mut Context<Self>) {
         self.palette_open = false;
         self.palette_query.clear();
+        self.palette_edit.reset();
         self.palette_selected = 0;
         self.palette_scroll = 0;
 
@@ -930,6 +946,18 @@ impl WorkspaceView {
             PaletteCommand::ExportHtml => self.export_html_dialog(cx),
             PaletteCommand::OpenHelp => {
                 self.open_help_tab();
+                self.request_active_highlight();
+            }
+            PaletteCommand::Bold => {
+                self.active_tab_mut().toggle_wrap_selection("**", "**");
+                self.request_active_highlight();
+            }
+            PaletteCommand::Italic => {
+                self.active_tab_mut().toggle_wrap_selection("*", "*");
+                self.request_active_highlight();
+            }
+            PaletteCommand::InsertLink => {
+                self.active_tab_mut().insert_markdown_link();
                 self.request_active_highlight();
             }
             PaletteCommand::ToggleMode => self.active_tab_mut().toggle_view_mode(),
@@ -1031,6 +1059,7 @@ impl WorkspaceView {
                 "escape" if !ctrl => {
                     self.palette_open = false;
                     self.palette_query.clear();
+                    self.palette_edit.reset();
                     cx.notify();
                     return;
                 }
@@ -1056,11 +1085,37 @@ impl WorkspaceView {
                     }
                     return;
                 }
+                "left" if !ctrl => {
+                    self.palette_edit.move_left(&self.palette_query);
+                    cx.notify();
+                    return;
+                }
+                "right" if !ctrl => {
+                    self.palette_edit.move_right(&self.palette_query);
+                    cx.notify();
+                    return;
+                }
+                "home" if !ctrl => {
+                    self.palette_edit.move_home();
+                    cx.notify();
+                    return;
+                }
+                "end" if !ctrl => {
+                    self.palette_edit.move_end(&self.palette_query);
+                    cx.notify();
+                    return;
+                }
+                "delete" if !ctrl => {
+                    self.palette_edit.delete(&mut self.palette_query);
+                    self.palette_selected = 0;
+                    cx.notify();
+                    return;
+                }
                 "backspace" => {
                     if ctrl {
-                        pop_last_word(&mut self.palette_query);
+                        self.palette_edit.delete_word_backward(&mut self.palette_query);
                     } else {
-                        self.palette_query.pop();
+                        self.palette_edit.backspace(&mut self.palette_query);
                     }
                     self.palette_selected = 0;
                     self.palette_scroll = 0;
@@ -1072,7 +1127,7 @@ impl WorkspaceView {
                         && !text.is_empty()
                         && !text.chars().all(char::is_control)
                     {
-                        self.palette_query.push_str(text);
+                        self.palette_edit.insert(&mut self.palette_query, text);
                         self.palette_selected = 0;
                         self.palette_scroll = 0;
                         cx.notify();
@@ -1093,6 +1148,8 @@ impl WorkspaceView {
                     self.find_open = false;
                     self.find_input_focused = false;
                     self.replace_open = false;
+                    self.find_edit.reset();
+                    self.replace_edit.reset();
                     self.active_tab_mut().clear_find();
                     cx.notify();
                     return;
@@ -1122,23 +1179,91 @@ impl WorkspaceView {
                     cx.notify();
                     return;
                 }
+                "left" if !ctrl => {
+                    match self.find_field {
+                        FindField::Find => {
+                            let q = self.active_tab().find_query.clone();
+                            self.find_edit.move_left(&q);
+                        }
+                        FindField::Replace => {
+                            let q = self.active_tab().replace_query.clone();
+                            self.replace_edit.move_left(&q);
+                        }
+                    }
+                    cx.notify();
+                    return;
+                }
+                "right" if !ctrl => {
+                    match self.find_field {
+                        FindField::Find => {
+                            let q = self.active_tab().find_query.clone();
+                            self.find_edit.move_right(&q);
+                        }
+                        FindField::Replace => {
+                            let q = self.active_tab().replace_query.clone();
+                            self.replace_edit.move_right(&q);
+                        }
+                    }
+                    cx.notify();
+                    return;
+                }
+                "home" if !ctrl => {
+                    match self.find_field {
+                        FindField::Find => self.find_edit.move_home(),
+                        FindField::Replace => self.replace_edit.move_home(),
+                    }
+                    cx.notify();
+                    return;
+                }
+                "end" if !ctrl => {
+                    match self.find_field {
+                        FindField::Find => {
+                            let q = self.active_tab().find_query.clone();
+                            self.find_edit.move_end(&q);
+                        }
+                        FindField::Replace => {
+                            let q = self.active_tab().replace_query.clone();
+                            self.replace_edit.move_end(&q);
+                        }
+                    }
+                    cx.notify();
+                    return;
+                }
+                "delete" if !ctrl => {
+                    match self.find_field {
+                        FindField::Find => {
+                            let mut q = self.active_tab().find_query.clone();
+                            self.find_edit.delete(&mut q);
+                            self.active_tab_mut().set_find_query(q);
+                        }
+                        FindField::Replace => {
+                            let mut q = self.active_tab().replace_query.clone();
+                            self.replace_edit.delete(&mut q);
+                            self.active_tab_mut().replace_query = q;
+                        }
+                    }
+                    cx.notify();
+                    return;
+                }
                 "backspace" => {
                     match self.find_field {
                         FindField::Find => {
                             let mut q = self.active_tab().find_query.clone();
                             if ctrl {
-                                pop_last_word(&mut q);
+                                self.find_edit.delete_word_backward(&mut q);
                             } else {
-                                q.pop();
+                                self.find_edit.backspace(&mut q);
                             }
                             self.active_tab_mut().set_find_query(q);
                         }
                         FindField::Replace => {
+                            let mut q = self.active_tab().replace_query.clone();
                             if ctrl {
-                                pop_last_word(&mut self.active_tab_mut().replace_query);
+                                self.replace_edit.delete_word_backward(&mut q);
                             } else {
-                                self.active_tab_mut().replace_query.pop();
+                                self.replace_edit.backspace(&mut q);
                             }
+                            self.active_tab_mut().replace_query = q;
                         }
                     }
                     cx.notify();
@@ -1152,11 +1277,13 @@ impl WorkspaceView {
                         match self.find_field {
                             FindField::Find => {
                                 let mut q = self.active_tab().find_query.clone();
-                                q.push_str(text);
+                                self.find_edit.insert(&mut q, text);
                                 self.active_tab_mut().set_find_query(q);
                             }
                             FindField::Replace => {
-                                self.active_tab_mut().replace_query.push_str(text);
+                                let mut q = self.active_tab().replace_query.clone();
+                                self.replace_edit.insert(&mut q, text);
+                                self.active_tab_mut().replace_query = q;
                             }
                         }
                         cx.notify();
@@ -1236,11 +1363,15 @@ impl WorkspaceView {
                 true
             }
             "enter" if !ctrl && !alt => {
-                self.active_tab_mut().insert_text("\n");
+                self.active_tab_mut().insert_newline_smart();
                 true
             }
             "tab" if !ctrl && !alt => {
-                self.active_tab_mut().insert_text("    ");
+                if shift {
+                    self.active_tab_mut().unindent_selection();
+                } else {
+                    self.active_tab_mut().indent_selection();
+                }
                 true
             }
             "escape" if self.find_open => {
@@ -1659,7 +1790,9 @@ impl Render for WorkspaceView {
                                         cx.notify();
                                     }),
                                 )
-                                .child(if query.is_empty() {
+                                .child(if self.find_input_focused && self.find_field == FindField::Find {
+                                    SharedString::from(self.find_edit.display(&query))
+                                } else if query.is_empty() {
                                     SharedString::from(" ")
                                 } else {
                                     SharedString::from(query)
@@ -1730,7 +1863,9 @@ impl Render for WorkspaceView {
                                             cx.notify();
                                         }),
                                     )
-                                    .child(if replace_q.is_empty() {
+                                    .child(if self.find_input_focused && self.find_field == FindField::Replace {
+                                        SharedString::from(self.replace_edit.display(&replace_q))
+                                    } else if replace_q.is_empty() {
                                         SharedString::from(" ")
                                     } else {
                                         SharedString::from(replace_q)
@@ -1990,7 +2125,7 @@ impl Render for WorkspaceView {
                         .child(if q.is_empty() {
                             SharedString::from("Command Palette — type to filter...")
                         } else {
-                            SharedString::from(format!("> {q}"))
+                            SharedString::from(format!("> {}", self.palette_edit.display(&q)))
                         })
                         .when(total_items > PALETTE_VISIBLE_ROWS, |el| {
                             el.child(
@@ -2282,6 +2417,21 @@ impl Render for WorkspaceView {
                 view.request_active_highlight();
                 cx.notify();
             }))
+            .on_action(cx.listener(|view, _: &Bold, _, cx| {
+                view.active_tab_mut().toggle_wrap_selection("**", "**");
+                view.request_active_highlight();
+                cx.notify();
+            }))
+            .on_action(cx.listener(|view, _: &Italic, _, cx| {
+                view.active_tab_mut().toggle_wrap_selection("*", "*");
+                view.request_active_highlight();
+                cx.notify();
+            }))
+            .on_action(cx.listener(|view, _: &InsertLink, _, cx| {
+                view.active_tab_mut().insert_markdown_link();
+                view.request_active_highlight();
+                cx.notify();
+            }))
             .on_action(cx.listener(|view, _: &Undo, _, cx| {
                 view.active_tab_mut().undo();
                 view.request_active_highlight();
@@ -2293,11 +2443,42 @@ impl Render for WorkspaceView {
                 cx.notify();
             }))
             .on_action(cx.listener(|view, _: &SelectAll, _, cx| {
-                view.active_tab_mut().select_all();
+                if view.palette_open {
+                    view.palette_edit.select_all(&view.palette_query);
+                } else if view.find_open && view.find_input_focused {
+                    match view.find_field {
+                        FindField::Find => {
+                            let q = view.active_tab().find_query.clone();
+                            view.find_edit.select_all(&q);
+                        }
+                        FindField::Replace => {
+                            let q = view.active_tab().replace_query.clone();
+                            view.replace_edit.select_all(&q);
+                        }
+                    }
+                } else {
+                    view.active_tab_mut().select_all();
+                }
                 cx.notify();
             }))
             .on_action(cx.listener(|view, _: &Copy, _, cx| {
-                if let Some(text) = view.active_tab().selected_text() {
+                let text = if view.palette_open {
+                    (!view.palette_query.is_empty()).then(|| view.palette_query.clone())
+                } else if view.find_open && view.find_input_focused {
+                    match view.find_field {
+                        FindField::Find => {
+                            let q = &view.active_tab().find_query;
+                            (!q.is_empty()).then(|| q.clone())
+                        }
+                        FindField::Replace => {
+                            let q = &view.active_tab().replace_query;
+                            (!q.is_empty()).then(|| q.clone())
+                        }
+                    }
+                } else {
+                    view.active_tab().selected_text()
+                };
+                if let Some(text) = text {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
                 }
             }))
@@ -2319,18 +2500,20 @@ impl Render for WorkspaceView {
                     && let Some(text) = item.text()
                 {
                     if view.palette_open {
-                        view.palette_query.push_str(&text);
+                        view.palette_edit.insert(&mut view.palette_query, &text);
                         view.palette_selected = 0;
                         view.palette_scroll = 0;
                     } else if view.find_open && view.find_input_focused {
                         match view.find_field {
                             FindField::Find => {
                                 let mut q = view.active_tab().find_query.clone();
-                                q.push_str(&text);
+                                view.find_edit.insert(&mut q, &text);
                                 view.active_tab_mut().set_find_query(q);
                             }
                             FindField::Replace => {
-                                view.active_tab_mut().replace_query.push_str(&text);
+                                let mut q = view.active_tab().replace_query.clone();
+                                view.replace_edit.insert(&mut q, &text);
+                                view.active_tab_mut().replace_query = q;
                             }
                         }
                     } else if view.active_tab().read_only {
@@ -2501,6 +2684,133 @@ fn clamp_scroll_step(current: usize, step: isize, max_scroll: usize) -> usize {
     }
 }
 
+#[derive(Default)]
+struct LineEditState {
+    cursor: usize,
+    select_all: bool,
+}
+
+impl LineEditState {
+    fn reset(&mut self) {
+        self.cursor = 0;
+        self.select_all = false;
+    }
+
+    fn clamp(&mut self, text: &str) {
+        let mut c = self.cursor.min(text.len());
+        while c > 0 && !text.is_char_boundary(c) {
+            c -= 1;
+        }
+        self.cursor = c;
+    }
+
+    fn move_left(&mut self, text: &str) {
+        self.clamp(text);
+        self.select_all = false;
+        if self.cursor > 0 {
+            let prev = text[..self.cursor]
+                .char_indices()
+                .next_back()
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            self.cursor = prev;
+        }
+    }
+
+    fn move_right(&mut self, text: &str) {
+        self.clamp(text);
+        self.select_all = false;
+        if self.cursor < text.len()
+            && let Some(ch) = text[self.cursor..].chars().next()
+        {
+            self.cursor += ch.len_utf8();
+        }
+    }
+
+    fn move_home(&mut self) {
+        self.cursor = 0;
+        self.select_all = false;
+    }
+
+    fn move_end(&mut self, text: &str) {
+        self.cursor = text.len();
+        self.select_all = false;
+    }
+
+    fn select_all(&mut self, text: &str) {
+        self.cursor = text.len();
+        self.select_all = !text.is_empty();
+    }
+
+    fn insert(&mut self, text: &mut String, inserted: &str) {
+        if self.select_all {
+            text.clear();
+            self.cursor = 0;
+            self.select_all = false;
+        }
+        self.clamp(text);
+        text.insert_str(self.cursor, inserted);
+        self.cursor += inserted.len();
+    }
+
+    fn backspace(&mut self, text: &mut String) {
+        if self.select_all {
+            text.clear();
+            self.cursor = 0;
+            self.select_all = false;
+            return;
+        }
+        self.clamp(text);
+        if self.cursor > 0
+            && let Some((prev, _)) = text[..self.cursor].char_indices().next_back()
+        {
+            text.replace_range(prev..self.cursor, "");
+            self.cursor = prev;
+        }
+    }
+
+    fn delete(&mut self, text: &mut String) {
+        if self.select_all {
+            text.clear();
+            self.cursor = 0;
+            self.select_all = false;
+            return;
+        }
+        self.clamp(text);
+        if self.cursor < text.len()
+            && let Some(ch) = text[self.cursor..].chars().next()
+        {
+            text.replace_range(self.cursor..self.cursor + ch.len_utf8(), "");
+        }
+    }
+
+    fn delete_word_backward(&mut self, text: &mut String) {
+        if self.select_all {
+            text.clear();
+            self.cursor = 0;
+            self.select_all = false;
+            return;
+        }
+        self.clamp(text);
+        let mut head = text[..self.cursor].to_owned();
+        pop_last_word(&mut head);
+        let new_cursor = head.len();
+        text.replace_range(new_cursor..self.cursor, "");
+        self.cursor = new_cursor;
+    }
+
+    fn display(&self, text: &str) -> String {
+        if self.select_all && !text.is_empty() {
+            return format!("[{text}]");
+        }
+        let mut c = self.cursor.min(text.len());
+        while c > 0 && !text.is_char_boundary(c) {
+            c -= 1;
+        }
+        format!("{}|{}", &text[..c], &text[c..])
+    }
+}
+
 fn pop_last_word(s: &mut String) {
     let trimmed_end = s.trim_end().len();
     s.truncate(trimmed_end);
@@ -2519,6 +2829,32 @@ fn pop_last_word(s: &mut String) {
     }
 }
 
+#[cfg(test)]
+mod line_edit_tests {
+    use super::LineEditState;
+
+    #[test]
+    fn line_edit_moves_edits_and_selects_utf8_safely() {
+        let mut s = String::new();
+        let mut ed = LineEditState::default();
+        ed.insert(&mut s, "aż");
+        assert_eq!(ed.display(&s), "aż|");
+        ed.move_left(&s);
+        ed.insert(&mut s, "x");
+        assert_eq!(s, "axż");
+        assert_eq!(ed.display(&s), "ax|ż");
+        ed.delete(&mut s);
+        assert_eq!(s, "ax");
+        ed.move_home();
+        ed.delete(&mut s);
+        assert_eq!(s, "x");
+        ed.select_all(&s);
+        assert_eq!(ed.display(&s), "[x]");
+        ed.insert(&mut s, "ok");
+        assert_eq!(s, "ok");
+    }
+}
+
 fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("ctrl-t", NewTab, Some("Editor")),
@@ -2533,6 +2869,9 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-shift-tab", PrevTab, Some("Editor")),
         KeyBinding::new("ctrl-f", ToggleFind, Some("Editor")),
         KeyBinding::new("ctrl-h", ToggleReplace, Some("Editor")),
+        KeyBinding::new("ctrl-b", Bold, Some("Editor")),
+        KeyBinding::new("ctrl-i", Italic, Some("Editor")),
+        KeyBinding::new("ctrl-k", InsertLink, Some("Editor")),
         KeyBinding::new("f1", OpenHelp, Some("Editor")),
         KeyBinding::new("f3", FindNext, Some("Editor")),
         KeyBinding::new("shift-f3", FindPrev, Some("Editor")),
