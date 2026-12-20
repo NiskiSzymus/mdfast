@@ -3045,7 +3045,13 @@ impl Render for WorkspaceView {
                             )
                             .on_mouse_down(
                                 MouseButton::Right,
-                                cx.listener(|view, _, _, cx| {
+                                cx.listener(|view, event: &MouseDownEvent, _, cx| {
+                                    if view.active_tab_mut().toggle_checkbox_at(event.position) {
+                                        view.dragging_selection = false;
+                                        view.request_active_highlight();
+                                        cx.notify();
+                                        return;
+                                    }
                                     if view.active_tab().view_mode == md_editor::ViewMode::Live {
                                         view.active_tab_mut().clear_active_line();
                                         view.dragging_selection = false;

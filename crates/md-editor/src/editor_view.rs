@@ -1016,39 +1016,13 @@ impl EditorBuffer {
         self.scroll_y = progress * sb.max_scroll;
     }
 
-    /// Handles a mouse-down click inside the editor canvas.
-    /// Returns `true` if the click toggled a Live Preview checkbox or triggered an image load.
+    /// Handles a left mouse-down click inside the editor canvas.
+    /// Returns `true` if the click triggered an image load.
     pub fn handle_click(&mut self, pos: Point<Pixels>, extend: bool) -> bool {
         if !extend {
-            let (cb_hit, img_hit) = {
-                let cache = self.layout.borrow();
-                let cb = cache.checkboxes.iter().find_map(|cb| {
-                    if cb.bounds.contains(&pos) {
-                        Some((cb.doc_line, cb.checkbox_range.clone(), cb.checked))
-                    } else {
-                        None
-                    }
-                });
-                let img = cache.image_hits.iter().find_map(|ih| {
-                    if ih.bounds.contains(&pos) {
-                        Some(ih.key)
-                    } else {
-                        None
-                    }
-                });
-                (cb, img)
-            };
-            if !self.read_only
-                && let Some((doc_line, range, checked)) = cb_hit
-            {
-                let line_start = self.doc.rope().byte_of_line(doc_line);
-                let replacement = if checked { "[ ]" } else { "[x]" };
-                let _ = self
-                    .doc
-                    .replace_range(line_start + range.start, line_start + range.end, replacement);
-                self.block_index_valid = false;
-                return true;
-            }
+            let img_hit = self.layout.borrow().image_hits.iter().find_map(|ih| {
+                ih.bounds.contains(&pos).then_some(ih.key)
+            });
             if let Some(key) = img_hit {
                 self.images.borrow_mut().allow_and_retry(key);
                 return true;
@@ -1057,6 +1031,39 @@ impl EditorBuffer {
 
         self.set_caret_from_point(pos, extend);
         false
+    }
+
+    /// Toggles a Live Preview task checkbox at `pos` on right-click without moving the caret.
+    pub fn toggle_checkbox_at(&mut self, pos: Point<Pixels>) -> bool {
+        if self.read_only || self.view_mode != ViewMode::Live {
+            return false;
+        }
+        let cb_hit = self.layout.borrow().checkboxes.iter().find_map(|cb| {
+            cb.bounds
+                .contains(&pos)
+                .then(|| (cb.doc_line, cb.checkbox_range.clone(), cb.checked))
+        });
+        let Some((doc_line, range, checked)) = cb_hit else {
+            return false;
+        };
+        let prev_sel = self.doc.selection();
+        let line_start = self.doc.rope().byte_of_line(doc_line);
+        let replacement = if checked { "[ ]" } else { "[x]" };
+        if self
+            .doc
+            .replace_range(line_start + range.start, line_start + range.end, replacement)
+            .is_err()
+        {
+            return false;
+        }
+        let max_len = self.doc.byte_len();
+        let _ = self.doc.set_selection(Selection {
+            anchor: prev_sel.anchor.min(max_len),
+            head: prev_sel.head.min(max_len),
+        });
+        self.live_line_unselected = true;
+        self.block_index_valid = false;
+        true
     }
 
     pub fn set_caret_from_point(&mut self, pos: Point<Pixels>, extend: bool) {
@@ -4160,5 +4167,30 @@ mod tests {
         assert!(!should_render_images(ViewMode::Raw, false, &LineKind::Normal));
         assert!(!should_render_images(ViewMode::Raw, true, &LineKind::Normal));
         assert!(!should_render_images(ViewMode::Live, false, &LineKind::HorizontalRule));
+    }
+
+    #[test]
+    fn toggle_checkbox_at_preserves_selection_and_respects_read_only() {
+        let mut buf = EditorBuffer::new(1, Document::from_str_preserving("- [ ] Task\nOther line"));
+        buf.move_doc_end(false);
+        let sel_before = buf.doc.selection();
+        buf.layout.borrow_mut().checkboxes.push(CheckboxHit {
+            bounds: Bounds {
+                origin: point(px(16.0), px(12.0)),
+                size: size(px(14.0), px(14.0)),
+            },
+            doc_line: 0,
+            checkbox_range: 2..5,
+            checked: false,
+        });
+
+        assert!(buf.toggle_checkbox_at(point(px(20.0), px(18.0))));
+        assert_eq!(buf.doc.rope().to_string(), "- [x] Task\nOther line");
+        assert_eq!(buf.doc.selection(), sel_before);
+        assert!(buf.live_line_unselected);
+
+        buf.read_only = true;
+        assert!(!buf.toggle_checkbox_at(point(px(20.0), px(18.0))));
+        assert_eq!(buf.doc.rope().to_string(), "- [x] Task\nOther line");
     }
 }
