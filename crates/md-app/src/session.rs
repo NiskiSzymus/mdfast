@@ -5,13 +5,25 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-/// Persisted Notepad++-style session state (open tabs + crash-safe scratch backups).
+/// Persisted Notepad++-style session state (open tabs, crash-safe scratch backups, and UI prefs).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SessionState {
     pub active_tab: usize,
     pub tabs: Vec<SessionTab>,
     #[serde(default = "default_remote_images_auto")]
     pub remote_images_auto: bool,
+    #[serde(default = "default_true")]
+    pub soft_wrap: bool,
+    #[serde(default = "default_true")]
+    pub show_line_numbers: bool,
+    #[serde(default = "default_font_size")]
+    pub font_size: f32,
+    #[serde(default = "default_theme_mode")]
+    pub theme_mode: String,
+    #[serde(default = "default_view_mode")]
+    pub default_view_mode: String,
+    #[serde(default)]
+    pub recent_files: Vec<PathBuf>,
 }
 
 impl Default for SessionState {
@@ -20,12 +32,34 @@ impl Default for SessionState {
             active_tab: 0,
             tabs: Vec::new(),
             remote_images_auto: true,
+            soft_wrap: true,
+            show_line_numbers: true,
+            font_size: default_font_size(),
+            theme_mode: default_theme_mode(),
+            default_view_mode: default_view_mode(),
+            recent_files: Vec::new(),
         }
     }
 }
 
 fn default_remote_images_auto() -> bool {
     true
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_font_size() -> f32 {
+    14.0
+}
+
+fn default_theme_mode() -> String {
+    "auto".to_owned()
+}
+
+fn default_view_mode() -> String {
+    "live".to_owned()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -128,6 +162,12 @@ mod tests {
                 scroll_y: 42.5,
             }],
             remote_images_auto: false,
+            soft_wrap: false,
+            show_line_numbers: false,
+            font_size: 16.0,
+            theme_mode: "dark".to_owned(),
+            default_view_mode: "raw".to_owned(),
+            recent_files: vec![PathBuf::from("notes.md")],
         };
         let json = serde_json::to_string(&state).unwrap();
         let parsed: SessionState = serde_json::from_str(&json).unwrap();
