@@ -357,7 +357,7 @@ impl WorkspaceView {
             last_backup_at: Instant::now(),
             last_session_sig: Vec::new(),
             image_cache: Rc::new(RefCell::new(ImageCache::new())),
-            remote_image_policy: RemoteImagePolicy::Auto,
+            remote_image_policy: RemoteImagePolicy::ClickToLoad,
             remote_image_policy_ready: exit_after_frame1,
             saw_font_db_ready: DiagramCache::is_font_db_ready(),
             pending_session_restore: !exit_after_frame1,
@@ -559,20 +559,17 @@ impl WorkspaceView {
     }
 
     fn open_link(&mut self, url: &str, cx: &mut Context<Self>) {
-        if !md_editor::live_preview::is_safe_url(url) {
-            self.status_message = Some(format!("Blocked unsafe link: {url}"));
+        let trimmed = url.trim();
+        if !md_editor::live_preview::is_safe_url(trimmed) {
+            self.status_message = Some(format!("Blocked unsafe link: {trimmed}"));
             return;
         }
-        let lower = url.to_ascii_lowercase();
-        if lower.starts_with("http://")
-            || lower.starts_with("https://")
-            || lower.starts_with("mailto:")
-        {
-            cx.open_url(url);
-            self.status_message = Some(format!("Opened {url}"));
+        if md_editor::live_preview::is_safe_external_url(trimmed) {
+            cx.open_url(trimmed);
+            self.status_message = Some(format!("Opened {trimmed}"));
             return;
         }
-        if let Some(anchor) = url.strip_prefix('#') {
+        if let Some(anchor) = trimmed.strip_prefix('#') {
             let target = anchor.to_lowercase();
             let line = self
                 .active_tab_mut()
@@ -596,7 +593,19 @@ impl WorkspaceView {
             }
             return;
         }
-        let path_part = url.split('#').next().unwrap_or(url);
+        let path_part = trimmed
+            .split('#')
+            .next()
+            .unwrap_or(trimmed)
+            .split('?')
+            .next()
+            .unwrap_or(trimmed);
+        if md_editor::live_preview::is_unc_or_network_path(path_part)
+            || !md_editor::live_preview::is_safe_local_path(path_part)
+        {
+            self.status_message = Some(format!("Blocked unsafe path: {trimmed}"));
+            return;
+        }
         let base_dir = self
             .active_tab()
             .doc
@@ -612,11 +621,15 @@ impl WorkspaceView {
         } else {
             candidate.to_path_buf()
         };
+        if !md_editor::live_preview::is_allowed_markdown_link_path(&resolved) {
+            self.status_message = Some(format!("Blocked non-Markdown link target: {trimmed}"));
+            return;
+        }
         if resolved.is_file() {
             self.open_path(&resolved);
             self.request_active_highlight();
         } else {
-            self.status_message = Some(format!("Link target not found: {url}"));
+            self.status_message = Some(format!("Link target not found: {trimmed}"));
         }
     }
 

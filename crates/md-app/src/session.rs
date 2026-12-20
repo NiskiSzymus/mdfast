@@ -31,7 +31,7 @@ impl Default for SessionState {
         Self {
             active_tab: 0,
             tabs: Vec::new(),
-            remote_images_auto: true,
+            remote_images_auto: false,
             soft_wrap: true,
             show_line_numbers: true,
             font_size: default_font_size(),
@@ -43,7 +43,7 @@ impl Default for SessionState {
 }
 
 fn default_remote_images_auto() -> bool {
-    true
+    false
 }
 
 fn default_true() -> bool {
