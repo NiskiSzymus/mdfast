@@ -26,6 +26,8 @@ use crate::watcher::FileWatcher;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(16);
 const BACKUP_INTERVAL: Duration = Duration::from_secs(3);
+const HELP_MARKDOWN: &str = include_str!("help.md");
+const HELP_TITLE: &str = "Help.md";
 
 actions!(
     mdfast,
@@ -49,6 +51,7 @@ actions!(
         ToggleWrap,
         ToggleLineNumbers,
         ExportHtml,
+        OpenHelp,
         Undo,
         Redo,
         SelectAll,
@@ -82,6 +85,7 @@ enum PaletteCommand {
     ToggleWrap,
     ToggleLineNumbers,
     ExportHtml,
+    OpenHelp,
     ReopenUtf8,
     ReopenWin1250,
     ReopenIso88592,
@@ -110,6 +114,7 @@ impl PaletteCommand {
         (Self::ToggleLineNumbers, "View: Toggle Line Numbers", "Alt+L"),
         (Self::ToggleFind, "Edit: Find", "Ctrl+F"),
         (Self::ToggleReplace, "Edit: Find and Replace", "Ctrl+H"),
+        (Self::OpenHelp, "Help: Open Help", "F1"),
         (Self::Quit, "App: Quit", "Ctrl+Q"),
     ];
 }
@@ -401,6 +406,31 @@ impl WorkspaceView {
         self.active_tab = self.tabs.len() - 1;
     }
 
+    fn open_help_tab(&mut self) {
+        if let Some(existing) = self
+            .tabs
+            .iter()
+            .position(|t| t.read_only && t.title_override.as_deref() == Some(HELP_TITLE))
+        {
+            self.active_tab = existing;
+            self.status_message = None;
+            return;
+        }
+
+        let mut buf = self.make_buffer(Document::from_str_preserving(HELP_MARKDOWN));
+        buf.read_only = true;
+        buf.title_override = Some(HELP_TITLE.to_owned());
+        buf.clear_active_line();
+        if self.is_single_untouched_empty() {
+            self.tabs[0] = buf;
+            self.active_tab = 0;
+        } else {
+            self.tabs.push(buf);
+            self.active_tab = self.tabs.len() - 1;
+        }
+        self.status_message = None;
+    }
+
     fn is_single_untouched_empty(&self) -> bool {
         self.tabs.len() == 1
             && self.tabs[0].doc.path().is_none()
@@ -549,7 +579,14 @@ impl WorkspaceView {
     fn persist_session_state(&mut self) {
         let mut saved_tabs = Vec::with_capacity(self.tabs.len());
         let mut keep_backups = Vec::new();
-        for tab in &self.tabs {
+        let mut saved_active_tab = 0;
+        for (idx, tab) in self.tabs.iter().enumerate() {
+            if tab.read_only {
+                continue;
+            }
+            if idx == self.active_tab {
+                saved_active_tab = saved_tabs.len();
+            }
             let backup_file = if tab.doc.is_dirty() && tab.doc.byte_len() > 0 {
                 let b = write_backup(tab.id, tab.doc.path(), &tab.doc.rope().to_string());
                 if let Some(p) = &b {
@@ -571,7 +608,7 @@ impl WorkspaceView {
         }
         clear_old_backups(&keep_backups);
         save_session(&SessionState {
-            active_tab: self.active_tab,
+            active_tab: saved_active_tab,
             tabs: saved_tabs,
             remote_images_auto: self.remote_image_policy.is_auto(),
         });
@@ -643,12 +680,25 @@ impl WorkspaceView {
         let default_name = self.active_tab().display_title();
         let rx = cx.prompt_for_new_path(&suggested, Some(&default_name));
         let tab_id = self.active_tab().id;
+        let read_only_copy = self
+            .active_tab()
+            .read_only
+            .then(|| self.active_tab().doc.rope().to_string());
 
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(path))) = rx.await {
                 cx.update(|cx| {
                     let _ = this.update(cx, |view, cx| {
-                        if let Some(tab) = view.tabs.iter_mut().find(|t| t.id == tab_id) {
+                        if let Some(text) = &read_only_copy {
+                            match md_core::write_atomic(&path, text.as_bytes()) {
+                                Ok(()) => {
+                                    view.status_message = Some(format!("Saved copy to {}", path.display()));
+                                }
+                                Err(err) => {
+                                    view.status_message = Some(format!("Save failed: {err}"));
+                                }
+                            }
+                        } else if let Some(tab) = view.tabs.iter_mut().find(|t| t.id == tab_id) {
                             match tab.save_to(&path) {
                                 Ok(()) => {
                                     let canonical = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
@@ -669,6 +719,12 @@ impl WorkspaceView {
     }
 
     fn save_active(&mut self, cx: &mut Context<Self>) {
+        if self.active_tab().read_only {
+            self.status_message =
+                Some("Read-only tab. Use Save As (Ctrl+Shift+S) to save a copy.".to_owned());
+            cx.notify();
+            return;
+        }
         if let Some(path) = self.active_tab().doc.path().map(Path::to_path_buf) {
             match self.active_tab_mut().save_to(&path) {
                 Ok(()) => {
@@ -796,6 +852,10 @@ impl WorkspaceView {
                 self.close_tab_at(idx);
             }
             PaletteCommand::ExportHtml => self.export_html_dialog(cx),
+            PaletteCommand::OpenHelp => {
+                self.open_help_tab();
+                self.request_active_highlight();
+            }
             PaletteCommand::ToggleMode => self.active_tab_mut().toggle_view_mode(),
             PaletteCommand::ToggleRemoteImages => self.toggle_remote_image_policy(),
             PaletteCommand::ToggleOutline => self.outline_open = !self.outline_open,
@@ -820,41 +880,57 @@ impl WorkspaceView {
             PaletteCommand::ToggleWrap => self.active_tab_mut().toggle_soft_wrap(),
             PaletteCommand::ToggleLineNumbers => self.active_tab_mut().toggle_line_numbers(),
             PaletteCommand::ReopenUtf8 => {
-                let res = self.active_tab_mut().reload_with_encoding(TextEncoding::Utf8);
-                self.status_message = Some(match res {
-                    Ok(()) => "Reloaded as UTF-8".to_owned(),
-                    Err(e) => format!("Reload failed: {e}"),
-                });
-                self.request_active_highlight();
+                if self.active_tab().read_only {
+                    self.status_message = Some("Read-only tab.".to_owned());
+                } else {
+                    let res = self.active_tab_mut().reload_with_encoding(TextEncoding::Utf8);
+                    self.status_message = Some(match res {
+                        Ok(()) => "Reloaded as UTF-8".to_owned(),
+                        Err(e) => format!("Reload failed: {e}"),
+                    });
+                    self.request_active_highlight();
+                }
             }
             PaletteCommand::ReopenWin1250 => {
-                let res = self
-                    .active_tab_mut()
-                    .reload_with_encoding(TextEncoding::Windows1250);
-                self.status_message = Some(match res {
-                    Ok(()) => "Reloaded as Windows-1250".to_owned(),
-                    Err(e) => format!("Reload failed: {e}"),
-                });
-                self.request_active_highlight();
+                if self.active_tab().read_only {
+                    self.status_message = Some("Read-only tab.".to_owned());
+                } else {
+                    let res = self
+                        .active_tab_mut()
+                        .reload_with_encoding(TextEncoding::Windows1250);
+                    self.status_message = Some(match res {
+                        Ok(()) => "Reloaded as Windows-1250".to_owned(),
+                        Err(e) => format!("Reload failed: {e}"),
+                    });
+                    self.request_active_highlight();
+                }
             }
             PaletteCommand::ReopenIso88592 => {
-                let res = self
-                    .active_tab_mut()
-                    .reload_with_encoding(TextEncoding::Iso88592);
-                self.status_message = Some(match res {
-                    Ok(()) => "Reloaded as ISO-8859-2".to_owned(),
-                    Err(e) => format!("Reload failed: {e}"),
-                });
-                self.request_active_highlight();
+                if self.active_tab().read_only {
+                    self.status_message = Some("Read-only tab.".to_owned());
+                } else {
+                    let res = self
+                        .active_tab_mut()
+                        .reload_with_encoding(TextEncoding::Iso88592);
+                    self.status_message = Some(match res {
+                        Ok(()) => "Reloaded as ISO-8859-2".to_owned(),
+                        Err(e) => format!("Reload failed: {e}"),
+                    });
+                    self.request_active_highlight();
+                }
             }
             PaletteCommand::ToggleLineEnding => {
-                let tab = self.active_tab_mut();
-                let next = match tab.doc.line_ending() {
-                    LineEnding::Lf => LineEnding::CrLf,
-                    LineEnding::CrLf => LineEnding::Lf,
-                };
-                tab.doc.set_line_ending(next);
-                self.status_message = Some(format!("Line ending set to {}", next.label()));
+                if self.active_tab().read_only {
+                    self.status_message = Some("Read-only tab.".to_owned());
+                } else {
+                    let tab = self.active_tab_mut();
+                    let next = match tab.doc.line_ending() {
+                        LineEnding::Lf => LineEnding::CrLf,
+                        LineEnding::CrLf => LineEnding::Lf,
+                    };
+                    tab.doc.set_line_ending(next);
+                    self.status_message = Some(format!("Line ending set to {}", next.label()));
+                }
             }
             PaletteCommand::Quit => {
                 if self.persist_session {
@@ -1879,10 +1955,12 @@ impl Render for WorkspaceView {
                                 }),
                             )
                             .child(mode_label),
-                    ),
+                    )
+                    .when(self.active_tab().read_only, |el| el.child("Read-only")),
             );
 
-        let canvas = EditorCanvas::from_buffer(self.active_tab_mut(), theme, is_focused);
+        let show_caret = is_focused && !self.active_tab().read_only;
+        let canvas = EditorCanvas::from_buffer(self.active_tab_mut(), theme, show_caret);
 
         div()
             .id("mdfast-root")
@@ -1989,6 +2067,11 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(|view, _: &ExportHtml, _, cx| {
                 view.export_html_dialog(cx);
             }))
+            .on_action(cx.listener(|view, _: &OpenHelp, _, cx| {
+                view.open_help_tab();
+                view.request_active_highlight();
+                cx.notify();
+            }))
             .on_action(cx.listener(|view, _: &Undo, _, cx| {
                 view.active_tab_mut().undo();
                 view.request_active_highlight();
@@ -2011,8 +2094,13 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(|view, _: &Cut, _, cx| {
                 if let Some(text) = view.active_tab().selected_text() {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
-                    view.active_tab_mut().backspace();
-                    view.request_active_highlight();
+                    if view.active_tab().read_only {
+                        view.status_message =
+                            Some("Read-only tab: copied without cutting.".to_owned());
+                    } else {
+                        view.active_tab_mut().backspace();
+                        view.request_active_highlight();
+                    }
                     cx.notify();
                 }
             }))
@@ -2034,6 +2122,8 @@ impl Render for WorkspaceView {
                                 view.active_tab_mut().replace_query.push_str(&text);
                             }
                         }
+                    } else if view.active_tab().read_only {
+                        view.status_message = Some("Read-only tab.".to_owned());
                     } else {
                         view.active_tab_mut().insert_text(&text);
                         view.request_active_highlight();
@@ -2171,6 +2261,7 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-shift-tab", PrevTab, Some("Editor")),
         KeyBinding::new("ctrl-f", ToggleFind, Some("Editor")),
         KeyBinding::new("ctrl-h", ToggleReplace, Some("Editor")),
+        KeyBinding::new("f1", OpenHelp, Some("Editor")),
         KeyBinding::new("f3", FindNext, Some("Editor")),
         KeyBinding::new("shift-f3", FindPrev, Some("Editor")),
         KeyBinding::new("ctrl-e", ToggleMode, Some("Editor")),
