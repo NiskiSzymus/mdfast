@@ -65,7 +65,7 @@ struct ImageHit {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct HeightCacheKey {
-    doc_version: u64,
+    line_count: usize,
     view_mode: u8,
     font_size_bits: u32,
     line_height_bits: u32,
@@ -378,6 +378,7 @@ impl EditorBuffer {
         self.outline_version = None;
         self.word_count_version = None;
         self.highlight_requested_version = None;
+        self.layout.borrow_mut().height_overrides.clear();
         self.refresh_find_if_active();
         Ok(())
     }
@@ -397,6 +398,7 @@ impl EditorBuffer {
         self.outline_version = None;
         self.word_count_version = None;
         self.highlight_requested_version = None;
+        self.layout.borrow_mut().height_overrides.clear();
         self.refresh_find_if_active();
         Ok(())
     }
@@ -1409,7 +1411,6 @@ impl EditorBuffer {
 /// Low-level custom GPUI `Element` rendering Raw mode or Live Preview with strict viewport culling.
 pub struct EditorCanvas {
     pub doc_id: u64,
-    doc_version: u64,
     rope: crop::Rope,
     view_mode: ViewMode,
     live_line_unselected: bool,
@@ -1443,7 +1444,6 @@ impl EditorCanvas {
 
         Self {
             doc_id: buffer.id,
-            doc_version: buffer.doc.version(),
             rope: buffer.doc.snapshot(),
             view_mode: buffer.view_mode,
             live_line_unselected: buffer.live_line_unselected,
@@ -1563,7 +1563,7 @@ impl Element for EditorCanvas {
         }
 
         let height_key = HeightCacheKey {
-            doc_version: self.doc_version,
+            line_count: total_lines,
             view_mode: if self.view_mode == ViewMode::Live { 0 } else { 1 },
             font_size_bits: self.font_size.to_bits(),
             line_height_bits: self.line_height.to_bits(),
@@ -4174,20 +4174,33 @@ mod tests {
         let mut buf = EditorBuffer::new(1, Document::from_str_preserving("- [ ] Task\nOther line"));
         buf.move_doc_end(false);
         let sel_before = buf.doc.selection();
-        buf.layout.borrow_mut().checkboxes.push(CheckboxHit {
-            bounds: Bounds {
-                origin: point(px(16.0), px(12.0)),
-                size: size(px(14.0), px(14.0)),
-            },
-            doc_line: 0,
-            checkbox_range: 2..5,
-            checked: false,
-        });
+        let initial_key = HeightCacheKey {
+            line_count: buf.doc.line_count(),
+            view_mode: 0,
+            font_size_bits: buf.font_size.to_bits(),
+            line_height_bits: buf.line_height.to_bits(),
+        };
+        {
+            let mut cache = buf.layout.borrow_mut();
+            cache.height_key = initial_key;
+            cache.set_measured_height(0, 48.0, buf.line_height);
+            cache.checkboxes.push(CheckboxHit {
+                bounds: Bounds {
+                    origin: point(px(16.0), px(12.0)),
+                    size: size(px(14.0), px(14.0)),
+                },
+                doc_line: 0,
+                checkbox_range: 2..5,
+                checked: false,
+            });
+        }
 
         assert!(buf.toggle_checkbox_at(point(px(20.0), px(18.0))));
         assert_eq!(buf.doc.rope().to_string(), "- [x] Task\nOther line");
         assert_eq!(buf.doc.selection(), sel_before);
         assert!(buf.live_line_unselected);
+        assert_eq!(buf.layout.borrow().height_key.line_count, buf.doc.line_count());
+        assert_eq!(buf.layout.borrow().height_overrides.get(&0), Some(&48.0));
 
         buf.read_only = true;
         assert!(!buf.toggle_checkbox_at(point(px(20.0), px(18.0))));
