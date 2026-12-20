@@ -418,8 +418,13 @@ impl WorkspaceView {
                         }
 
                         for changed_path in view.watcher.poll_changed() {
+                            let canonical_changed =
+                                fs::canonicalize(&changed_path).unwrap_or(changed_path);
                             for tab in &mut view.tabs {
-                                let matches = tab.doc.path().is_some_and(|p| p == changed_path);
+                                let matches = tab
+                                    .doc
+                                    .path()
+                                    .is_some_and(|p| paths_match(p, &canonical_changed));
                                 let own_save = tab
                                     .last_saved_at
                                     .is_some_and(|t| t.elapsed() < Duration::from_secs(2));
@@ -758,20 +763,26 @@ impl WorkspaceView {
                     .path
                     .as_ref()
                     .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone()));
-                let mut doc = Document::from_bytes(&raw, path.clone());
                 let restored_encoding = match tab.encoding.as_str() {
                     "Windows-1250" => TextEncoding::Windows1250,
                     "ISO-8859-2" => TextEncoding::Iso88592,
                     _ => TextEncoding::Utf8,
                 };
-                if restored_encoding != TextEncoding::Utf8 {
-                    doc.set_encoding(restored_encoding);
-                }
-                if tab.line_ending == "CRLF" {
-                    doc.set_line_ending(LineEnding::CrLf);
+                let restored_eol = if tab.line_ending == "CRLF" {
+                    LineEnding::CrLf
                 } else if tab.line_ending == "LF" {
-                    doc.set_line_ending(LineEnding::Lf);
-                }
+                    LineEnding::Lf
+                } else {
+                    LineEnding::os_default()
+                };
+                let doc = Document::from_backup_bytes(
+                    &raw,
+                    path.clone(),
+                    restored_encoding,
+                    tab.has_bom,
+                    restored_eol,
+                    tab.dirty,
+                );
                 if let Some(p) = &path {
                     self.watcher.watch_file(p);
                 }
@@ -787,6 +798,7 @@ impl WorkspaceView {
                 let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.clone());
                 if !self.tabs.iter().any(|t| t.doc.path() == Some(canonical.as_path())) {
                     self.open_path(&canonical);
+                    self.active_tab_mut().scroll_y = tab.scroll_y;
                     restored_any = true;
                 }
             }
@@ -3096,6 +3108,14 @@ impl Render for WorkspaceView {
     }
 }
 
+fn paths_match(a: &Path, b: &Path) -> bool {
+    if cfg!(windows) {
+        a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
+    } else {
+        a == b
+    }
+}
+
 fn scroll_step_vertical(event: &ScrollEvent) -> isize {
     let raw = match event.delta {
         ScrollDelta::Lines(p) => -p.y.round() as isize,
@@ -3424,5 +3444,14 @@ mod line_edit_tests {
         assert_eq!(ed.display(&s), "[x]");
         ed.insert(&mut s, "ok");
         assert_eq!(s, "ok");
+    }
+
+    #[test]
+    fn paths_match_handles_case_on_windows() {
+        use std::path::Path;
+        assert!(super::paths_match(Path::new("notes.md"), Path::new("notes.md")));
+        if cfg!(windows) {
+            assert!(super::paths_match(Path::new(r"C:\Notes.md"), Path::new(r"c:\notes.md")));
+        }
     }
 }
