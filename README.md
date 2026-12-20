@@ -1,4 +1,10 @@
-# mdfast
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/logo-light.svg">
+    <img alt="mdfast" src="assets/logo-light.svg" height="56">
+  </picture>
+</p>
 
 Fast, standalone, native Markdown editor written in **Rust + GPUI Kit** (zero WebView, zero vault lock-in, exact `CRLF`/`LF` and encoding fidelity).
 
