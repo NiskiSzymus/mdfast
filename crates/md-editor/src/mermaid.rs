@@ -98,15 +98,18 @@ fn render_flowchart(source: &str, horizontal: bool, is_dark: bool) -> Option<Str
             continue;
         }
 
-        if let Some((lhs, rhs, label, dashed)) = split_flow_edge(line) {
-            let from_idx = upsert_node(&mut nodes, &mut ids, lhs);
-            let to_idx = upsert_node(&mut nodes, &mut ids, rhs);
-            edges.push(FlowEdge {
-                from: from_idx,
-                to: to_idx,
-                label,
-                dashed,
-            });
+        let chain = split_flow_edges(line);
+        if !chain.is_empty() {
+            for (lhs, rhs, label, dashed) in chain {
+                let from_idx = upsert_node(&mut nodes, &mut ids, lhs);
+                let to_idx = upsert_node(&mut nodes, &mut ids, rhs);
+                edges.push(FlowEdge {
+                    from: from_idx,
+                    to: to_idx,
+                    label,
+                    dashed,
+                });
+            }
         } else if !line.contains(' ') || line.contains('[') || line.contains('(') || line.contains('{') {
             let _ = upsert_node(&mut nodes, &mut ids, line);
         }
@@ -241,24 +244,46 @@ fn render_flowchart(source: &str, horizontal: bool, is_dark: bool) -> Option<Str
     Some(wrap_svg(svg_w, svg_h, &p, &body))
 }
 
-fn split_flow_edge(line: &str) -> Option<(&str, &str, Option<String>, bool)> {
-    for (op, dashed) in [("-.->", true), ("==>", false), ("-->", false), ("->", false)] {
-        if let Some(pos) = line.find(op) {
-            let lhs = line[..pos].trim();
-            let mut rhs = line[pos + op.len()..].trim();
-            let mut label = None;
-            if let Some(rest) = rhs.strip_prefix('|')
-                && let Some(end_pipe) = rest.find('|')
-            {
-                label = Some(rest[..end_pipe].trim().to_owned());
-                rhs = rest[end_pipe + 1..].trim();
-            }
+fn split_flow_edges(line: &str) -> Vec<(&str, &str, Option<String>, bool)> {
+    let mut out = Vec::new();
+    let mut rest = line;
+    while let Some((pos, op, dashed)) = find_earliest_flow_op(rest) {
+        let lhs = rest[..pos].trim();
+        let mut after = rest[pos + op.len()..].trim();
+        let mut label = None;
+        if let Some(after_pipe) = after.strip_prefix('|')
+            && let Some(end_pipe) = after_pipe.find('|')
+        {
+            label = Some(after_pipe[..end_pipe].trim().to_owned());
+            after = after_pipe[end_pipe + 1..].trim();
+        }
+        if let Some((next_pos, _, _)) = find_earliest_flow_op(after) {
+            let rhs = after[..next_pos].trim();
             if !lhs.is_empty() && !rhs.is_empty() {
-                return Some((lhs, rhs, label, dashed));
+                out.push((lhs, rhs, label, dashed));
             }
+            // Keep `rhs` as the left-hand side of the next chained arrow.
+            rest = after;
+        } else {
+            if !lhs.is_empty() && !after.is_empty() {
+                out.push((lhs, after, label, dashed));
+            }
+            break;
         }
     }
-    None
+    out
+}
+
+fn find_earliest_flow_op(s: &str) -> Option<(usize, &'static str, bool)> {
+    let mut best: Option<(usize, &'static str, bool)> = None;
+    for (op, dashed) in [("-.->", true), ("==>", false), ("-->", false), ("->", false)] {
+        if let Some(pos) = s.find(op)
+            && best.is_none_or(|(bp, _, _)| pos < bp)
+        {
+            best = Some((pos, op, dashed));
+        }
+    }
+    best
 }
 
 fn upsert_node(nodes: &mut Vec<FlowNode>, ids: &mut HashMap<String, usize>, token: &str) -> usize {
@@ -489,5 +514,14 @@ mod tests {
     #[test]
     fn returns_none_for_unsupported_diagram() {
         assert!(render_mermaid_svg("gantt\n  title Plan\n", true).is_none());
+    }
+
+    #[test]
+    fn splits_chained_flowchart_edges() {
+        let fc = "flowchart LR\n  A --> B -->|step| C\n";
+        let svg = render_mermaid_svg(fc, false).expect("chained flowchart");
+        assert_eq!(svg.matches("<line ").count(), 2);
+        assert!(svg.contains(">B<"));
+        assert!(!svg.contains("B --&gt;"));
     }
 }
