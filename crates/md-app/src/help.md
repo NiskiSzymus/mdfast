@@ -22,6 +22,8 @@ This built-in tab is read-only. Press `Ctrl+E` to inspect the raw Markdown sourc
 | `Ctrl+Shift+E` | Toggle folder sidebar |
 | `Alt+Z` | Toggle soft wrap |
 | `Alt+L` | Toggle line numbers |
+| `Ctrl+G` | Go to line |
+| `Ctrl++` / `Ctrl+-` / `Ctrl+0` | Zoom in / out / reset font size |
 | `Ctrl+Z` | Undo |
 | `Ctrl+Y` / `Ctrl+Shift+Z` | Redo |
 | `Ctrl+B` / `Ctrl+I` / `Ctrl+K` | Bold / italic / insert link |
