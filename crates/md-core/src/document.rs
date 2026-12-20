@@ -107,6 +107,31 @@ impl Document {
         }
     }
 
+    /// Restores a UTF-8 crash-recovery backup with its saved metadata and an empty undo stack.
+    pub fn from_backup_bytes(
+        bytes: &[u8],
+        path: Option<PathBuf>,
+        encoding: TextEncoding,
+        has_bom: bool,
+        line_ending: LineEnding,
+        dirty: bool,
+    ) -> Self {
+        let mut decoded = decode_auto(bytes);
+        let text = normalize_line_endings(&decoded.text, line_ending).into_owned();
+        decoded.text = text;
+        Self {
+            rope: Rope::from(decoded.text.as_str()),
+            line_ending,
+            encoding,
+            has_bom: has_bom && encoding == TextEncoding::Utf8,
+            selection: Selection::default(),
+            history: History::default(),
+            path,
+            dirty,
+            version: 0,
+        }
+    }
+
     /// Loads a document from raw bytes using an explicitly chosen encoding.
     pub fn from_bytes_with_encoding(
         bytes: &[u8],
