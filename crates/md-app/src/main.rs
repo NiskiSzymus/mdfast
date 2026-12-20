@@ -411,6 +411,68 @@ impl WorkspaceView {
         }
     }
 
+    fn open_link(&mut self, url: &str, cx: &mut Context<Self>) {
+        if !md_editor::live_preview::is_safe_url(url) {
+            self.status_message = Some(format!("Blocked unsafe link: {url}"));
+            return;
+        }
+        let lower = url.to_ascii_lowercase();
+        if lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower.starts_with("mailto:")
+        {
+            cx.open_url(url);
+            self.status_message = Some(format!("Opened {url}"));
+            return;
+        }
+        if let Some(anchor) = url.strip_prefix('#') {
+            let target = anchor.to_lowercase();
+            let line = self
+                .active_tab_mut()
+                .outline_headings()
+                .iter()
+                .find(|h| {
+                    let slug: String = h
+                        .text
+                        .to_lowercase()
+                        .chars()
+                        .map(|c| if c.is_alphanumeric() { c } else { '-' })
+                        .collect();
+                    slug.trim_matches('-') == target
+                })
+                .map(|h| h.line);
+            if let Some(line) = line {
+                self.active_tab_mut().jump_to_line(line);
+                self.request_active_highlight();
+            } else {
+                self.status_message = Some(format!("Heading not found: #{anchor}"));
+            }
+            return;
+        }
+        let path_part = url.split('#').next().unwrap_or(url);
+        let base_dir = self
+            .active_tab()
+            .doc
+            .path()
+            .and_then(|p| p.parent())
+            .map(Path::to_path_buf)
+            .or_else(|| self.folder_root.clone());
+        let candidate = Path::new(path_part);
+        let resolved = if candidate.is_absolute() {
+            candidate.to_path_buf()
+        } else if let Some(dir) = base_dir {
+            dir.join(candidate)
+        } else {
+            candidate.to_path_buf()
+        };
+        if resolved.is_file() {
+            self.open_path(&resolved);
+            self.request_active_highlight();
+        } else {
+            self.status_message = Some(format!("Link target not found: {url}"));
+        }
+    }
+
     fn push_new_empty_tab(&mut self) {
         let buf = self.make_buffer(Document::new_empty());
         self.tabs.push(buf);
@@ -2329,6 +2391,15 @@ impl Render for WorkspaceView {
                                         view.scrollbar_drag_offset = Some(grab);
                                         view.dragging_selection = false;
                                         view.request_active_highlight();
+                                        cx.notify();
+                                        return;
+                                    }
+                                    if event.modifiers.control
+                                        && !event.modifiers.shift
+                                        && let Some(url) = view.active_tab().link_at_point(event.position)
+                                    {
+                                        view.open_link(&url, cx);
+                                        view.dragging_selection = false;
                                         cx.notify();
                                         return;
                                     }
