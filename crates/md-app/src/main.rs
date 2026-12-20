@@ -2430,19 +2430,6 @@ fn clamp_scroll_step(current: usize, step: isize, max_scroll: usize) -> usize {
     }
 }
 
-#[cfg(test)]
-mod scroll_tests {
-    use super::clamp_scroll_step;
-
-    #[test]
-    fn clamp_scroll_step_stays_in_bounds() {
-        assert_eq!(clamp_scroll_step(0, -3, 10), 0);
-        assert_eq!(clamp_scroll_step(8, 5, 10), 10);
-        assert_eq!(clamp_scroll_step(4, -2, 10), 2);
-        assert_eq!(clamp_scroll_step(4, 3, 10), 7);
-    }
-}
-
 fn pop_last_word(s: &mut String) {
     let trimmed_end = s.trim_end().len();
     s.truncate(trimmed_end);
@@ -2558,4 +2545,17 @@ fn main() {
         })
         .detach_and_log_err(cx);
     });
+}
+
+#[cfg(test)]
+mod scroll_tests {
+    use super::clamp_scroll_step;
+
+    #[test]
+    fn clamp_scroll_step_stays_in_bounds() {
+        assert_eq!(clamp_scroll_step(0, -3, 10), 0);
+        assert_eq!(clamp_scroll_step(8, 5, 10), 10);
+        assert_eq!(clamp_scroll_step(4, -2, 10), 2);
+        assert_eq!(clamp_scroll_step(4, 3, 10), 7);
+    }
 }
