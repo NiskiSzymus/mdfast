@@ -1,9 +1,18 @@
 use crate::escape_xml;
 
+const MAX_LATEX_DEPTH: usize = 16;
+
 /// Converts common LaTeX math commands into clean Unicode typography for inline Live Preview
 /// and builds clean native SVGs (including real stacked fractions and radicals) for `$$...$$`
 /// display math blocks.
 pub fn latex_to_unicode(input: &str) -> String {
+    latex_to_unicode_depth(input, 0)
+}
+
+fn latex_to_unicode_depth(input: &str, depth: usize) -> String {
+    if depth >= MAX_LATEX_DEPTH {
+        return input.to_owned();
+    }
     let mut out = String::with_capacity(input.len());
     let chars: Vec<char> = input.chars().collect();
     let mut i = 0;
@@ -42,9 +51,9 @@ pub fn latex_to_unicode(input: &str) -> String {
                         skip_ws(&chars, &mut i);
                         let den = read_group(&chars, &mut i);
                         out.push('(');
-                        out.push_str(&latex_to_unicode(&num));
+                        out.push_str(&latex_to_unicode_depth(&num, depth + 1));
                         out.push_str(")/(");
-                        out.push_str(&latex_to_unicode(&den));
+                        out.push_str(&latex_to_unicode_depth(&den, depth + 1));
                         out.push(')');
                     }
                     "sqrt" => {
@@ -52,7 +61,7 @@ pub fn latex_to_unicode(input: &str) -> String {
                         let inner = read_group(&chars, &mut i);
                         out.push('√');
                         out.push('(');
-                        out.push_str(&latex_to_unicode(&inner));
+                        out.push_str(&latex_to_unicode_depth(&inner, depth + 1));
                         out.push(')');
                     }
                     "text" | "mathrm" | "mathbf" | "mathit" | "operatorname" => {
@@ -164,9 +173,9 @@ fn layout_math_line(
     };
 
     while i < chars.len() {
-        if chars[i] == '\\' && line_starts_with_cmd(&chars, i, "frac") {
+        if let Some(cmd_len) = match_frac_cmd(&chars, i) {
             flush(&mut run, &mut x, &mut svg);
-            i += 5;
+            i += cmd_len;
             skip_ws(&chars, &mut i);
             let num = latex_to_unicode(&read_group(&chars, &mut i));
             skip_ws(&chars, &mut i);
@@ -194,10 +203,10 @@ fn layout_math_line(
             row_height = row_height.max(46.0);
             continue;
         }
-        // Accumulate chunk until next \frac command and convert with `latex_to_unicode`.
+        // Accumulate chunk until next fraction command and convert with `latex_to_unicode`.
         let chunk_start = i;
         i += 1;
-        while i < chars.len() && !(chars[i] == '\\' && line_starts_with_cmd(&chars, i, "frac")) {
+        while i < chars.len() && match_frac_cmd(&chars, i).is_none() {
             i += 1;
         }
         let slice: String = chars[chunk_start..i].iter().collect();
@@ -206,6 +215,15 @@ fn layout_math_line(
     flush(&mut run, &mut x, &mut svg);
 
     (svg, x - start_x, row_height)
+}
+
+fn match_frac_cmd(chars: &[char], idx: usize) -> Option<usize> {
+    for cmd in ["frac", "dfrac", "tfrac"] {
+        if line_starts_with_cmd(chars, idx, cmd) {
+            return Some(cmd.len() + 1);
+        }
+    }
+    None
 }
 
 fn line_starts_with_cmd(chars: &[char], idx: usize, cmd: &str) -> bool {
@@ -335,7 +353,6 @@ fn lookup_symbol(cmd: &str) -> Option<&'static str> {
         "mapsto" => "↦",
         "dots" | "ldots" => "…",
         "cdots" => "⋯",
-        "sin" | "cos" | "tan" | "log" | "ln" | "exp" | "lim" | "max" | "min" => return None,
         _ => return None,
     })
 }
@@ -407,5 +424,18 @@ mod tests {
         assert!(svg.starts_with("<svg"));
         assert!(svg.contains("<line"));
         assert!(svg.ends_with("</svg>"));
+
+        let dfrac_svg = render_math_svg(r"\dfrac{a}{b} + \tfrac{c}{d}", false);
+        assert_eq!(dfrac_svg.matches("<line").count(), 2);
+    }
+
+    #[test]
+    fn deep_nesting_caps_recursion_without_overflow() {
+        let mut expr = "x".to_owned();
+        for _ in 0..200 {
+            expr = format!(r"\frac{{{expr}}}{{1}}");
+        }
+        let out = latex_to_unicode(&expr);
+        assert!(!out.is_empty());
     }
 }

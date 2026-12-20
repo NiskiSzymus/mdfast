@@ -29,6 +29,7 @@ struct LangSpec {
     dash_comment: bool,
     is_diff: bool,
     is_markup: bool,
+    is_rust: bool,
 }
 
 const RUST_KW: &[&str] = &[
@@ -166,36 +167,36 @@ const EMPTY_KW: &[&str] = &[];
 
 fn spec_for(lang: &str) -> LangSpec {
     match lang.to_ascii_lowercase().as_str() {
-        "rs" | "rust" => LangSpec { keywords: RUST_KW, line_comment: Some("//"), hash_comment: false, dash_comment: false, is_diff: false, is_markup: false },
-        "js" | "javascript" | "mjs" | "cjs" | "jsx" | "ts" | "typescript" | "tsx" => LangSpec { keywords: JS_TS_KW, line_comment: Some("//"), hash_comment: false, dash_comment: false, is_diff: false, is_markup: false },
-        "py" | "python" => LangSpec { keywords: PY_KW, line_comment: None, hash_comment: true, dash_comment: false, is_diff: false, is_markup: false },
-        "c" | "h" | "cpp" | "cc" | "cxx" | "hpp" | "c++" => LangSpec { keywords: C_CPP_KW, line_comment: Some("//"), hash_comment: true, dash_comment: false, is_diff: false, is_markup: false },
-        "cs" | "csharp" | "c#" => LangSpec { keywords: CSHARP_KW, line_comment: Some("//"), hash_comment: false, dash_comment: false, is_diff: false, is_markup: false },
-        "java" => LangSpec { keywords: JAVA_KW, line_comment: Some("//"), hash_comment: false, dash_comment: false, is_diff: false, is_markup: false },
-        "kt" | "kts" | "kotlin" => LangSpec { keywords: KOTLIN_KW, line_comment: Some("//"), hash_comment: false, dash_comment: false, is_diff: false, is_markup: false },
-        "go" | "golang" => LangSpec { keywords: GO_KW, line_comment: Some("//"), hash_comment: false, dash_comment: false, is_diff: false, is_markup: false },
-        "swift" => LangSpec { keywords: SWIFT_KW, line_comment: Some("//"), hash_comment: false, dash_comment: false, is_diff: false, is_markup: false },
-        "rb" | "ruby" => LangSpec { keywords: RUBY_KW, line_comment: None, hash_comment: true, dash_comment: false, is_diff: false, is_markup: false },
-        "php" => LangSpec { keywords: PHP_KW, line_comment: Some("//"), hash_comment: true, dash_comment: false, is_diff: false, is_markup: false },
-        "sh" | "bash" | "zsh" | "shell" | "fish" => LangSpec { keywords: SHELL_KW, line_comment: None, hash_comment: true, dash_comment: false, is_diff: false, is_markup: false },
-        "ps1" | "powershell" | "pwsh" => LangSpec { keywords: PS_KW, line_comment: None, hash_comment: true, dash_comment: false, is_diff: false, is_markup: false },
-        "sql" | "postgres" | "postgresql" | "sqlite" | "mysql" => LangSpec { keywords: SQL_KW, line_comment: None, hash_comment: false, dash_comment: true, is_diff: false, is_markup: false },
-        "lua" => LangSpec { keywords: LUA_KW, line_comment: None, hash_comment: false, dash_comment: true, is_diff: false, is_markup: false },
-        "zig" => LangSpec { keywords: ZIG_KW, line_comment: Some("//"), hash_comment: false, dash_comment: false, is_diff: false, is_markup: false },
-        "scala" => LangSpec { keywords: SCALA_KW, line_comment: Some("//"), hash_comment: false, dash_comment: false, is_diff: false, is_markup: false },
-        "ex" | "exs" | "elixir" => LangSpec { keywords: ELIXIR_KW, line_comment: None, hash_comment: true, dash_comment: false, is_diff: false, is_markup: false },
-        "dockerfile" | "docker" => LangSpec { keywords: DOCKER_KW, line_comment: None, hash_comment: true, dash_comment: false, is_diff: false, is_markup: false },
-        "graphql" | "gql" => LangSpec { keywords: GRAPHQL_KW, line_comment: None, hash_comment: true, dash_comment: false, is_diff: false, is_markup: false },
-        "proto" | "protobuf" => LangSpec { keywords: PROTO_KW, line_comment: Some("//"), hash_comment: false, dash_comment: false, is_diff: false, is_markup: false },
-        "json" | "jsonc" => LangSpec { keywords: JSON_YAML_TOML_KW, line_comment: Some("//"), hash_comment: false, dash_comment: false, is_diff: false, is_markup: false },
+        "rs" | "rust" => LangSpec { keywords: RUST_KW, line_comment: Some("//"), hash_comment: false, dash_comment: false, is_diff: false, is_markup: false, is_rust: true },
+        "js" | "javascript" | "mjs" | "cjs" | "jsx" | "ts" | "typescript" | "tsx" => LangSpec { keywords: JS_TS_KW, line_comment: Some("//"), hash_comment: false, dash_comment: false, is_diff: false, is_markup: false, is_rust: false },
+        "py" | "python" => LangSpec { keywords: PY_KW, line_comment: None, hash_comment: true, dash_comment: false, is_diff: false, is_markup: false, is_rust: false },
+        "c" | "h" | "cpp" | "cc" | "cxx" | "hpp" | "c++" => LangSpec { keywords: C_CPP_KW, line_comment: Some("//"), hash_comment: false, dash_comment: false, is_diff: false, is_markup: false, is_rust: false },
+        "cs" | "csharp" | "c#" => LangSpec { keywords: CSHARP_KW, line_comment: Some("//"), hash_comment: false, dash_comment: false, is_diff: false, is_markup: false, is_rust: false },
+        "java" => LangSpec { keywords: JAVA_KW, line_comment: Some("//"), hash_comment: false, dash_comment: false, is_diff: false, is_markup: false, is_rust: false },
+        "kt" | "kts" | "kotlin" => LangSpec { keywords: KOTLIN_KW, line_comment: Some("//"), hash_comment: false, dash_comment: false, is_diff: false, is_markup: false, is_rust: false },
+        "go" | "golang" => LangSpec { keywords: GO_KW, line_comment: Some("//"), hash_comment: false, dash_comment: false, is_diff: false, is_markup: false, is_rust: false },
+        "swift" => LangSpec { keywords: SWIFT_KW, line_comment: Some("//"), hash_comment: false, dash_comment: false, is_diff: false, is_markup: false, is_rust: false },
+        "rb" | "ruby" => LangSpec { keywords: RUBY_KW, line_comment: None, hash_comment: true, dash_comment: false, is_diff: false, is_markup: false, is_rust: false },
+        "php" => LangSpec { keywords: PHP_KW, line_comment: Some("//"), hash_comment: true, dash_comment: false, is_diff: false, is_markup: false, is_rust: false },
+        "sh" | "bash" | "zsh" | "shell" | "fish" => LangSpec { keywords: SHELL_KW, line_comment: None, hash_comment: true, dash_comment: false, is_diff: false, is_markup: false, is_rust: false },
+        "ps1" | "powershell" | "pwsh" => LangSpec { keywords: PS_KW, line_comment: None, hash_comment: true, dash_comment: false, is_diff: false, is_markup: false, is_rust: false },
+        "sql" | "postgres" | "postgresql" | "sqlite" | "mysql" => LangSpec { keywords: SQL_KW, line_comment: None, hash_comment: false, dash_comment: true, is_diff: false, is_markup: false, is_rust: false },
+        "lua" => LangSpec { keywords: LUA_KW, line_comment: None, hash_comment: false, dash_comment: true, is_diff: false, is_markup: false, is_rust: false },
+        "zig" => LangSpec { keywords: ZIG_KW, line_comment: Some("//"), hash_comment: false, dash_comment: false, is_diff: false, is_markup: false, is_rust: false },
+        "scala" => LangSpec { keywords: SCALA_KW, line_comment: Some("//"), hash_comment: false, dash_comment: false, is_diff: false, is_markup: false, is_rust: false },
+        "ex" | "exs" | "elixir" => LangSpec { keywords: ELIXIR_KW, line_comment: None, hash_comment: true, dash_comment: false, is_diff: false, is_markup: false, is_rust: false },
+        "dockerfile" | "docker" => LangSpec { keywords: DOCKER_KW, line_comment: None, hash_comment: true, dash_comment: false, is_diff: false, is_markup: false, is_rust: false },
+        "graphql" | "gql" => LangSpec { keywords: GRAPHQL_KW, line_comment: None, hash_comment: true, dash_comment: false, is_diff: false, is_markup: false, is_rust: false },
+        "proto" | "protobuf" => LangSpec { keywords: PROTO_KW, line_comment: Some("//"), hash_comment: false, dash_comment: false, is_diff: false, is_markup: false, is_rust: false },
+        "json" | "jsonc" => LangSpec { keywords: JSON_YAML_TOML_KW, line_comment: Some("//"), hash_comment: false, dash_comment: false, is_diff: false, is_markup: false, is_rust: false },
         "yaml" | "yml" | "toml" | "ini" | "cfg" | "conf" | "env" | "makefile" | "make" | "cmake" => {
-            LangSpec { keywords: JSON_YAML_TOML_KW, line_comment: None, hash_comment: true, dash_comment: false, is_diff: false, is_markup: false }
+            LangSpec { keywords: JSON_YAML_TOML_KW, line_comment: None, hash_comment: true, dash_comment: false, is_diff: false, is_markup: false, is_rust: false }
         }
-        "mermaid" => LangSpec { keywords: MERMAID_KW, line_comment: Some("%%"), hash_comment: false, dash_comment: false, is_diff: false, is_markup: false },
-        "css" | "scss" | "sass" | "less" => LangSpec { keywords: CSS_KW, line_comment: Some("//"), hash_comment: false, dash_comment: false, is_diff: false, is_markup: false },
-        "html" | "htm" | "xml" | "svg" | "vue" | "svelte" => LangSpec { keywords: EMPTY_KW, line_comment: None, hash_comment: false, dash_comment: false, is_diff: false, is_markup: true },
-        "diff" | "patch" => LangSpec { keywords: EMPTY_KW, line_comment: None, hash_comment: false, dash_comment: false, is_diff: true, is_markup: false },
-        _ => LangSpec { keywords: EMPTY_KW, line_comment: Some("//"), hash_comment: true, dash_comment: false, is_diff: false, is_markup: false },
+        "mermaid" => LangSpec { keywords: MERMAID_KW, line_comment: Some("%%"), hash_comment: false, dash_comment: false, is_diff: false, is_markup: false, is_rust: false },
+        "css" | "scss" | "sass" | "less" => LangSpec { keywords: CSS_KW, line_comment: Some("//"), hash_comment: false, dash_comment: false, is_diff: false, is_markup: false, is_rust: false },
+        "html" | "htm" | "xml" | "svg" | "vue" | "svelte" => LangSpec { keywords: EMPTY_KW, line_comment: None, hash_comment: false, dash_comment: false, is_diff: false, is_markup: true, is_rust: false },
+        "diff" | "patch" => LangSpec { keywords: EMPTY_KW, line_comment: None, hash_comment: false, dash_comment: false, is_diff: true, is_markup: false, is_rust: false },
+        _ => LangSpec { keywords: EMPTY_KW, line_comment: Some("//"), hash_comment: true, dash_comment: false, is_diff: false, is_markup: false, is_rust: false },
     }
 }
 
@@ -260,7 +261,30 @@ pub fn highlight_code_line(lang: Option<&str>, line: &str) -> Vec<CodeSpan> {
             }
         }
 
-        // Strings
+        // Strings (in Rust, avoid treating lifetimes like `'a` as an unclosed char literal)
+        if bytes[i] == b'\'' && spec.is_rust {
+            let mut chars = line[i + 1..].chars();
+            let first = chars.next();
+            let closed_end = if first == Some('\\') {
+                let _escaped = chars.next();
+                if chars.next() == Some('\'') {
+                    Some(line.len() - chars.as_str().len())
+                } else {
+                    None
+                }
+            } else if first.is_some() && chars.next() == Some('\'') {
+                Some(line.len() - chars.as_str().len())
+            } else {
+                None
+            };
+            if let Some(end) = closed_end {
+                out.push(CodeSpan { range: i..end, kind: CodeTokenKind::String });
+                i = end;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
         if bytes[i] == b'"' || bytes[i] == b'\'' || bytes[i] == b'`' {
             let quote = bytes[i];
             let start = i;
@@ -340,5 +364,22 @@ mod tests {
         assert_eq!(highlight_code_line(Some("diff"), "+added")[0].kind, CodeTokenKind::DiffAdd);
         assert_eq!(highlight_code_line(Some("diff"), "-removed")[0].kind, CodeTokenKind::DiffRemove);
         assert_eq!(highlight_code_line(Some("diff"), "@@ -1,2 +1,2 @@")[0].kind, CodeTokenKind::DiffHeader);
+    }
+
+    #[test]
+    fn handles_rust_lifetimes_and_c_preprocessor() {
+        let rust = "fn foo<'a>(x: &'a str, c: char) { let y = 'z'; }";
+        let r_spans = highlight_code_line(Some("rust"), rust);
+        let strings: Vec<&str> = r_spans
+            .iter()
+            .filter(|s| s.kind == CodeTokenKind::String)
+            .map(|s| &rust[s.range.clone()])
+            .collect();
+        assert_eq!(strings, vec!["'z'"]);
+
+        let c_line = "#include <stdio.h>";
+        let c_spans = highlight_code_line(Some("c"), c_line);
+        assert!(!c_spans.iter().any(|s| s.kind == CodeTokenKind::Comment));
+        assert!(c_spans.iter().any(|s| s.kind == CodeTokenKind::Keyword && &c_line[s.range.clone()] == "include"));
     }
 }

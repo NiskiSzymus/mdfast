@@ -38,6 +38,9 @@ Root: HKA; Subkey: "Software\Classes\.markdown\OpenWithProgids"; ValueType: stri
 Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.md\shell\OpenWithMdfast"; ValueType: string; ValueData: "Open with mdfast"; Flags: uninsdeletekey
 Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.md\shell\OpenWithMdfast"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\{#AppExe}"",0"
 Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.md\shell\OpenWithMdfast\command"; ValueType: string; ValueData: """{app}\{#AppExe}"" ""%1"""
+Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.markdown\shell\OpenWithMdfast"; ValueType: string; ValueData: "Open with mdfast"; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.markdown\shell\OpenWithMdfast"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\{#AppExe}"",0"
+Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.markdown\shell\OpenWithMdfast\command"; ValueType: string; ValueData: """{app}\{#AppExe}"" ""%1"""
 
 [Run]
 Filename: "{app}\{#AppExe}"; Description: "Launch {#AppName}"; Flags: nowait postinstall skipifsilent

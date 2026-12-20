@@ -12,6 +12,7 @@ if ($Uninstall) {
         Remove-ItemProperty -Path "$classes\$ext\OpenWithProgids" -Name "mdfast.Markdown" -ErrorAction SilentlyContinue
     }
     Remove-Item "$classes\SystemFileAssociations\.md\shell\OpenWithMdfast" -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item "$classes\SystemFileAssociations\.markdown\shell\OpenWithMdfast" -Recurse -Force -ErrorAction SilentlyContinue
     Remove-Item "$classes\*\shell\OpenWithMdfast" -Recurse -Force -ErrorAction SilentlyContinue
     Write-Host "Removed mdfast file association and context menu entries for current user."
     exit 0
@@ -37,10 +38,12 @@ foreach ($ext in @(".md", ".markdown")) {
     Set-ItemProperty -Path "$classes\$ext\OpenWithProgids" -Name "mdfast.Markdown" -Value ""
 }
 
-# Explorer context menu entry ("Open with mdfast") for .md files.
-New-Item -Path "$classes\SystemFileAssociations\.md\shell\OpenWithMdfast\command" -Force | Out-Null
-Set-ItemProperty -Path "$classes\SystemFileAssociations\.md\shell\OpenWithMdfast" -Name "(Default)" -Value "Open with mdfast"
-Set-ItemProperty -Path "$classes\SystemFileAssociations\.md\shell\OpenWithMdfast" -Name "Icon" -Value "`"$ExePath`",0"
-Set-ItemProperty -Path "$classes\SystemFileAssociations\.md\shell\OpenWithMdfast\command" -Name "(Default)" -Value "`"$ExePath`" `"%1`""
+# Explorer context menu entry ("Open with mdfast") for .md and .markdown files.
+foreach ($ext in @(".md", ".markdown")) {
+    New-Item -Path "$classes\SystemFileAssociations\$ext\shell\OpenWithMdfast\command" -Force | Out-Null
+    Set-ItemProperty -Path "$classes\SystemFileAssociations\$ext\shell\OpenWithMdfast" -Name "(Default)" -Value "Open with mdfast"
+    Set-ItemProperty -Path "$classes\SystemFileAssociations\$ext\shell\OpenWithMdfast" -Name "Icon" -Value "`"$ExePath`",0"
+    Set-ItemProperty -Path "$classes\SystemFileAssociations\$ext\shell\OpenWithMdfast\command" -Name "(Default)" -Value "`"$ExePath`" `"%1`""
+}
 
 Write-Host "Registered mdfast for .md / .markdown Open-With and Explorer context menu (HKCU)."
