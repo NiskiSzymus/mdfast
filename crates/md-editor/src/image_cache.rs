@@ -145,6 +145,15 @@ impl ImageCache {
         }
     }
 
+    /// Returns `true` when any image download, decode, or deferred SVG retry is in flight.
+    pub fn has_pending(&self) -> bool {
+        !self.pending_svg_keys.is_empty()
+            || self
+                .entries
+                .values()
+                .any(|e| matches!(e, CacheEntry::Loading))
+    }
+
     /// Drains completed background image loads into the GPU texture cache.
     /// Returns `true` if any image state changed and the UI should repaint.
     pub fn poll_ready(&mut self) -> bool {
