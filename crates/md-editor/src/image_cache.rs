@@ -13,9 +13,11 @@ use image::imageops::FilterType;
 use image::{Frame, RgbaImage};
 use resvg::usvg;
 
+use crate::live_preview::{is_safe_local_path, is_unc_or_network_path};
 use crate::svg_render::{get_or_load_font_db, rasterize_svg_bytes};
 
 const MAX_CACHED_IMAGES: usize = 48;
+const MAX_FAILED_IMAGES: usize = 64;
 const MAX_DOWNLOAD_BYTES: u64 = 10 * 1024 * 1024;
 const MAX_IMAGE_DIM: u32 = 2048;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -23,8 +25,8 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 /// Default loading behavior for remote `http(s)://` images in Live Preview.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RemoteImagePolicy {
-    #[default]
     Auto,
+    #[default]
     ClickToLoad,
 }
 
@@ -117,6 +119,7 @@ enum DecodeError {
 pub struct ImageCache {
     entries: HashMap<u64, CacheEntry>,
     loaded_order: VecDeque<u64>,
+    failed_order: VecDeque<u64>,
     allowed_remote: HashSet<u64>,
     pending_svg_keys: HashSet<u64>,
     tx: Option<mpsc::Sender<ImageRequest>>,
@@ -134,6 +137,7 @@ impl ImageCache {
         Self {
             entries: HashMap::new(),
             loaded_order: VecDeque::new(),
+            failed_order: VecDeque::new(),
             allowed_remote: HashSet::new(),
             pending_svg_keys: HashSet::new(),
             tx: None,
@@ -166,10 +170,7 @@ impl ImageCache {
                         );
                         self.pending_svg_keys.remove(&msg.key);
                     } else {
-                        self.entries.insert(
-                            msg.key,
-                            CacheEntry::Failed("Invalid decoded buffer".to_owned()),
-                        );
+                        self.insert_failed(msg.key, "Invalid decoded buffer".to_owned());
                     }
                 }
                 Err(DecodeError::NeedFontDb) => {
@@ -180,7 +181,7 @@ impl ImageCache {
                 }
                 Err(DecodeError::Message(err)) => {
                     self.pending_svg_keys.remove(&msg.key);
-                    self.entries.insert(msg.key, CacheEntry::Failed(err));
+                    self.insert_failed(msg.key, err);
                 }
             }
         }
@@ -234,9 +235,9 @@ impl ImageCache {
         }
 
         // Reject unsupported URL schemes early without spawning the worker thread.
-        if !img.is_remote && !is_supported_local_path(&img.url) {
+        if !img.is_remote && !is_safe_local_path(&img.url) {
             let msg = "Unsupported image path".to_owned();
-            self.entries.insert(key, CacheEntry::Failed(msg.clone()));
+            self.insert_failed(key, msg.clone());
             return ImageLookup::Failed(msg);
         }
 
@@ -269,8 +270,8 @@ impl ImageCache {
     }
 
     fn insert_loaded(&mut self, key: u64, img: CachedImage) {
-        if self.entries.len() >= MAX_CACHED_IMAGES
-            && !self.entries.contains_key(&key)
+        if self.loaded_order.len() >= MAX_CACHED_IMAGES
+            && !self.loaded_order.contains(&key)
             && let Some(oldest) = self.loaded_order.pop_front()
         {
             self.entries.remove(&oldest);
@@ -278,6 +279,19 @@ impl ImageCache {
         self.entries.insert(key, CacheEntry::Loaded(img));
         self.loaded_order.retain(|&k| k != key);
         self.loaded_order.push_back(key);
+        self.failed_order.retain(|&k| k != key);
+    }
+
+    fn insert_failed(&mut self, key: u64, err: String) {
+        if self.failed_order.len() >= MAX_FAILED_IMAGES
+            && !self.failed_order.contains(&key)
+            && let Some(oldest) = self.failed_order.pop_front()
+        {
+            self.entries.remove(&oldest);
+        }
+        self.entries.insert(key, CacheEntry::Failed(err));
+        self.failed_order.retain(|&k| k != key);
+        self.failed_order.push_back(key);
     }
 
     fn ensure_worker(&mut self) {
@@ -384,7 +398,7 @@ fn fetch_remote_image(
         let config = ureq::Agent::config_builder()
             .timeout_global(Some(HTTP_TIMEOUT))
             .max_redirects(5)
-            .user_agent("mdfast/0.1")
+            .user_agent(concat!("mdfast/", env!("CARGO_PKG_VERSION")))
             .build();
         *agent_slot = Some(ureq::Agent::new_with_config(config));
     }
@@ -578,33 +592,9 @@ pub fn is_remote_url(url: &str) -> bool {
     lower.starts_with("http://") || lower.starts_with("https://")
 }
 
-fn is_supported_local_path(url: &str) -> bool {
-    let trimmed = url.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("file://") {
-        return true;
-    }
-    // Reject unsafe or unknown URI schemes while allowing Windows drive letters (`C:\...`).
-    if let Some((scheme, _)) = lower.split_once(':') {
-        if scheme.len() == 1 && scheme.as_bytes()[0].is_ascii_alphabetic() {
-            return true;
-        }
-        if scheme
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
-        {
-            return false;
-        }
-    }
-    true
-}
-
 pub fn resolve_local_image_path(url: &str, base_dir: Option<&Path>) -> Option<PathBuf> {
     let trimmed = url.trim();
-    if !is_supported_local_path(trimmed) {
+    if !is_safe_local_path(trimmed) {
         return None;
     }
     let stripped = trimmed
@@ -624,18 +614,36 @@ pub fn resolve_local_image_path(url: &str, base_dir: Option<&Path>) -> Option<Pa
         }
         #[cfg(not(windows))]
         {
-            return Some(PathBuf::from(format!("/{}", percent_decode(rest))));
+            let decoded = percent_decode(rest);
+            if is_unc_or_network_path(&decoded) {
+                return None;
+            }
+            return Some(PathBuf::from(format!("/{decoded}")));
         }
     } else if let Some(rest) = stripped
-        .strip_prefix("file://")
-        .or_else(|| stripped.strip_prefix("FILE://"))
+        .strip_prefix("file://localhost/")
+        .or_else(|| stripped.strip_prefix("FILE://LOCALHOST/"))
     {
-        rest
+        #[cfg(windows)]
+        {
+            rest
+        }
+        #[cfg(not(windows))]
+        {
+            let decoded = percent_decode(rest);
+            if is_unc_or_network_path(&decoded) {
+                return None;
+            }
+            return Some(PathBuf::from(format!("/{decoded}")));
+        }
     } else {
         stripped
     };
 
     let decoded = percent_decode(without_scheme);
+    if is_unc_or_network_path(&decoded) {
+        return None;
+    }
     let p = PathBuf::from(decoded);
     if p.is_absolute() {
         Some(p)
@@ -727,6 +735,20 @@ mod tests {
         );
         assert_eq!(resolve_local_image_path("javascript:alert(1)", Some(base)), None);
         assert_eq!(resolve_local_image_path("data:image/png;base64,abc", Some(base)), None);
+        assert_eq!(resolve_local_image_path("file://attacker/share/img.png", Some(base)), None);
+        assert_eq!(resolve_local_image_path(r"\\attacker\share\img.png", Some(base)), None);
+        assert_eq!(resolve_local_image_path("%5c%5cattacker%5cshare%5cimg.png", Some(base)), None);
+        assert_eq!(resolve_local_image_path("//attacker/share/img.png", Some(base)), None);
+    }
+
+    #[test]
+    fn failed_image_cache_is_bounded() {
+        let mut cache = ImageCache::new();
+        for i in 0..(MAX_FAILED_IMAGES as u64 + 10) {
+            cache.insert_failed(i, "missing".to_owned());
+        }
+        assert!(cache.failed_order.len() <= MAX_FAILED_IMAGES);
+        assert!(!cache.entries.contains_key(&0));
     }
 
     #[test]
