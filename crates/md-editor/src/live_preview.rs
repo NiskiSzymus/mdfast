@@ -706,28 +706,104 @@ fn is_horizontal_rule(trimmed: &str) -> bool {
     count >= 3 && t.bytes().all(|b| b == first || b == b' ')
 }
 
-/// Returns true for safe navigation/resource URLs and relative paths (rejects `javascript:`, `data:`, etc.).
-pub fn is_safe_url(url: &str) -> bool {
-    let trimmed = url.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("http://")
-        || lower.starts_with("https://")
-        || lower.starts_with("mailto:")
-        || lower.starts_with('#')
-        || lower.starts_with('/')
-        || lower.starts_with("./")
-        || lower.starts_with("../")
+/// Returns true for UNC or network-share paths (`\\host\share`, `//host/share`, `file://host/...`).
+pub fn is_unc_or_network_path(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.starts_with(r"\\")
+        || trimmed.starts_with("//")
+        || trimmed.starts_with(r"\/")
+        || trimmed.starts_with(r"/\")
     {
         return true;
     }
-    !lower.split_once(':').is_some_and(|(scheme, _)| {
-        scheme
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("file://") {
+        // Only local `file:///` and `file://localhost/` are non-network file URIs.
+        if !rest.starts_with('/') && !rest.starts_with("localhost/") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns true only for safe external URIs (`http://`, `https://`, `mailto:`).
+/// Rejects arbitrary OS protocol handlers (`ms-office:`, `ms-msdt:`, `file://`, `javascript:`, etc.).
+pub fn is_safe_external_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(char::is_control)
+        || trimmed.contains('\\')
+    {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("http://").or_else(|| lower.strip_prefix("https://")) {
+        let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+        return !host.is_empty();
+    }
+    if let Some(rest) = lower.strip_prefix("mailto:") {
+        return !rest.is_empty();
+    }
+    false
+}
+
+/// Returns true for safe local file paths (relative paths, local drive letters, or local `file:///` URIs).
+/// Rejects control chars, UNC/SMB network paths, and non-drive URI schemes.
+pub fn is_safe_local_path(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(char::is_control)
+        || is_unc_or_network_path(trimmed)
+    {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("file:///") || lower.starts_with("file://localhost/") {
+        return true;
+    }
+    if let Some((scheme, _)) = lower.split_once(':') {
+        if scheme.len() == 1 && scheme.as_bytes()[0].is_ascii_alphabetic() {
+            return true;
+        }
+        if scheme
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
-    })
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Returns true for local file extensions allowed to open as text tabs via Markdown links.
+pub fn is_allowed_markdown_link_path(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "md" | "markdown" | "mdown" | "mdx" | "txt"
+            )
+        })
+}
+
+/// Returns true for safe navigation/resource URLs and relative paths (rejects `javascript:`,
+/// `data:`, `file:`, `ms-office:`, `ms-msdt:`, UNC paths, and control characters).
+pub fn is_safe_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return false;
+    }
+    if is_safe_external_url(trimmed) {
+        return true;
+    }
+    if trimmed.starts_with('#') {
+        return true;
+    }
+    if trimmed.to_ascii_lowercase().starts_with("file:") {
+        return false;
+    }
+    !trimmed.contains('\\') && is_safe_local_path(trimmed)
 }
 
 /// Extracts the URL destination from `[label](url)` starting at `label_start`.
@@ -861,7 +937,21 @@ $$
         assert_eq!(find_link_url_at_offset(line, line.find("code").unwrap()), None);
         assert_eq!(find_link_url_at_offset(line, line.find("img").unwrap()), None);
         assert!(!is_safe_url("javascript:alert(1)"));
+        assert!(!is_safe_url("ms-office:cmd"));
+        assert!(!is_safe_url("ms-msdt:/id"));
+        assert!(!is_safe_url("file:///C:/Windows/System32/calc.exe"));
+        assert!(!is_safe_url("file://evil/share/a.md"));
+        assert!(!is_safe_url(r"\\evil\share\a.md"));
+        assert!(!is_safe_url("//evil/share/a.md"));
+        assert!(!is_safe_url("https://example.com\r\ninjected"));
         assert!(is_safe_url("https://example.com"));
         assert!(is_safe_url("./notes/todo.md"));
+        assert!(is_safe_local_path("img/pic.png"));
+        assert!(!is_safe_local_path("file://evil/share/pic.png"));
+        assert!(!is_safe_local_path(r"\\evil\share\pic.png"));
+        assert!(!is_safe_local_path("data:image/png;base64,abc"));
+        assert!(is_allowed_markdown_link_path(std::path::Path::new("notes.md")));
+        assert!(!is_allowed_markdown_link_path(std::path::Path::new("calc.exe")));
+        assert!(!is_allowed_markdown_link_path(std::path::Path::new("run.bat")));
     }
 }
