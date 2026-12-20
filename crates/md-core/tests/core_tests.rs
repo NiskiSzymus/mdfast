@@ -253,3 +253,31 @@ fn converts_buffer_line_endings_on_set_line_ending_and_supports_undo() {
     doc.undo();
     assert_eq!(doc.rope().to_string(), "one\ntwo\nthree\n");
 }
+
+#[test]
+fn restores_backup_metadata_without_fake_undo_step() {
+    let doc = Document::from_backup_bytes(
+        b"pierwsza\ndruga\n",
+        Some(std::path::PathBuf::from("bom.md")),
+        TextEncoding::Utf8,
+        true,
+        LineEnding::CrLf,
+        true,
+    );
+    assert!(doc.is_dirty());
+    assert!(doc.has_bom());
+    assert_eq!(doc.encoding(), TextEncoding::Utf8);
+    assert_eq!(doc.line_ending(), LineEnding::CrLf);
+    assert_eq!(doc.rope().to_string(), "pierwsza\r\ndruga\r\n");
+    assert!(!doc.can_undo());
+
+    // Saving preserves the UTF-8 BOM.
+    let dir = std::env::temp_dir().join(format!("mdfast-backup-test-{}", std::process::id()));
+    let _ = fs::create_dir_all(&dir);
+    let target = dir.join("bom.md");
+    let mut restored = doc;
+    restored.save_to(&target).unwrap();
+    let saved = fs::read(&target).unwrap();
+    assert!(saved.starts_with(&[0xEF, 0xBB, 0xBF]));
+    let _ = fs::remove_dir_all(&dir);
+}
