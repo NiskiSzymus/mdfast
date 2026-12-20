@@ -2,7 +2,8 @@ use crate::escape_xml as escape_html;
 use crate::image_cache::parse_line_images;
 use crate::latex::render_math_svg;
 use crate::live_preview::{
-    BlockGroupKind, LineKind, LiveBlockIndex, LiveStyleRole, classify_line, project_inline_line,
+    BlockGroupKind, LineKind, LiveBlockIndex, LiveStyleRole, classify_line, extract_link_url,
+    is_safe_url, project_inline_line,
 };
 use crate::mermaid::render_mermaid_svg;
 use crate::read_rope_line_into;
@@ -11,6 +12,7 @@ use crate::read_rope_line_into;
 enum ListMode {
     None,
     Bullet,
+    Ordered,
     Task,
 }
 
@@ -26,10 +28,12 @@ pub fn export_markdown_to_html(title: &str, rope: &crop::Rope, is_dark: bool) ->
     let mut buf = String::new();
 
     let close_list = |out: &mut String, mode: &mut ListMode| {
-        if *mode != ListMode::None {
-            out.push_str("</ul>\n");
-            *mode = ListMode::None;
+        match *mode {
+            ListMode::None => {}
+            ListMode::Ordered => out.push_str("</ol>\n"),
+            ListMode::Bullet | ListMode::Task => out.push_str("</ul>\n"),
         }
+        *mode = ListMode::None;
     };
 
     while line_idx < total {
@@ -62,6 +66,16 @@ pub fn export_markdown_to_html(title: &str, rope: &crop::Rope, is_dark: bool) ->
                     close_list(&mut body, &mut list_mode);
                     body.push_str("<ul>\n");
                     list_mode = ListMode::Bullet;
+                }
+                let inner = render_inline_html(&buf, content_start);
+                body.push_str(&format!("<li>{inner}</li>\n"));
+                line_idx += 1;
+            }
+            LineKind::OrderedList { content_start, .. } => {
+                if list_mode != ListMode::Ordered {
+                    close_list(&mut body, &mut list_mode);
+                    body.push_str("<ol>\n");
+                    list_mode = ListMode::Ordered;
                 }
                 let inner = render_inline_html(&buf, content_start);
                 body.push_str(&format!("<li>{inner}</li>\n"));
@@ -232,30 +246,6 @@ pub fn export_markdown_to_html(title: &str, rope: &crop::Rope, is_dark: bool) ->
     )
 }
 
-fn is_safe_url(url: &str) -> bool {
-    let trimmed = url.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("http://")
-        || lower.starts_with("https://")
-        || lower.starts_with("mailto:")
-        || lower.starts_with('#')
-        || lower.starts_with('/')
-        || lower.starts_with("./")
-        || lower.starts_with("../")
-    {
-        return true;
-    }
-    // Reject unknown schemes such as `javascript:` or `data:`.
-    !lower.split_once(':').is_some_and(|(scheme, _)| {
-        scheme
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
-    })
-}
-
 fn render_image_line_html(raw: &str) -> Option<String> {
     let imgs = parse_line_images(raw);
     if imgs.is_empty() {
@@ -327,15 +317,6 @@ fn render_inline_html(raw: &str, content_start: usize) -> String {
     out
 }
 
-fn extract_link_url(raw: &str, label_start: usize) -> Option<&str> {
-    let tail = raw.get(label_start..)?;
-    let close_bracket = tail.find("](")?;
-    let url_start = close_bracket + 2;
-    let rest = &tail[url_start..];
-    let close_paren = rest.find(')')?;
-    Some(rest[..close_paren].trim())
-}
-
 fn collect_lines(rope: &crop::Rope, start: usize, end: usize) -> String {
     let mut out = String::new();
     let mut line = String::new();
@@ -362,6 +343,9 @@ See [docs](https://example.com) and [bad](javascript:alert(1)).
 - bullet
 - [x] task
 
+1. first
+2. second
+
 | A | B |
 | --- | --- |
 | 1 | 2 |
@@ -381,6 +365,7 @@ let unclosed = 1;
         assert!(html.contains("<a href=\"https://example.com\">docs</a>"));
         assert!(!html.contains("javascript:"));
         assert!(html.contains("<ul>\n<li>bullet</li>\n</ul>\n<ul class=\"tasks\">"));
+        assert!(html.contains("<ol>\n<li>first</li>\n<li>second</li>\n</ol>"));
         assert!(html.contains("<table><thead><tr><th>A</th><th>B</th></tr></thead>"));
         assert!(html.contains("<svg"));
         assert!(html.contains("</code></pre>"));

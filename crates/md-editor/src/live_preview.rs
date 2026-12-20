@@ -97,6 +97,7 @@ pub enum LineKind {
     Heading { level: u8, content_start: usize },
     Blockquote { depth: usize, content_start: usize },
     BulletList { indent_px: f32, content_start: usize },
+    OrderedList { number: String, indent_px: f32, content_start: usize },
     TaskItem {
         checked: bool,
         indent_px: f32,
@@ -383,6 +384,22 @@ pub fn classify_line(line_idx: usize, raw: &str, index: &LiveBlockIndex) -> Line
             indent_px,
             content_start: after_bullet,
         };
+    }
+
+    // Ordered list item (`1. text`, `12) text`)
+    let digits = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits > 0 && digits <= 9 {
+        let rest = &trimmed[digits..];
+        if let Some(after_delim) = rest.strip_prefix(". ").or_else(|| rest.strip_prefix(") ")) {
+            let indent_px = (indent as f32 / 2.0) * 14.0;
+            let delim = if rest.starts_with(") ") { ")" } else { "." };
+            let _ = after_delim;
+            return LineKind::OrderedList {
+                number: format!("{}{delim}", &trimmed[..digits]),
+                indent_px,
+                content_start: indent + digits + 2,
+            };
+        }
     }
 
     LineKind::Normal
@@ -689,6 +706,75 @@ fn is_horizontal_rule(trimmed: &str) -> bool {
     count >= 3 && t.bytes().all(|b| b == first || b == b' ')
 }
 
+/// Returns true for safe navigation/resource URLs and relative paths (rejects `javascript:`, `data:`, etc.).
+pub fn is_safe_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("mailto:")
+        || lower.starts_with('#')
+        || lower.starts_with('/')
+        || lower.starts_with("./")
+        || lower.starts_with("../")
+    {
+        return true;
+    }
+    !lower.split_once(':').is_some_and(|(scheme, _)| {
+        scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    })
+}
+
+/// Extracts the URL destination from `[label](url)` starting at `label_start`.
+pub fn extract_link_url(raw: &str, label_start: usize) -> Option<&str> {
+    let tail = raw.get(label_start..)?;
+    let close_bracket = tail.find("](")?;
+    let url_start = close_bracket + 2;
+    let rest = &tail[url_start..];
+    let close_paren = rest.find(')')?;
+    Some(rest[..close_paren].trim())
+}
+
+/// Finds the destination URL of an inline `[label](url)` link overlapping `col_byte` on `raw`.
+/// Skips inline code spans and image syntax `![alt](url)`.
+pub fn find_link_url_at_offset(raw: &str, col_byte: usize) -> Option<&str> {
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    let mut in_code = false;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            in_code = !in_code;
+            i += 1;
+            continue;
+        }
+        if !in_code && bytes[i] == b'[' {
+            let is_image = i > 0 && bytes[i - 1] == b'!';
+            if let Some(close_bracket_rel) = raw[i + 1..].find("](") {
+                let close_bracket = i + 1 + close_bracket_rel;
+                let url_start = close_bracket + 2;
+                if let Some(close_paren_rel) = raw[url_start..].find(')') {
+                    let close_paren = url_start + close_paren_rel;
+                    if !is_image && col_byte >= i && col_byte <= close_paren {
+                        let url = raw[url_start..close_paren].trim();
+                        if !url.is_empty() {
+                            return Some(url);
+                        }
+                    }
+                    i = close_paren + 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -745,5 +831,37 @@ $$
         assert!(matches!(&idx.groups[0].kind, BlockGroupKind::Table { col_widths } if col_widths == &[3, 4]));
         assert_eq!(idx.groups[1].kind, BlockGroupKind::Mermaid);
         assert_eq!(idx.groups[2].kind, BlockGroupKind::MathBlock);
+    }
+
+    #[test]
+    fn classifies_ordered_lists_and_finds_link_urls() {
+        let idx = LiveBlockIndex::default();
+        assert_eq!(
+            classify_line(0, "  12. Item twelve", &idx),
+            LineKind::OrderedList {
+                number: "12.".to_owned(),
+                indent_px: 14.0,
+                content_start: 6,
+            }
+        );
+        assert_eq!(
+            classify_line(0, "3) Third", &idx),
+            LineKind::OrderedList {
+                number: "3)".to_owned(),
+                indent_px: 0.0,
+                content_start: 3,
+            }
+        );
+
+        let line = "See [docs](https://example.com) and `[code](https://no)` or ![img](a.png).";
+        assert_eq!(
+            find_link_url_at_offset(line, line.find("docs").unwrap()),
+            Some("https://example.com")
+        );
+        assert_eq!(find_link_url_at_offset(line, line.find("code").unwrap()), None);
+        assert_eq!(find_link_url_at_offset(line, line.find("img").unwrap()), None);
+        assert!(!is_safe_url("javascript:alert(1)"));
+        assert!(is_safe_url("https://example.com"));
+        assert!(is_safe_url("./notes/todo.md"));
     }
 }

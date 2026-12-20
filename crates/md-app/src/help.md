@@ -33,6 +33,7 @@ This built-in tab is read-only. Press `Ctrl+E` to inspect the raw Markdown sourc
 - Double-click a word to select it.
 - Right-click in Live Preview to exit active-line syntax reveal.
 - Click `[ ]` or `[x]` in editable tabs to toggle task checkboxes.
+- `Ctrl+Click` a link to open URLs in your browser or local `.md` files in a new tab.
 - Drag and drop files or folders onto the window to open them.
 
 ## Command Palette extras

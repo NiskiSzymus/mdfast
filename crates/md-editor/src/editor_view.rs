@@ -22,7 +22,7 @@ use crate::image_cache::{
 use crate::latex::render_math_svg;
 use crate::live_preview::{
     BlockGroup, BlockGroupKind, LineKind, LiveBlockIndex, LiveLineMap, LiveSpan, LiveStyleRole,
-    ViewMode, classify_line, project_inline_line,
+    ViewMode, classify_line, find_link_url_at_offset, project_inline_line,
 };
 use crate::mermaid::render_mermaid_svg;
 use crate::read_rope_line_into;
@@ -869,6 +869,37 @@ impl EditorBuffer {
             head: range.end,
         });
         self.ensure_caret_visible();
+    }
+
+    /// Returns the URL of an inline `[label](url)` link directly under `pos`, if any.
+    pub fn link_at_point(&self, pos: Point<Pixels>) -> Option<String> {
+        let py = f32::from(pos.y);
+        let px_x = f32::from(pos.x);
+        let cache = self.layout.borrow();
+        let row = cache.rows.iter().find(|r| {
+            let top = f32::from(r.y);
+            py >= top && py <= top + f32::from(r.height)
+        })?;
+        let shaped = row.shaped.as_ref()?;
+        let row_left = f32::from(row.text_x);
+        if px_x < row_left || px_x > row_left + f32::from(shaped.width) {
+            return None;
+        }
+        let rel_byte = shaped.closest_index_for_x(pos.x - row.text_x);
+        let max_rel = row.seg_byte_end.saturating_sub(row.seg_byte_start);
+        let clamped_rel = rel_byte.min(max_rel);
+        let doc_offset = if let Some(live_map) = &row.live_map {
+            row.doc_line_start + live_map.display_to_doc_offset(row.seg_byte_start + clamped_rel)
+        } else {
+            row.seg_byte_start + clamped_rel
+        };
+        drop(cache);
+
+        let line_idx = self.doc.rope().line_of_byte(doc_offset.min(self.doc.byte_len()));
+        let line_start = self.doc.rope().byte_of_line(line_idx);
+        let mut line = String::new();
+        read_rope_line_into(self.doc.rope(), line_idx, &mut line);
+        find_link_url_at_offset(&line, doc_offset.saturating_sub(line_start)).map(str::to_owned)
     }
 
     fn hit_test_offset(&self, pos: Point<Pixels>) -> Option<usize> {
@@ -2086,6 +2117,94 @@ impl Element for EditorCanvas {
                         };
                         window.paint_quad(fill(dot_bounds, self.theme.syn_marker));
                         let lx = text_origin_x + px(indent_px + 18.0);
+                        let runs = build_live_runs(
+                            &live_map.display_text,
+                            0,
+                            &live_map.spans,
+                            &ui_font,
+                            &mono_font,
+                            self.theme,
+                            self.theme.fg,
+                            false,
+                            false,
+                        );
+                        let find_spans = self.live_find_spans(line_start, &live_map, 0..live_map.display_text.len());
+                        let runs = apply_find_to_runs(runs, &find_spans, self.theme);
+                        let shaped = window.text_system().shape_line(
+                            SharedString::from(live_map.display_text.clone()),
+                            base_fs,
+                            &runs,
+                            None,
+                        );
+                        paint_inline_code_bgs(
+                            window,
+                            &shaped,
+                            lx,
+                            cursor_y,
+                            base_lh,
+                            0,
+                            &live_map.spans,
+                            self.theme.inline_code_bg,
+                        );
+                        paint_shaped_line(&shaped, point(lx, cursor_y), base_lh, window, cx);
+                        painted_rows.push(PaintedRow {
+                            y: cursor_y,
+                            height: base_lh,
+                            text_x: lx,
+                            doc_line_start: line_start,
+                            seg_byte_start: 0,
+                            seg_byte_end: live_map.display_text.len(),
+                            live_map: Some(live_map),
+                            shaped: Some(shaped),
+                            jump_to_offset: None,
+                        });
+                    }
+                    cursor_y += base_lh;
+                }
+                LineKind::OrderedList {
+                    number,
+                    indent_px,
+                    content_start,
+                } => {
+                    let live_map = project_inline_line(&line_text, content_start);
+                    if cursor_y >= min_y {
+                        paint_gutter_number(
+                            window,
+                            cx,
+                            self.show_line_numbers,
+                            doc_line,
+                            false,
+                            bounds.origin.x,
+                            gutter_width,
+                            cursor_y,
+                            base_lh,
+                            self.font_size,
+                            &mono_font,
+                            self.theme,
+                        );
+                        let marker_runs = vec![TextRun {
+                            len: number.len(),
+                            font: ui_font.clone(),
+                            color: self.theme.syn_marker,
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
+                        }];
+                        let marker_shaped = window.text_system().shape_line(
+                            SharedString::from(number.clone()),
+                            base_fs,
+                            &marker_runs,
+                            None,
+                        );
+                        let marker_w = f32::from(marker_shaped.width).max(14.0);
+                        paint_shaped_line(
+                            &marker_shaped,
+                            point(text_origin_x + px(indent_px), cursor_y),
+                            base_lh,
+                            window,
+                            cx,
+                        );
+                        let lx = text_origin_x + px(indent_px + marker_w + 6.0);
                         let runs = build_live_runs(
                             &live_map.display_text,
                             0,
