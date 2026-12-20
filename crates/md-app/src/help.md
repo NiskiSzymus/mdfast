@@ -24,6 +24,8 @@ This built-in tab is read-only. Press `Ctrl+E` to inspect the raw Markdown sourc
 | `Alt+L` | Toggle line numbers |
 | `Ctrl+Z` | Undo |
 | `Ctrl+Y` / `Ctrl+Shift+Z` | Redo |
+| `Ctrl+B` / `Ctrl+I` / `Ctrl+K` | Bold / italic / insert link |
+| `Tab` / `Shift+Tab` | Indent / unindent selected lines |
 | `Ctrl+A` / `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | Select all / Copy / Cut / Paste |
 | `Ctrl+Q` | Quit |
 

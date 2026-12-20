@@ -541,6 +541,197 @@ impl EditorBuffer {
         self.ensure_caret_visible();
     }
 
+    /// Inserts a newline preserving indentation and continuing lists/blockquotes.
+    /// Pressing Enter on an empty list or quote marker clears that marker.
+    pub fn insert_newline_smart(&mut self) {
+        if self.read_only {
+            return;
+        }
+        let sel = self.doc.selection();
+        if !sel.is_collapsed() {
+            self.insert_text("\n");
+            return;
+        }
+        let caret = sel.head.min(self.doc.byte_len());
+        let line_idx = self.doc.rope().line_of_byte(caret);
+        let line_start = self.doc.rope().byte_of_line(line_idx);
+        let mut line = String::new();
+        read_rope_line_into(self.doc.rope(), line_idx, &mut line);
+        let col = caret.saturating_sub(line_start).min(line.len());
+
+        let (prefix_len, is_empty_marker, continuation) = compute_newline_continuation(&line);
+        if prefix_len > 0 && col >= prefix_len {
+            self.live_line_unselected = false;
+            if is_empty_marker {
+                let _ = self.doc.replace_range(line_start, line_start + line.len(), "");
+            } else {
+                let _ = self.doc.insert_at_selection(&format!("\n{continuation}"));
+            }
+            self.refresh_find_if_active();
+            self.ensure_caret_visible();
+        } else {
+            self.insert_text("\n");
+        }
+    }
+
+    /// Indents selected lines by 4 spaces, or inserts 4 spaces when no selection is active.
+    pub fn indent_selection(&mut self) {
+        if self.read_only {
+            return;
+        }
+        let sel = self.doc.selection();
+        if sel.is_collapsed() {
+            self.insert_text("    ");
+            return;
+        }
+        let (s, e) = sel.range();
+        let start_line = self.doc.rope().line_of_byte(s);
+        let end_probe = if e > s && self.doc.rope().byte_of_line(self.doc.rope().line_of_byte(e)) == e {
+            e.saturating_sub(1)
+        } else {
+            e
+        };
+        let end_line = self.doc.rope().line_of_byte(end_probe);
+        self.doc.break_undo_group();
+        let mut added_total = 0usize;
+        let mut added_first = 0usize;
+        for line_idx in (start_line..=end_line).rev() {
+            let ls = self.doc.rope().byte_of_line(line_idx);
+            let _ = self.doc.replace_range(ls, ls, "    ");
+            added_total += 4;
+            if line_idx == start_line {
+                added_first = 4;
+            }
+        }
+        let new_s = s + added_first;
+        let new_e = e + added_total;
+        let (anchor, head) = if sel.head >= sel.anchor {
+            (new_s, new_e)
+        } else {
+            (new_e, new_s)
+        };
+        let _ = self.doc.set_selection(Selection { anchor, head });
+        self.live_line_unselected = false;
+        self.refresh_find_if_active();
+        self.ensure_caret_visible();
+    }
+
+    /// Removes up to 4 leading spaces (or one leading tab) from each line touched by the selection.
+    pub fn unindent_selection(&mut self) {
+        if self.read_only {
+            return;
+        }
+        let sel = self.doc.selection();
+        let (s, e) = sel.range();
+        let start_line = self.doc.rope().line_of_byte(s);
+        let end_probe = if e > s && self.doc.rope().byte_of_line(self.doc.rope().line_of_byte(e)) == e {
+            e.saturating_sub(1)
+        } else {
+            e
+        };
+        let end_line = self.doc.rope().line_of_byte(end_probe);
+        self.doc.break_undo_group();
+        let mut removed_total = 0usize;
+        let mut removed_first = 0usize;
+        let mut line_buf = String::new();
+        for line_idx in (start_line..=end_line).rev() {
+            let ls = self.doc.rope().byte_of_line(line_idx);
+            read_rope_line_into(self.doc.rope(), line_idx, &mut line_buf);
+            let remove_len = if line_buf.starts_with('\t') {
+                1
+            } else {
+                line_buf.bytes().take(4).take_while(|&b| b == b' ').count()
+            };
+            if remove_len > 0 {
+                let _ = self.doc.replace_range(ls, ls + remove_len, "");
+                removed_total += remove_len;
+                if line_idx == start_line {
+                    removed_first = remove_len;
+                }
+            }
+        }
+        if removed_total > 0 {
+            let new_s = s.saturating_sub(removed_first).max(self.doc.rope().byte_of_line(start_line));
+            let new_e = e.saturating_sub(removed_total).max(new_s);
+            let (anchor, head) = if sel.head >= sel.anchor {
+                (new_s, new_e)
+            } else {
+                (new_e, new_s)
+            };
+            let _ = self.doc.set_selection(Selection { anchor, head });
+            self.live_line_unselected = false;
+            self.refresh_find_if_active();
+            self.ensure_caret_visible();
+        }
+    }
+
+    /// Toggles `prefix`/`suffix` around the current selection, or inserts an empty pair with the caret inside.
+    pub fn toggle_wrap_selection(&mut self, prefix: &str, suffix: &str) {
+        if self.read_only {
+            return;
+        }
+        let sel = self.doc.selection();
+        let (s, e) = sel.range();
+        let len = self.doc.byte_len();
+        if s >= prefix.len() && e + suffix.len() <= len {
+            let before = self.doc.rope().byte_slice(s - prefix.len()..s).to_string();
+            let after = self.doc.rope().byte_slice(e..e + suffix.len()).to_string();
+            if before == prefix && after == suffix {
+                self.doc.break_undo_group();
+                let _ = self.doc.replace_range(e, e + suffix.len(), "");
+                let _ = self.doc.replace_range(s - prefix.len(), s, "");
+                let _ = self.doc.set_selection(Selection {
+                    anchor: s - prefix.len(),
+                    head: e - prefix.len(),
+                });
+                self.live_line_unselected = false;
+                self.refresh_find_if_active();
+                self.ensure_caret_visible();
+                return;
+            }
+        }
+        let inner = if s == e {
+            String::new()
+        } else {
+            self.doc.rope().byte_slice(s..e).to_string()
+        };
+        let wrapped = format!("{prefix}{inner}{suffix}");
+        let _ = self.doc.replace_range(s, e, &wrapped);
+        let new_anchor = s + prefix.len();
+        let new_head = new_anchor + inner.len();
+        let _ = self.doc.set_selection(Selection {
+            anchor: new_anchor,
+            head: new_head,
+        });
+        self.live_line_unselected = false;
+        self.refresh_find_if_active();
+        self.ensure_caret_visible();
+    }
+
+    /// Wraps the selection as a Markdown link `[label](url)` and selects `url` for immediate replacement.
+    pub fn insert_markdown_link(&mut self) {
+        if self.read_only {
+            return;
+        }
+        let sel = self.doc.selection();
+        let (s, e) = sel.range();
+        let label = if s == e {
+            "text".to_owned()
+        } else {
+            self.doc.rope().byte_slice(s..e).to_string()
+        };
+        let inserted = format!("[{label}](url)");
+        let _ = self.doc.replace_range(s, e, &inserted);
+        let url_start = s + 1 + label.len() + 2;
+        let _ = self.doc.set_selection(Selection {
+            anchor: url_start,
+            head: url_start + 3,
+        });
+        self.live_line_unselected = false;
+        self.refresh_find_if_active();
+        self.ensure_caret_visible();
+    }
+
     pub fn backspace(&mut self) {
         if self.read_only {
             return;
@@ -3093,6 +3284,77 @@ fn line_byte_start(rope: &crop::Rope, line: usize) -> usize {
     }
 }
 
+/// Returns `(marker_prefix_len, line_has_only_marker, next_line_prefix)`.
+fn compute_newline_continuation(line: &str) -> (usize, bool, String) {
+    let trimmed = line.trim_start();
+    let indent_len = line.len() - trimmed.len();
+    let indent = &line[..indent_len];
+
+    // Blockquote (`> `, `>> `)
+    if trimmed.starts_with('>') {
+        let mut pos = indent_len;
+        let bytes = line.as_bytes();
+        while pos < bytes.len() && bytes[pos] == b'>' {
+            pos += 1;
+            if pos < bytes.len() && bytes[pos] == b' ' {
+                pos += 1;
+            }
+        }
+        let prefix = line[indent_len..pos].to_owned();
+        let rest_empty = line[pos..].trim().is_empty();
+        let next = if prefix.ends_with(' ') {
+            format!("{indent}{prefix}")
+        } else {
+            format!("{indent}{prefix} ")
+        };
+        return (pos, rest_empty, next);
+    }
+
+    // Bullet or task list (`- `, `* `, `+ `, `- [ ] `, `- [x] `)
+    for bullet in ["- ", "* ", "+ "] {
+        if let Some(rest) = trimmed.strip_prefix(bullet) {
+            let b = bullet.as_bytes()[0] as char;
+            for task in ["[ ] ", "[x] ", "[X] "] {
+                if let Some(task_rest) = rest.strip_prefix(task) {
+                    let prefix_len = indent_len + 2 + 4;
+                    return (
+                        prefix_len,
+                        task_rest.trim().is_empty(),
+                        format!("{indent}{b} [ ] "),
+                    );
+                }
+            }
+            let prefix_len = indent_len + 2;
+            return (prefix_len, rest.trim().is_empty(), format!("{indent}{b} "));
+        }
+    }
+
+    // Ordered list (`1. `, `12) `)
+    let digits = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits > 0 && digits <= 9 {
+        let rest = &trimmed[digits..];
+        if let Some((delim, body)) = rest
+            .strip_prefix(". ")
+            .map(|b| ('.', b))
+            .or_else(|| rest.strip_prefix(") ").map(|b| (')', b)))
+            && let Ok(num) = trimmed[..digits].parse::<u64>()
+        {
+            let prefix_len = indent_len + digits + 2;
+            return (
+                prefix_len,
+                body.trim().is_empty(),
+                format!("{indent}{}{delim} ", num + 1),
+            );
+        }
+    }
+
+    // Plain indentation continuation
+    if indent_len > 0 {
+        return (indent_len, false, indent.to_owned());
+    }
+    (0, false, String::new())
+}
+
 fn read_line_string(rope: &crop::Rope, line: usize) -> String {
     let mut buf = String::new();
     crate::read_rope_line_into(rope, line, &mut buf);
@@ -3821,5 +4083,48 @@ mod tests {
         let jump_grab = buf.scrollbar_press(point(px(994.0), px(500.0))).unwrap();
         assert!((jump_grab - 50.0).abs() < 0.01);
         assert!((buf.scroll_y - 1000.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn smart_newline_continues_and_clears_lists_and_quotes() {
+        let mut buf = EditorBuffer::new(1, Document::from_str_preserving("- [x] Done"));
+        buf.move_line_end(false);
+        buf.insert_newline_smart();
+        assert_eq!(buf.doc.rope().to_string(), "- [x] Done\n- [ ] ");
+
+        buf.insert_newline_smart();
+        assert_eq!(buf.doc.rope().to_string(), "- [x] Done\n");
+
+        let mut ord = EditorBuffer::new(2, Document::from_str_preserving("  2. Second"));
+        ord.move_line_end(false);
+        ord.insert_newline_smart();
+        assert_eq!(ord.doc.rope().to_string(), "  2. Second\n  3. ");
+
+        let mut q = EditorBuffer::new(3, Document::from_str_preserving("> Quote"));
+        q.move_line_end(false);
+        q.insert_newline_smart();
+        assert_eq!(q.doc.rope().to_string(), "> Quote\n> ");
+    }
+
+    #[test]
+    fn indent_unindent_and_wrap_selection() {
+        let mut buf = EditorBuffer::new(1, Document::from_str_preserving("one\ntwo"));
+        buf.select_all();
+        buf.indent_selection();
+        assert_eq!(buf.doc.rope().to_string(), "    one\n    two");
+        buf.unindent_selection();
+        assert_eq!(buf.doc.rope().to_string(), "one\ntwo");
+
+        let mut w = EditorBuffer::new(2, Document::from_str_preserving("hello"));
+        w.select_all();
+        w.toggle_wrap_selection("**", "**");
+        assert_eq!(w.doc.rope().to_string(), "**hello**");
+        w.toggle_wrap_selection("**", "**");
+        assert_eq!(w.doc.rope().to_string(), "hello");
+
+        w.select_all();
+        w.insert_markdown_link();
+        assert_eq!(w.doc.rope().to_string(), "[hello](url)");
+        assert_eq!(w.selected_text().as_deref(), Some("url"));
     }
 }
