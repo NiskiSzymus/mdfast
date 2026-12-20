@@ -5,6 +5,7 @@ use std::cell::RefCell;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use gpui_kit::{
@@ -21,11 +22,16 @@ use md_editor::{
 };
 use md_ipc::{ForwardResult, IpcRequest, IpcServer, default_endpoint_name, try_forward};
 
-use crate::session::{SessionState, SessionTab, clear_old_backups, load_session, save_session, write_backup};
+use crate::session::{
+    SessionState, SessionTab, backup_file_path, clear_old_backups, load_session, save_session,
+    write_backup_at,
+};
 use crate::watcher::FileWatcher;
 
-const POLL_INTERVAL: Duration = Duration::from_millis(16);
+const POLL_ACTIVE_INTERVAL: Duration = Duration::from_millis(16);
+const POLL_IDLE_INTERVAL: Duration = Duration::from_millis(150);
 const BACKUP_INTERVAL: Duration = Duration::from_secs(3);
+static SESSION_IO_LOCK: Mutex<()> = Mutex::new(());
 const HELP_MARKDOWN: &str = include_str!("help.md");
 const HELP_TITLE: &str = "Help.md";
 const PALETTE_VISIBLE_ROWS: usize = 10;
@@ -168,7 +174,7 @@ impl PaletteCommand {
         (Self::NewTab, "File: New Tab", "Ctrl+T"),
         (Self::OpenFile, "File: Open File...", "Ctrl+O"),
         (Self::OpenRecent, "File: Open Recent...", ""),
-        (Self::OpenFolder, "File: Open Folder (Lazy Tree)...", "Ctrl+Shift+E"),
+        (Self::OpenFolder, "File: Open Folder (Lazy Tree)...", ""),
         (Self::SaveFile, "File: Save", "Ctrl+S"),
         (Self::SaveFileAs, "File: Save As...", "Ctrl+Shift+S"),
         (Self::CloseTab, "File: Close Tab", "Ctrl+W"),
@@ -223,6 +229,30 @@ fn parse_args() -> StartupArgs {
         startup_stats,
         exit_after_frame1,
     }
+}
+
+struct PendingBackup {
+    state: SessionState,
+    snapshots: Vec<(PathBuf, md_core::Rope)>,
+}
+
+fn flush_pending_backup(mut backup: PendingBackup) {
+    let _guard = SESSION_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut keep_backups = Vec::with_capacity(backup.snapshots.len());
+    for (file, rope) in backup.snapshots {
+        if write_backup_at(&file, &rope.to_string()) {
+            keep_backups.push(file);
+        } else if let Some(tab) = backup
+            .state
+            .tabs
+            .iter_mut()
+            .find(|t| t.backup_file.as_ref() == Some(&file))
+        {
+            tab.backup_file = None;
+        }
+    }
+    clear_old_backups(&keep_backups);
+    save_session(&backup.state);
 }
 
 struct FolderEntry {
@@ -394,8 +424,11 @@ impl WorkspaceView {
 
         // Background poll loop: highlights, IPC, external file watcher, deferred session restore, and periodic scratch backups.
         cx.spawn(async move |this, cx| {
+            let mut next_delay = POLL_ACTIVE_INTERVAL;
             loop {
-                cx.background_executor().timer(POLL_INTERVAL).await;
+                cx.background_executor().timer(next_delay).await;
+                let mut async_backup: Option<PendingBackup> = None;
+                let mut stay_active = false;
                 let keep_going = cx.update(|cx| {
                     this.update(cx, |view, cx| {
                         let mut changed = false;
@@ -476,8 +509,14 @@ impl WorkspaceView {
 
                         if view.persist_session && view.last_backup_at.elapsed() >= BACKUP_INTERVAL {
                             view.last_backup_at = Instant::now();
-                            view.persist_session_state_if_changed();
+                            async_backup = view.take_pending_backup_if_changed();
                         }
+
+                        stay_active = changed
+                            || view.pending_session_restore
+                            || !view.saw_font_db_ready
+                            || view.image_cache.borrow().has_pending()
+                            || view.tabs.iter().any(|t| t.needs_highlight());
 
                         if changed {
                             cx.notify();
@@ -488,6 +527,18 @@ impl WorkspaceView {
                 if !keep_going {
                     break;
                 }
+                if let Some(backup) = async_backup {
+                    cx.background_executor()
+                        .spawn(async move {
+                            flush_pending_backup(backup);
+                        })
+                        .detach();
+                }
+                next_delay = if stay_active {
+                    POLL_ACTIVE_INTERVAL
+                } else {
+                    POLL_IDLE_INTERVAL
+                };
             }
         })
         .detach();
@@ -829,18 +880,19 @@ impl WorkspaceView {
             .collect()
     }
 
-    fn persist_session_state_if_changed(&mut self) {
+    fn take_pending_backup_if_changed(&mut self) -> Option<PendingBackup> {
         let sig = self.session_signature();
         if sig == self.last_session_sig {
-            return;
+            return None;
         }
-        self.persist_session_state();
+        let backup = self.build_pending_backup();
         self.last_session_sig = sig;
+        Some(backup)
     }
 
-    fn persist_session_state(&mut self) {
+    fn build_pending_backup(&self) -> PendingBackup {
         let mut saved_tabs = Vec::with_capacity(self.tabs.len());
-        let mut keep_backups = Vec::new();
+        let mut snapshots = Vec::new();
         let mut saved_active_tab = 0;
         for (idx, tab) in self.tabs.iter().enumerate() {
             if tab.read_only {
@@ -850,11 +902,9 @@ impl WorkspaceView {
                 saved_active_tab = saved_tabs.len();
             }
             let backup_file = if tab.doc.is_dirty() && tab.doc.byte_len() > 0 {
-                let b = write_backup(tab.id, tab.doc.path(), &tab.doc.rope().to_string());
-                if let Some(p) = &b {
-                    keep_backups.push(p.clone());
-                }
-                b
+                let file = backup_file_path(tab.id, tab.doc.path());
+                snapshots.push((file.clone(), tab.doc.snapshot()));
+                Some(file)
             } else {
                 None
             };
@@ -868,22 +918,28 @@ impl WorkspaceView {
                 scroll_y: tab.scroll_y,
             });
         }
-        clear_old_backups(&keep_backups);
-        save_session(&SessionState {
-            active_tab: saved_active_tab,
-            tabs: saved_tabs,
-            remote_images_auto: self.remote_image_policy.is_auto(),
-            soft_wrap: self.pref_soft_wrap,
-            show_line_numbers: self.pref_line_numbers,
-            font_size: self.pref_font_size,
-            theme_mode: self.theme_mode.as_str().to_owned(),
-            default_view_mode: match self.pref_view_mode {
-                ViewMode::Live => "live",
-                ViewMode::Raw => "raw",
-            }
-            .to_owned(),
-            recent_files: self.recent_files.clone(),
-        });
+        PendingBackup {
+            state: SessionState {
+                active_tab: saved_active_tab,
+                tabs: saved_tabs,
+                remote_images_auto: self.remote_image_policy.is_auto(),
+                soft_wrap: self.pref_soft_wrap,
+                show_line_numbers: self.pref_line_numbers,
+                font_size: self.pref_font_size,
+                theme_mode: self.theme_mode.as_str().to_owned(),
+                default_view_mode: match self.pref_view_mode {
+                    ViewMode::Live => "live",
+                    ViewMode::Raw => "raw",
+                }
+                .to_owned(),
+                recent_files: self.recent_files.clone(),
+            },
+            snapshots,
+        }
+    }
+
+    fn persist_session_state(&mut self) {
+        flush_pending_backup(self.build_pending_backup());
         self.last_session_sig = self.session_signature();
     }
 

@@ -119,17 +119,23 @@ pub fn save_session(state: &SessionState) {
     }
 }
 
-pub fn write_backup(tab_id: u64, path: Option<&Path>, contents: &str) -> Option<PathBuf> {
-    let dir = backup_dir();
-    fs::create_dir_all(&dir).ok()?;
+pub fn backup_file_path(tab_id: u64, path: Option<&Path>) -> PathBuf {
     let mut hasher = DefaultHasher::new();
     tab_id.hash(&mut hasher);
     if let Some(p) = path {
         p.hash(&mut hasher);
     }
-    let file = dir.join(format!("draft-{:016x}.bak", hasher.finish()));
-    md_core::write_atomic(&file, contents.as_bytes()).ok()?;
-    Some(file)
+    backup_dir().join(format!("draft-{:016x}.bak", hasher.finish()))
+}
+
+pub fn write_backup_at(file: &Path, contents: &str) -> bool {
+    let Some(dir) = file.parent() else {
+        return false;
+    };
+    if fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    md_core::write_atomic(file, contents.as_bytes()).is_ok()
 }
 
 pub fn clear_old_backups(keep: &[PathBuf]) {
