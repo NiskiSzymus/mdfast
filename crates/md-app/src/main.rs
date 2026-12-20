@@ -28,6 +28,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(16);
 const BACKUP_INTERVAL: Duration = Duration::from_secs(3);
 const HELP_MARKDOWN: &str = include_str!("help.md");
 const HELP_TITLE: &str = "Help.md";
+const PALETTE_VISIBLE_ROWS: usize = 10;
 
 actions!(
     mdfast,
@@ -166,15 +167,20 @@ struct WorkspaceView {
     replace_open: bool,
     find_field: FindField,
     outline_open: bool,
+    outline_scroll: usize,
     folder_open: bool,
+    folder_scroll: usize,
     folder_root: Option<PathBuf>,
     folder_entries: Vec<FolderEntry>,
     palette_open: bool,
     palette_query: String,
     palette_selected: usize,
+    palette_scroll: usize,
+    tab_scroll: usize,
     status_message: Option<String>,
     pending_close_tab: Option<u64>,
     dragging_selection: bool,
+    scrollbar_drag_offset: Option<f32>,
     last_backup_at: Instant,
     last_session_sig: Vec<(u64, u64, bool, usize)>,
     image_cache: Rc<RefCell<ImageCache>>,
@@ -224,15 +230,20 @@ impl WorkspaceView {
             replace_open: false,
             find_field: FindField::Find,
             outline_open: false,
+            outline_scroll: 0,
             folder_open: false,
+            folder_scroll: 0,
             folder_root: None,
             folder_entries: Vec::new(),
             palette_open: false,
             palette_query: String::new(),
             palette_selected: 0,
+            palette_scroll: 0,
+            tab_scroll: 0,
             status_message: None,
             pending_close_tab: None,
             dragging_selection: false,
+            scrollbar_drag_offset: None,
             last_backup_at: Instant::now(),
             last_session_sig: Vec::new(),
             image_cache: Rc::new(RefCell::new(ImageCache::new())),
@@ -404,6 +415,7 @@ impl WorkspaceView {
         let buf = self.make_buffer(Document::new_empty());
         self.tabs.push(buf);
         self.active_tab = self.tabs.len() - 1;
+        self.ensure_tab_visible();
     }
 
     fn open_help_tab(&mut self) {
@@ -496,6 +508,7 @@ impl WorkspaceView {
         entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
         self.folder_root = Some(dir);
         self.folder_entries = entries;
+        self.folder_scroll = 0;
     }
 
     fn restore_session_tabs(&mut self) -> bool {
@@ -837,6 +850,7 @@ impl WorkspaceView {
         self.palette_open = false;
         self.palette_query.clear();
         self.palette_selected = 0;
+        self.palette_scroll = 0;
 
         match cmd {
             PaletteCommand::NewTab => {
@@ -961,6 +975,7 @@ impl WorkspaceView {
                 "up" if !ctrl => {
                     if !items.is_empty() {
                         self.palette_selected = (self.palette_selected + items.len() - 1) % items.len();
+                        self.ensure_palette_selection_visible(items.len());
                     }
                     cx.notify();
                     return;
@@ -968,6 +983,7 @@ impl WorkspaceView {
                 "down" if !ctrl => {
                     if !items.is_empty() {
                         self.palette_selected = (self.palette_selected + 1) % items.len();
+                        self.ensure_palette_selection_visible(items.len());
                     }
                     cx.notify();
                     return;
@@ -985,6 +1001,7 @@ impl WorkspaceView {
                         self.palette_query.pop();
                     }
                     self.palette_selected = 0;
+                    self.palette_scroll = 0;
                     cx.notify();
                     return;
                 }
@@ -995,6 +1012,7 @@ impl WorkspaceView {
                     {
                         self.palette_query.push_str(text);
                         self.palette_selected = 0;
+                        self.palette_scroll = 0;
                         cx.notify();
                         return;
                     }
@@ -1196,6 +1214,28 @@ impl WorkspaceView {
         }
     }
 
+    fn ensure_palette_selection_visible(&mut self, len: usize) {
+        if len <= PALETTE_VISIBLE_ROWS {
+            self.palette_scroll = 0;
+            return;
+        }
+        if self.palette_selected < self.palette_scroll {
+            self.palette_scroll = self.palette_selected;
+        } else if self.palette_selected >= self.palette_scroll + PALETTE_VISIBLE_ROWS {
+            self.palette_scroll = self.palette_selected + 1 - PALETTE_VISIBLE_ROWS;
+        }
+        let max_scroll = len - PALETTE_VISIBLE_ROWS;
+        self.palette_scroll = self.palette_scroll.min(max_scroll);
+    }
+
+    fn ensure_tab_visible(&mut self) {
+        if self.active_tab < self.tab_scroll {
+            self.tab_scroll = self.active_tab;
+        } else if self.tab_scroll >= self.tabs.len() {
+            self.tab_scroll = self.tabs.len().saturating_sub(1);
+        }
+    }
+
     fn handle_scroll(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) {
         let lh = self.active_tab().line_height;
         let delta_y = match event.delta {
@@ -1233,7 +1273,14 @@ impl Render for WorkspaceView {
         let is_focused = !self.palette_open;
         let active_idx = self.active_tab;
 
+        let tab_count = self.tabs.len();
+        if self.tab_scroll >= tab_count {
+            self.tab_scroll = tab_count.saturating_sub(1);
+        }
+        let tab_scroll = self.tab_scroll;
+
         let tab_bar = div()
+            .id("tab-bar")
             .flex()
             .flex_row()
             .items_center()
@@ -1243,7 +1290,39 @@ impl Render for WorkspaceView {
             .border_b_1()
             .border_color(theme.border)
             .overflow_x_hidden()
-            .children(self.tabs.iter().enumerate().map(|(idx, tab)| {
+            .on_scroll(cx.listener(|view, event: &ScrollEvent, _, cx| {
+                let step = scroll_step_horizontal(event);
+                if step != 0 {
+                    let max_scroll = view.tabs.len().saturating_sub(1);
+                    view.tab_scroll = clamp_scroll_step(view.tab_scroll, step, max_scroll);
+                    cx.notify();
+                }
+            }))
+            .when(tab_scroll > 0, |el| {
+                el.child(
+                    div()
+                        .id("tab-scroll-left")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .h_full()
+                        .w(px(22.0))
+                        .text_color(theme.fg_muted)
+                        .border_r_1()
+                        .border_color(theme.border)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.tab_hover_bg).text_color(theme.fg))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|view, _, _, cx| {
+                                view.tab_scroll = view.tab_scroll.saturating_sub(1);
+                                cx.notify();
+                            }),
+                        )
+                        .child("‹"),
+                )
+            })
+            .children(self.tabs.iter().enumerate().skip(tab_scroll).map(|(idx, tab)| {
                 let is_active = idx == active_idx;
                 let title = tab.display_title();
                 let dirty = tab.doc.is_dirty();
@@ -1645,8 +1724,11 @@ impl Render for WorkspaceView {
                 .iter()
                 .map(|h| (h.level, h.text.clone(), h.line))
                 .collect();
+            let total_headings = headings.len();
+            let scroll = self.outline_scroll.min(total_headings.saturating_sub(1));
 
             div()
+                .id("outline-sidebar")
                 .flex()
                 .flex_col()
                 .w(px(220.0))
@@ -1655,17 +1737,34 @@ impl Render for WorkspaceView {
                 .border_r_1()
                 .border_color(theme.border)
                 .overflow_hidden()
+                .on_scroll(cx.listener(move |view, event: &ScrollEvent, _, cx| {
+                    let step = scroll_step_vertical(event);
+                    if step != 0 {
+                        let max_scroll = total_headings.saturating_sub(1);
+                        view.outline_scroll = clamp_scroll_step(view.outline_scroll, step, max_scroll);
+                        cx.notify();
+                    }
+                }))
                 .child(
                     div()
+                        .flex()
+                        .flex_row()
+                        .justify_between()
                         .px(px(12.0))
                         .py(px(6.0))
                         .text_size(px(11.0))
                         .text_color(theme.fg_muted)
                         .border_b_1()
                         .border_color(theme.border)
-                        .child("OUTLINE"),
+                        .child("OUTLINE")
+                        .when(scroll > 0, |el| el.child(format!("{}/{total_headings}", scroll + 1))),
                 )
-                .children(headings.into_iter().enumerate().map(|(i, (lvl, text, line))| {
+                .children(
+                    headings
+                        .into_iter()
+                        .enumerate()
+                        .skip(scroll)
+                        .map(|(i, (lvl, text, line))| {
                     let pad_left = 10.0 + (lvl.saturating_sub(1) as f32) * 12.0;
                     div()
                         .id(("outline-item", i))
@@ -1700,8 +1799,11 @@ impl Render for WorkspaceView {
                 .iter()
                 .map(|e| (e.path.clone(), e.name.clone(), e.is_dir))
                 .collect();
+            let total_entries = entries.len();
+            let scroll = self.folder_scroll.min(total_entries.saturating_sub(1));
 
             div()
+                .id("folder-sidebar")
                 .flex()
                 .flex_col()
                 .w(px(210.0))
@@ -1710,6 +1812,14 @@ impl Render for WorkspaceView {
                 .border_r_1()
                 .border_color(theme.border)
                 .overflow_hidden()
+                .on_scroll(cx.listener(move |view, event: &ScrollEvent, _, cx| {
+                    let step = scroll_step_vertical(event);
+                    if step != 0 {
+                        let max_scroll = total_entries.saturating_sub(1);
+                        view.folder_scroll = clamp_scroll_step(view.folder_scroll, step, max_scroll);
+                        cx.notify();
+                    }
+                }))
                 .child(
                     div()
                         .flex()
@@ -1749,7 +1859,12 @@ impl Render for WorkspaceView {
                             },
                         ),
                 )
-                .children(entries.into_iter().enumerate().map(|(i, (path, name, is_dir))| {
+                .children(
+                    entries
+                        .into_iter()
+                        .enumerate()
+                        .skip(scroll)
+                        .map(|(i, (path, name, is_dir))| {
                     let display = if is_dir { format!("▸ {name}") } else { name };
                     div()
                         .id(("folder-entry", i))
@@ -1777,18 +1892,33 @@ impl Render for WorkspaceView {
 
         let palette_overlay = self.palette_open.then(|| {
             let items = self.filtered_palette_commands();
-            let selected = self.palette_selected.min(items.len().saturating_sub(1));
+            let total_items = items.len();
+            let selected = self.palette_selected.min(total_items.saturating_sub(1));
+            let max_scroll = total_items.saturating_sub(PALETTE_VISIBLE_ROWS);
+            let scroll = self.palette_scroll.min(max_scroll);
+            let visible_end = (scroll + PALETTE_VISIBLE_ROWS).min(total_items);
             let q = self.palette_query.clone();
 
             div()
+                .id("palette-overlay")
                 .flex()
                 .flex_col()
                 .w_full()
                 .bg(theme.chrome_bg)
                 .border_b_1()
                 .border_color(theme.accent)
+                .on_scroll(cx.listener(move |view, event: &ScrollEvent, _, cx| {
+                    let step = scroll_step_vertical(event);
+                    if step != 0 {
+                        view.palette_scroll = clamp_scroll_step(view.palette_scroll, step, max_scroll);
+                        cx.notify();
+                    }
+                }))
                 .child(
                     div()
+                        .flex()
+                        .flex_row()
+                        .justify_between()
                         .px(px(14.0))
                         .py(px(8.0))
                         .border_b_1()
@@ -1799,9 +1929,23 @@ impl Render for WorkspaceView {
                             SharedString::from("Command Palette — type to filter...")
                         } else {
                             SharedString::from(format!("> {q}"))
+                        })
+                        .when(total_items > PALETTE_VISIBLE_ROWS, |el| {
+                            el.child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(theme.fg_muted)
+                                    .child(format!("{}-{visible_end} / {total_items}", scroll + 1)),
+                            )
                         }),
                 )
-                .children(items.into_iter().take(10).enumerate().map(|(i, (cmd, label, shortcut))| {
+                .children(
+                    items
+                        .into_iter()
+                        .enumerate()
+                        .skip(scroll)
+                        .take(PALETTE_VISIBLE_ROWS)
+                        .map(|(i, (cmd, label, shortcut))| {
                     let is_sel = i == selected;
                     div()
                         .id(("cmd", i))
@@ -1891,6 +2035,7 @@ impl Render for WorkspaceView {
                                     view.palette_open = !view.palette_open;
                                     view.palette_query.clear();
                                     view.palette_selected = 0;
+                                    view.palette_scroll = 0;
                                     cx.notify();
                                 }),
                             )
@@ -1996,6 +2141,7 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(|view, _: &NextTab, _, cx| {
                 if !view.tabs.is_empty() {
                     view.active_tab = (view.active_tab + 1) % view.tabs.len();
+                    view.ensure_tab_visible();
                     view.request_active_highlight();
                     cx.notify();
                 }
@@ -2003,6 +2149,7 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(|view, _: &PrevTab, _, cx| {
                 if !view.tabs.is_empty() {
                     view.active_tab = (view.active_tab + view.tabs.len() - 1) % view.tabs.len();
+                    view.ensure_tab_visible();
                     view.request_active_highlight();
                     cx.notify();
                 }
@@ -2054,6 +2201,7 @@ impl Render for WorkspaceView {
                 view.palette_open = !view.palette_open;
                 view.palette_query.clear();
                 view.palette_selected = 0;
+                view.palette_scroll = 0;
                 cx.notify();
             }))
             .on_action(cx.listener(|view, _: &ToggleWrap, _, cx| {
@@ -2111,6 +2259,7 @@ impl Render for WorkspaceView {
                     if view.palette_open {
                         view.palette_query.push_str(&text);
                         view.palette_selected = 0;
+                        view.palette_scroll = 0;
                     } else if view.find_open && view.find_input_focused {
                         match view.find_field {
                             FindField::Find => {
@@ -2176,6 +2325,13 @@ impl Render for WorkspaceView {
                                 cx.listener(|view, event: &MouseDownEvent, window, cx| {
                                     window.focus(&view.focus_handle, cx);
                                     view.find_input_focused = false;
+                                    if let Some(grab) = view.active_tab_mut().scrollbar_press(event.position) {
+                                        view.scrollbar_drag_offset = Some(grab);
+                                        view.dragging_selection = false;
+                                        view.request_active_highlight();
+                                        cx.notify();
+                                        return;
+                                    }
                                     let is_double_click =
                                         event.click_count == 2 && !event.modifiers.shift;
                                     let toggled = if is_double_click {
@@ -2207,7 +2363,11 @@ impl Render for WorkspaceView {
                                 }),
                             )
                             .on_mouse_move(cx.listener(|view, event: &MouseMoveEvent, _, cx| {
-                                if view.dragging_selection {
+                                if let Some(grab) = view.scrollbar_drag_offset {
+                                    view.active_tab_mut().scrollbar_drag(event.position, grab);
+                                    view.request_active_highlight();
+                                    cx.notify();
+                                } else if view.dragging_selection {
                                     view.active_tab_mut()
                                         .set_caret_from_point(event.position, true);
                                     cx.notify();
@@ -2217,6 +2377,7 @@ impl Render for WorkspaceView {
                                 MouseButton::Left,
                                 cx.listener(|view, _: &MouseUpEvent, _, _| {
                                     view.dragging_selection = false;
+                                    view.scrollbar_drag_offset = None;
                                 }),
                             )
                             .on_scroll(cx.listener(|view, event: &ScrollEvent, _, cx| {
@@ -2226,6 +2387,59 @@ impl Render for WorkspaceView {
                     ),
             )
             .child(status_bar)
+    }
+}
+
+fn scroll_step_vertical(event: &ScrollEvent) -> isize {
+    let raw = match event.delta {
+        ScrollDelta::Lines(p) => -p.y.round() as isize,
+        ScrollDelta::Pixels(p) => {
+            let y = f32::from(p.y);
+            if y.abs() < 4.0 {
+                0
+            } else {
+                -(y / 24.0).round() as isize
+            }
+        }
+    };
+    if raw == 0 {
+        0
+    } else {
+        raw.clamp(-5, 5)
+    }
+}
+
+fn scroll_step_horizontal(event: &ScrollEvent) -> isize {
+    let (primary, fallback) = match event.delta {
+        ScrollDelta::Lines(p) => (-p.x, -p.y),
+        ScrollDelta::Pixels(p) => (-f32::from(p.x) / 40.0, -f32::from(p.y) / 40.0),
+    };
+    let val = if primary.abs() > 0.01 { primary } else { fallback };
+    if val.abs() < 0.1 {
+        0
+    } else {
+        val.round().clamp(-4.0, 4.0) as isize
+    }
+}
+
+fn clamp_scroll_step(current: usize, step: isize, max_scroll: usize) -> usize {
+    if step < 0 {
+        current.saturating_sub(step.unsigned_abs())
+    } else {
+        current.saturating_add(step as usize).min(max_scroll)
+    }
+}
+
+#[cfg(test)]
+mod scroll_tests {
+    use super::clamp_scroll_step;
+
+    #[test]
+    fn clamp_scroll_step_stays_in_bounds() {
+        assert_eq!(clamp_scroll_step(0, -3, 10), 0);
+        assert_eq!(clamp_scroll_step(8, 5, 10), 10);
+        assert_eq!(clamp_scroll_step(4, -2, 10), 2);
+        assert_eq!(clamp_scroll_step(4, 3, 10), 7);
     }
 }
 
