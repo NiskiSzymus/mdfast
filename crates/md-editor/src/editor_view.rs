@@ -187,6 +187,8 @@ pub struct EditorBuffer {
     pub id: u64,
     pub doc: Document,
     pub view_mode: ViewMode,
+    pub read_only: bool,
+    pub title_override: Option<String>,
     pub live_line_unselected: bool,
     pub scroll_y: f64,
     pub soft_wrap: bool,
@@ -224,6 +226,8 @@ impl EditorBuffer {
             id,
             doc,
             view_mode: ViewMode::Live,
+            read_only: false,
+            title_override: None,
             live_line_unselected: false,
             scroll_y: 0.0,
             soft_wrap: true,
@@ -319,6 +323,9 @@ impl EditorBuffer {
     }
 
     pub fn display_title(&self) -> String {
+        if let Some(title) = &self.title_override {
+            return title.clone();
+        }
         self.doc
             .path()
             .and_then(|p| p.file_name())
@@ -336,6 +343,9 @@ impl EditorBuffer {
     }
 
     pub fn reload_from_disk(&mut self) -> Result<(), CoreError> {
+        if self.read_only {
+            return Ok(());
+        }
         let Some(path) = self.doc.path().map(Path::to_path_buf) else {
             return Ok(());
         };
@@ -351,6 +361,9 @@ impl EditorBuffer {
     }
 
     pub fn reload_with_encoding(&mut self, encoding: TextEncoding) -> Result<(), CoreError> {
+        if self.read_only {
+            return Ok(());
+        }
         let Some(path) = self.doc.path().map(Path::to_path_buf) else {
             self.doc.set_encoding(encoding);
             return Ok(());
@@ -507,7 +520,7 @@ impl EditorBuffer {
     }
 
     pub fn insert_text(&mut self, text: &str) {
-        if text.is_empty() {
+        if self.read_only || text.is_empty() {
             return;
         }
         self.live_line_unselected = false;
@@ -517,6 +530,9 @@ impl EditorBuffer {
     }
 
     pub fn backspace(&mut self) {
+        if self.read_only {
+            return;
+        }
         let sel = self.doc.selection();
         if !sel.is_collapsed() {
             let (s, e) = sel.range();
@@ -530,6 +546,9 @@ impl EditorBuffer {
     }
 
     pub fn delete_forward(&mut self) {
+        if self.read_only {
+            return;
+        }
         let sel = self.doc.selection();
         if !sel.is_collapsed() {
             let (s, e) = sel.range();
@@ -543,6 +562,9 @@ impl EditorBuffer {
     }
 
     pub fn delete_word_backward(&mut self) {
+        if self.read_only {
+            return;
+        }
         let sel = self.doc.selection();
         if !sel.is_collapsed() {
             let (s, e) = sel.range();
@@ -556,6 +578,9 @@ impl EditorBuffer {
     }
 
     pub fn delete_word_forward(&mut self) {
+        if self.read_only {
+            return;
+        }
         let sel = self.doc.selection();
         if !sel.is_collapsed() {
             let (s, e) = sel.range();
@@ -569,12 +594,18 @@ impl EditorBuffer {
     }
 
     pub fn undo(&mut self) {
+        if self.read_only {
+            return;
+        }
         self.doc.undo();
         self.refresh_find_if_active();
         self.ensure_caret_visible();
     }
 
     pub fn redo(&mut self) {
+        if self.read_only {
+            return;
+        }
         self.doc.redo();
         self.refresh_find_if_active();
         self.ensure_caret_visible();
@@ -754,7 +785,9 @@ impl EditorBuffer {
                 });
                 (cb, img)
             };
-            if let Some((doc_line, range, checked)) = cb_hit {
+            if !self.read_only
+                && let Some((doc_line, range, checked)) = cb_hit
+            {
                 let line_start = self.doc.rope().byte_of_line(doc_line);
                 let replacement = if checked { "[ ]" } else { "[x]" };
                 let _ = self
@@ -890,6 +923,9 @@ impl EditorBuffer {
     }
 
     pub fn replace_current(&mut self) -> bool {
+        if self.read_only {
+            return false;
+        }
         let Some(idx) = self.active_match else {
             return false;
         };
@@ -913,7 +949,7 @@ impl EditorBuffer {
     }
 
     pub fn replace_all(&mut self) -> usize {
-        if self.find_matches.is_empty() {
+        if self.read_only || self.find_matches.is_empty() {
             return 0;
         }
         let matches: Vec<Range<usize>> = self.find_matches.iter().rev().cloned().collect();
@@ -3556,5 +3592,33 @@ mod tests {
         buf.select_word_at(text.len());
         let sel = buf.doc.selection();
         assert_eq!(&text[sel.anchor..sel.head], "end");
+    }
+
+    #[test]
+    fn read_only_buffer_blocks_mutations_and_uses_title_override() {
+        let mut buf = EditorBuffer::new(1, Document::from_str_preserving("hello world"));
+        buf.read_only = true;
+        buf.title_override = Some("Help.md".to_owned());
+        assert_eq!(buf.display_title(), "Help.md");
+
+        buf.select_all();
+        assert_eq!(buf.selected_text().as_deref(), Some("hello world"));
+
+        buf.insert_text("mutated");
+        buf.backspace();
+        buf.delete_forward();
+        buf.delete_word_backward();
+        buf.delete_word_forward();
+        buf.undo();
+        buf.redo();
+        buf.set_find_query("hello".to_owned());
+        buf.replace_query = "bye".to_owned();
+        assert!(!buf.replace_current());
+        assert_eq!(buf.replace_all(), 0);
+
+        assert_eq!(buf.doc.rope().to_string(), "hello world");
+        assert!(!buf.doc.is_dirty());
+        assert!(buf.reload_with_encoding(TextEncoding::Windows1250).is_ok());
+        assert_eq!(buf.doc.encoding(), TextEncoding::Utf8);
     }
 }
