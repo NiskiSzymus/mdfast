@@ -348,7 +348,7 @@ fn render_inline_html(raw: &str, content_start: usize) -> String {
                 let raw_label_start = map.display_to_doc_offset(span.range.start);
                 let url = extract_link_url(raw, raw_label_start);
                 match url.filter(|u| is_safe_url(u)) {
-                    Some(href) => format!("<a href=\"{}\">{chunk}</a>", escape_html(href)),
+                    Some(href) => format!("<a href=\"{}\">{chunk}</a>", escape_html(&href)),
                     None => format!("<span class=\"link\">{chunk}</span>"),
                 }
             }

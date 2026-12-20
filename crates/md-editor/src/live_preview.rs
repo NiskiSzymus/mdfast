@@ -806,19 +806,45 @@ pub fn is_safe_url(url: &str) -> bool {
     !trimmed.contains('\\') && is_safe_local_path(trimmed)
 }
 
+/// Parses a Markdown link/image destination up to the matching `)`, supporting balanced
+/// nested parentheses and stripping optional angle brackets `<...>` and trailing `"title"`.
+pub fn parse_dest(s: &str) -> Option<(String, usize)> {
+    let mut depth = 0usize;
+    let mut end_idx = None;
+    for (i, ch) in s.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                if depth == 0 {
+                    end_idx = Some(i);
+                    break;
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    let end = end_idx?;
+    let raw_inner = s[..end].trim();
+    let url = if let Some(after_lt) = raw_inner.strip_prefix('<') {
+        after_lt.split_once('>').map(|(u, _)| u).unwrap_or(after_lt)
+    } else {
+        raw_inner.split_whitespace().next().unwrap_or("")
+    };
+    Some((url.to_owned(), end + 1))
+}
+
 /// Extracts the URL destination from `[label](url)` starting at `label_start`.
-pub fn extract_link_url(raw: &str, label_start: usize) -> Option<&str> {
+pub fn extract_link_url(raw: &str, label_start: usize) -> Option<String> {
     let tail = raw.get(label_start..)?;
     let close_bracket = tail.find("](")?;
-    let url_start = close_bracket + 2;
-    let rest = &tail[url_start..];
-    let close_paren = rest.find(')')?;
-    Some(rest[..close_paren].trim())
+    let (url, _) = parse_dest(&tail[close_bracket + 2..])?;
+    (!url.is_empty()).then_some(url)
 }
 
 /// Finds the destination URL of an inline `[label](url)` link overlapping `col_byte` on `raw`.
 /// Skips inline code spans and image syntax `![alt](url)`.
-pub fn find_link_url_at_offset(raw: &str, col_byte: usize) -> Option<&str> {
+pub fn find_link_url_at_offset(raw: &str, col_byte: usize) -> Option<String> {
     let bytes = raw.as_bytes();
     let mut i = 0usize;
     let mut in_code = false;
@@ -833,13 +859,10 @@ pub fn find_link_url_at_offset(raw: &str, col_byte: usize) -> Option<&str> {
             if let Some(close_bracket_rel) = raw[i + 1..].find("](") {
                 let close_bracket = i + 1 + close_bracket_rel;
                 let url_start = close_bracket + 2;
-                if let Some(close_paren_rel) = raw[url_start..].find(')') {
-                    let close_paren = url_start + close_paren_rel;
-                    if !is_image && col_byte >= i && col_byte <= close_paren {
-                        let url = raw[url_start..close_paren].trim();
-                        if !url.is_empty() {
-                            return Some(url);
-                        }
+                if let Some((url, consumed)) = parse_dest(&raw[url_start..]) {
+                    let close_paren = url_start + consumed - 1;
+                    if !is_image && col_byte >= i && col_byte <= close_paren && !url.is_empty() {
+                        return Some(url);
                     }
                     i = close_paren + 1;
                     continue;
@@ -931,8 +954,17 @@ $$
 
         let line = "See [docs](https://example.com) and `[code](https://no)` or ![img](a.png).";
         assert_eq!(
-            find_link_url_at_offset(line, line.find("docs").unwrap()),
+            find_link_url_at_offset(line, line.find("docs").unwrap()).as_deref(),
             Some("https://example.com")
+        );
+        let wiki = "See [Rust](https://en.wikipedia.org/wiki/Rust_(programming_language)).";
+        assert_eq!(
+            find_link_url_at_offset(wiki, wiki.find("Rust").unwrap()).as_deref(),
+            Some("https://en.wikipedia.org/wiki/Rust_(programming_language)")
+        );
+        assert_eq!(
+            extract_link_url(wiki, wiki.find("Rust").unwrap()).as_deref(),
+            Some("https://en.wikipedia.org/wiki/Rust_(programming_language)")
         );
         assert_eq!(find_link_url_at_offset(line, line.find("code").unwrap()), None);
         assert_eq!(find_link_url_at_offset(line, line.find("img").unwrap()), None);

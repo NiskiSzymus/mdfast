@@ -13,7 +13,7 @@ use image::imageops::FilterType;
 use image::{Frame, RgbaImage};
 use resvg::usvg;
 
-use crate::live_preview::{is_safe_local_path, is_unc_or_network_path};
+use crate::live_preview::{is_safe_local_path, is_unc_or_network_path, parse_dest};
 use crate::svg_render::{get_or_load_font_db, rasterize_svg_bytes};
 
 const MAX_CACHED_IMAGES: usize = 48;
@@ -563,37 +563,6 @@ fn parse_single_image(s: &str) -> Option<(ParsedImage, usize)> {
         },
         total,
     ))
-}
-
-/// Parses a Markdown link/image destination up to the matching `)`, stripping optional
-/// angle brackets `<...>` and trailing `"title"`.
-fn parse_dest(s: &str) -> Option<(String, usize)> {
-    let mut depth = 0usize;
-    let mut end_idx = None;
-    for (i, ch) in s.char_indices() {
-        match ch {
-            '(' => depth += 1,
-            ')' => {
-                if depth == 0 {
-                    end_idx = Some(i);
-                    break;
-                }
-                depth -= 1;
-            }
-            _ => {}
-        }
-    }
-    let end = end_idx?;
-    let raw_inner = s[..end].trim();
-    let url = if let Some(after_lt) = raw_inner.strip_prefix('<') {
-        after_lt.split_once('>').map(|(u, _)| u).unwrap_or(after_lt)
-    } else {
-        raw_inner
-            .split_whitespace()
-            .next()
-            .unwrap_or("")
-    };
-    Some((url.to_owned(), end + 1))
 }
 
 pub fn is_remote_url(url: &str) -> bool {

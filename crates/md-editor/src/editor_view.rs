@@ -1118,7 +1118,7 @@ impl EditorBuffer {
         let line_start = self.doc.rope().byte_of_line(line_idx);
         let mut line = String::new();
         read_rope_line_into(self.doc.rope(), line_idx, &mut line);
-        find_link_url_at_offset(&line, doc_offset.saturating_sub(line_start)).map(str::to_owned)
+        find_link_url_at_offset(&line, doc_offset.saturating_sub(line_start))
     }
 
     fn hit_test_offset(&self, pos: Point<Pixels>) -> Option<usize> {
