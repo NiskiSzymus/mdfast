@@ -2829,32 +2829,6 @@ fn pop_last_word(s: &mut String) {
     }
 }
 
-#[cfg(test)]
-mod line_edit_tests {
-    use super::LineEditState;
-
-    #[test]
-    fn line_edit_moves_edits_and_selects_utf8_safely() {
-        let mut s = String::new();
-        let mut ed = LineEditState::default();
-        ed.insert(&mut s, "aż");
-        assert_eq!(ed.display(&s), "aż|");
-        ed.move_left(&s);
-        ed.insert(&mut s, "x");
-        assert_eq!(s, "axż");
-        assert_eq!(ed.display(&s), "ax|ż");
-        ed.delete(&mut s);
-        assert_eq!(s, "ax");
-        ed.move_home();
-        ed.delete(&mut s);
-        assert_eq!(s, "x");
-        ed.select_all(&s);
-        assert_eq!(ed.display(&s), "[x]");
-        ed.insert(&mut s, "ok");
-        assert_eq!(s, "ok");
-    }
-}
-
 fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("ctrl-t", NewTab, Some("Editor")),
@@ -2967,5 +2941,31 @@ mod scroll_tests {
         assert_eq!(clamp_scroll_step(8, 5, 10), 10);
         assert_eq!(clamp_scroll_step(4, -2, 10), 2);
         assert_eq!(clamp_scroll_step(4, 3, 10), 7);
+    }
+}
+
+#[cfg(test)]
+mod line_edit_tests {
+    use super::LineEditState;
+
+    #[test]
+    fn line_edit_moves_edits_and_selects_utf8_safely() {
+        let mut s = String::new();
+        let mut ed = LineEditState::default();
+        ed.insert(&mut s, "aż");
+        assert_eq!(ed.display(&s), "aż|");
+        ed.move_left(&s);
+        ed.insert(&mut s, "x");
+        assert_eq!(s, "axż");
+        assert_eq!(ed.display(&s), "ax|ż");
+        ed.delete(&mut s);
+        assert_eq!(s, "ax");
+        ed.move_home();
+        ed.delete(&mut s);
+        assert_eq!(s, "x");
+        ed.select_all(&s);
+        assert_eq!(ed.display(&s), "[x]");
+        ed.insert(&mut s, "ok");
+        assert_eq!(s, "ok");
     }
 }
