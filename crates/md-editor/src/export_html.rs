@@ -1,3 +1,4 @@
+use crate::code_highlight::{CodeTokenKind, highlight_code_line};
 use crate::escape_xml as escape_html;
 use crate::image_cache::parse_line_images;
 use crate::latex::render_math_svg;
@@ -25,6 +26,7 @@ pub fn export_markdown_to_html(title: &str, rope: &crop::Rope, is_dark: bool) ->
     let mut line_idx = 0usize;
     let mut list_mode = ListMode::None;
     let mut in_code_fence = false;
+    let mut code_lang: Option<String> = None;
     let mut buf = String::new();
 
     let close_list = |out: &mut String, mode: &mut ListMode| {
@@ -105,6 +107,7 @@ pub fn export_markdown_to_html(title: &str, rope: &crop::Rope, is_dark: bool) ->
                     .map(|l| format!(" class=\"language-{}\"", escape_html(l)))
                     .unwrap_or_default();
                 body.push_str(&format!("<pre><code{cls}>"));
+                code_lang = language;
                 in_code_fence = true;
                 line_idx += 1;
             }
@@ -112,11 +115,12 @@ pub fn export_markdown_to_html(title: &str, rope: &crop::Rope, is_dark: bool) ->
                 if in_code_fence {
                     body.push_str("</code></pre>\n");
                     in_code_fence = false;
+                    code_lang = None;
                 }
                 line_idx += 1;
             }
             LineKind::CodeBody { .. } => {
-                body.push_str(&escape_html(&buf));
+                body.push_str(&render_code_line_html(&buf, code_lang.as_deref()));
                 body.push('\n');
                 line_idx += 1;
             }
@@ -207,10 +211,10 @@ pub fn export_markdown_to_html(title: &str, rope: &crop::Rope, is_dark: bool) ->
         body.push_str("</code></pre>\n");
     }
 
-    let (bg, fg, border, code_bg, link_fg) = if is_dark {
-        ("#181a1e", "#dbe0e8", "#2b2f36", "#1d2026", "#58a6ff")
+    let (bg, fg, border, code_bg, link_fg, kw, str_c, cmt, num, typ, fun, add_c, rem_c) = if is_dark {
+        ("#181a1e", "#dbe0e8", "#2b2f36", "#1d2026", "#58a6ff", "#ff7b72", "#a5d6ff", "#768390", "#79c0ff", "#ffa657", "#d2a8ff", "#7ee787", "#ffa198")
     } else {
-        ("#ffffff", "#1f2328", "#d8dde4", "#f6f8fa", "#0969da")
+        ("#ffffff", "#1f2328", "#d8dde4", "#f6f8fa", "#0969da", "#cf222e", "#0a3069", "#6e7781", "#0550ae", "#953800", "#6639ba", "#116329", "#82071e")
     };
 
     format!(
@@ -235,6 +239,15 @@ pub fn export_markdown_to_html(title: &str, rope: &crop::Rope, is_dark: bool) ->
   a {{ color: {link_fg}; }}
   img {{ max-width: 100%; height: auto; border-radius: 6px; vertical-align: middle; }}
   .diagram, .math, .images {{ margin: 1rem 0; overflow-x: auto; }}
+  .tok-kw {{ color: {kw}; }}
+  .tok-str {{ color: {str_c}; }}
+  .tok-cmt {{ color: {cmt}; font-style: italic; }}
+  .tok-num {{ color: {num}; }}
+  .tok-type {{ color: {typ}; }}
+  .tok-fn {{ color: {fun}; }}
+  .tok-add {{ color: {add_c}; }}
+  .tok-rem {{ color: {rem_c}; }}
+  .tok-hdr {{ color: {num}; font-weight: 600; }}
 </style>
 </head>
 <body>
@@ -244,6 +257,42 @@ pub fn export_markdown_to_html(title: &str, rope: &crop::Rope, is_dark: bool) ->
 "#,
         escaped_title = escape_html(title),
     )
+}
+
+fn render_code_line_html(line: &str, lang: Option<&str>) -> String {
+    let spans = highlight_code_line(lang, line);
+    if spans.is_empty() {
+        return escape_html(line);
+    }
+    let mut out = String::with_capacity(line.len() + spans.len() * 24);
+    let mut cursor = 0usize;
+    for span in spans {
+        if span.range.start < cursor || span.range.start >= span.range.end || span.range.end > line.len() {
+            continue;
+        }
+        out.push_str(&escape_html(&line[cursor..span.range.start]));
+        let cls = match span.kind {
+            CodeTokenKind::Keyword => "tok-kw",
+            CodeTokenKind::String => "tok-str",
+            CodeTokenKind::Comment => "tok-cmt",
+            CodeTokenKind::Number => "tok-num",
+            CodeTokenKind::Type => "tok-type",
+            CodeTokenKind::Function => "tok-fn",
+            CodeTokenKind::DiffAdd => "tok-add",
+            CodeTokenKind::DiffRemove => "tok-rem",
+            CodeTokenKind::DiffHeader => "tok-hdr",
+            CodeTokenKind::Operator => "",
+        };
+        let chunk = escape_html(&line[span.range.start..span.range.end]);
+        if cls.is_empty() {
+            out.push_str(&chunk);
+        } else {
+            out.push_str(&format!("<span class=\"{cls}\">{chunk}</span>"));
+        }
+        cursor = span.range.end;
+    }
+    out.push_str(&escape_html(&line[cursor..]));
+    out
 }
 
 fn render_image_line_html(raw: &str) -> Option<String> {
@@ -368,6 +417,7 @@ let unclosed = 1;
         assert!(html.contains("<ol>\n<li>first</li>\n<li>second</li>\n</ol>"));
         assert!(html.contains("<table><thead><tr><th>A</th><th>B</th></tr></thead>"));
         assert!(html.contains("<svg"));
+        assert!(html.contains("<span class=\"tok-kw\">let</span>"));
         assert!(html.contains("</code></pre>"));
     }
 

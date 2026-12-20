@@ -300,6 +300,16 @@ impl EditorBuffer {
         self.reanchor_scroll_after_layout_change(false);
     }
 
+    pub fn set_font_size(&mut self, size_px: f32) {
+        let clamped = size_px.clamp(10.0, 32.0);
+        if (self.font_size - clamped).abs() < 0.01 {
+            return;
+        }
+        self.font_size = clamped;
+        self.line_height = (clamped * 1.57).round().max(16.0);
+        self.reanchor_scroll_after_layout_change(true);
+    }
+
     /// Anchors scroll to the previously top visible line so toggling Raw/Live, Wrap, or Line
     /// Numbers keeps the user near the same content instead of jumping to top or blank space.
     /// When staying in the same view mode (`Wrap` / `Lines`), keep `height_overrides` so
