@@ -976,15 +976,24 @@ impl EditorBuffer {
         }
     }
 
+    /// Returns true when `pos` lies inside the vertical scrollbar track or thumb.
+    pub fn is_over_scrollbar(&self, pos: Point<Pixels>) -> bool {
+        let Some(sb) = self.layout.borrow().scrollbar else {
+            return false;
+        };
+        let x = f32::from(pos.x);
+        let y = f32::from(pos.y);
+        x >= sb.track_x && x <= sb.track_x + sb.track_w && y >= sb.track_y && y <= sb.track_y + sb.track_h
+    }
+
     /// Handles left mouse-down on the vertical scrollbar track or thumb.
     /// Returns `Some(grab_offset_y)` when the scrollbar captured the drag.
     pub fn scrollbar_press(&mut self, pos: Point<Pixels>) -> Option<f32> {
         let sb = self.layout.borrow().scrollbar?;
-        let x = f32::from(pos.x);
-        let y = f32::from(pos.y);
-        if x < sb.track_x || x > sb.track_x + sb.track_w || y < sb.track_y || y > sb.track_y + sb.track_h {
+        if !self.is_over_scrollbar(pos) {
             return None;
         }
+        let y = f32::from(pos.y);
         let grab_offset = if y >= sb.thumb_y && y <= sb.thumb_y + sb.thumb_h {
             y - sb.thumb_y
         } else {
@@ -1726,7 +1735,7 @@ impl Element for EditorCanvas {
             }
 
             // Standalone image or README badge row (`![alt](url)` / `[![alt](url)](link)`)
-            if matches!(line_kind, LineKind::Normal) {
+            if should_render_images(self.view_mode, line_is_active, &line_kind) {
                 let imgs = parse_line_images(&line_text);
                 if !imgs.is_empty() {
                     let max_w = f32::from(content_width).max(120.0);
@@ -3365,6 +3374,10 @@ fn compute_newline_continuation(line: &str) -> (usize, bool, String) {
     (0, false, String::new())
 }
 
+fn should_render_images(view_mode: ViewMode, line_is_active: bool, line_kind: &LineKind) -> bool {
+    view_mode == ViewMode::Live && !line_is_active && matches!(line_kind, LineKind::Normal)
+}
+
 fn read_line_string(rope: &crop::Rope, line: usize) -> String {
     let mut buf = String::new();
     crate::read_rope_line_into(rope, line, &mut buf);
@@ -4082,6 +4095,8 @@ mod tests {
         });
 
         assert!(buf.scrollbar_press(point(px(500.0), px(50.0))).is_none());
+        assert!(!buf.is_over_scrollbar(point(px(500.0), px(50.0))));
+        assert!(buf.is_over_scrollbar(point(px(994.0), px(25.0))));
 
         let grab = buf.scrollbar_press(point(px(994.0), px(25.0))).unwrap();
         assert!((grab - 25.0).abs() < 0.01);
@@ -4136,5 +4151,14 @@ mod tests {
         w.insert_markdown_link();
         assert_eq!(w.doc.rope().to_string(), "[hello](url)");
         assert_eq!(w.selected_text().as_deref(), Some("url"));
+    }
+
+    #[test]
+    fn images_only_render_in_inactive_live_preview_lines() {
+        assert!(should_render_images(ViewMode::Live, false, &LineKind::Normal));
+        assert!(!should_render_images(ViewMode::Live, true, &LineKind::Normal));
+        assert!(!should_render_images(ViewMode::Raw, false, &LineKind::Normal));
+        assert!(!should_render_images(ViewMode::Raw, true, &LineKind::Normal));
+        assert!(!should_render_images(ViewMode::Live, false, &LineKind::HorizontalRule));
     }
 }
