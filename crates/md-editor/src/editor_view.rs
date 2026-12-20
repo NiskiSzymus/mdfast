@@ -71,11 +71,23 @@ struct HeightCacheKey {
     line_height_bits: u32,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ScrollbarMetrics {
+    track_x: f32,
+    track_y: f32,
+    track_w: f32,
+    track_h: f32,
+    thumb_y: f32,
+    thumb_h: f32,
+    max_scroll: f64,
+}
+
 #[derive(Default)]
 struct LayoutCache {
     rows: Vec<PaintedRow>,
     checkboxes: Vec<CheckboxHit>,
     image_hits: Vec<ImageHit>,
+    scrollbar: Option<ScrollbarMetrics>,
     last_bounds: Bounds<Pixels>,
     visible_lines: Range<usize>,
     /// True when the last rendered frame still had lines or pixels extending past the bottom edge.
@@ -761,6 +773,37 @@ impl EditorBuffer {
         if self.scroll_y > max_s {
             self.scroll_y = max_s;
         }
+    }
+
+    /// Handles left mouse-down on the vertical scrollbar track or thumb.
+    /// Returns `Some(grab_offset_y)` when the scrollbar captured the drag.
+    pub fn scrollbar_press(&mut self, pos: Point<Pixels>) -> Option<f32> {
+        let sb = self.layout.borrow().scrollbar?;
+        let x = f32::from(pos.x);
+        let y = f32::from(pos.y);
+        if x < sb.track_x || x > sb.track_x + sb.track_w || y < sb.track_y || y > sb.track_y + sb.track_h {
+            return None;
+        }
+        let grab_offset = if y >= sb.thumb_y && y <= sb.thumb_y + sb.thumb_h {
+            y - sb.thumb_y
+        } else {
+            sb.thumb_h * 0.5
+        };
+        self.apply_scrollbar_drag(sb, y, grab_offset);
+        Some(grab_offset)
+    }
+
+    pub fn scrollbar_drag(&mut self, pos: Point<Pixels>, grab_offset_y: f32) {
+        let Some(sb) = self.layout.borrow().scrollbar else {
+            return;
+        };
+        self.apply_scrollbar_drag(sb, f32::from(pos.y), grab_offset_y);
+    }
+
+    fn apply_scrollbar_drag(&mut self, sb: ScrollbarMetrics, pointer_y: f32, grab_offset_y: f32) {
+        let travel = (sb.track_h - sb.thumb_h).max(1.0);
+        let progress = ((pointer_y - grab_offset_y - sb.track_y) / travel).clamp(0.0, 1.0) as f64;
+        self.scroll_y = progress * sb.max_scroll;
     }
 
     /// Handles a mouse-down click inside the editor canvas.
@@ -2651,24 +2694,36 @@ impl Element for EditorCanvas {
             .max(observed_max_scroll as f32)
             .max(0.0);
         let total_content_h = viewport_h + effective_max_scroll;
-        if effective_max_scroll > 1.0 && viewport_h > 0.0 {
+        let scrollbar_metrics = if effective_max_scroll > 1.0 && viewport_h > 0.0 {
             let ratio = (viewport_h / total_content_h).clamp(0.04, 1.0);
             let thumb_h = (viewport_h * ratio).max(24.0);
             let progress = (self.scroll_y as f32 / effective_max_scroll).clamp(0.0, 1.0);
-            let thumb_y = bounds.origin.y + px(progress * (viewport_h - thumb_h));
+            let thumb_y = f32::from(bounds.origin.y) + progress * (viewport_h - thumb_h);
             window.paint_quad(fill(
                 Bounds {
-                    origin: point(bounds.origin.x + bounds.size.width - px(8.0), thumb_y),
-                    size: size(px(5.0), px(thumb_h)),
+                    origin: point(bounds.origin.x + bounds.size.width - px(9.0), px(thumb_y)),
+                    size: size(px(6.0), px(thumb_h)),
                 },
-                self.theme.border,
+                self.theme.gutter_fg,
             ));
-        }
+            Some(ScrollbarMetrics {
+                track_x: f32::from(bounds.origin.x + bounds.size.width) - 12.0,
+                track_y: f32::from(bounds.origin.y),
+                track_w: 12.0,
+                track_h: viewport_h,
+                thumb_y,
+                thumb_h,
+                max_scroll: effective_max_scroll as f64,
+            })
+        } else {
+            None
+        };
 
         let mut cache = self.layout.borrow_mut();
         cache.rows = painted_rows;
         cache.checkboxes = checkboxes;
         cache.image_hits = image_hits;
+        cache.scrollbar = scrollbar_metrics;
         cache.last_bounds = bounds;
         cache.visible_lines = render_start..render_end;
         cache.overflows_bottom = overflows_bottom;
@@ -3620,5 +3675,32 @@ mod tests {
         assert!(!buf.doc.is_dirty());
         assert!(buf.reload_with_encoding(TextEncoding::Windows1250).is_ok());
         assert_eq!(buf.doc.encoding(), TextEncoding::Utf8);
+    }
+
+    #[test]
+    fn scrollbar_press_and_drag_maps_to_scroll_bounds() {
+        let mut buf = EditorBuffer::new(1, Document::from_str_preserving("a\nb\nc"));
+        buf.layout.borrow_mut().scrollbar = Some(ScrollbarMetrics {
+            track_x: 988.0,
+            track_y: 0.0,
+            track_w: 12.0,
+            track_h: 500.0,
+            thumb_y: 0.0,
+            thumb_h: 100.0,
+            max_scroll: 1000.0,
+        });
+
+        assert!(buf.scrollbar_press(point(px(500.0), px(50.0))).is_none());
+
+        let grab = buf.scrollbar_press(point(px(994.0), px(25.0))).unwrap();
+        assert!((grab - 25.0).abs() < 0.01);
+        assert!(buf.scroll_y.abs() < 0.5);
+
+        buf.scrollbar_drag(point(px(994.0), px(225.0)), grab);
+        assert!((buf.scroll_y - 500.0).abs() < 0.5);
+
+        let jump_grab = buf.scrollbar_press(point(px(994.0), px(500.0))).unwrap();
+        assert!((jump_grab - 50.0).abs() < 0.01);
+        assert!((buf.scroll_y - 1000.0).abs() < 0.5);
     }
 }
