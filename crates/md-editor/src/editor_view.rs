@@ -214,6 +214,7 @@ pub struct EditorBuffer {
     pub find_error: Option<String>,
     pub find_matches: Vec<Range<usize>>,
     pub active_match: Option<usize>,
+    find_version: u64,
     pub external_change_pending: bool,
     pub last_saved_at: Option<Instant>,
     pub highlight: Option<HighlightResult>,
@@ -253,6 +254,7 @@ impl EditorBuffer {
             find_error: None,
             find_matches: Vec::new(),
             active_match: None,
+            find_version: 0,
             external_change_pending: false,
             last_saved_at: None,
             highlight: None,
@@ -1166,6 +1168,18 @@ impl EditorBuffer {
         }
     }
 
+    pub fn set_line_ending(&mut self, ending:md_core::LineEnding) {
+        if self.read_only {return;}
+        self.doc.set_line_ending(ending);
+        self.refresh_find_if_stale();
+    }
+
+    fn refresh_find_if_stale(&mut self) {
+        if self.find_version != self.doc.version() {
+            self.refresh_find_if_active();
+        }
+    }
+
     pub fn set_find_query(&mut self, query: String) {
         self.find_query = query;
         self.recompute_find_matches();
@@ -1184,6 +1198,7 @@ impl EditorBuffer {
     }
 
     pub fn find_next(&mut self) {
+        self.refresh_find_if_stale();
         if self.find_matches.is_empty() {
             return;
         }
@@ -1196,6 +1211,7 @@ impl EditorBuffer {
     }
 
     pub fn find_prev(&mut self) {
+        self.refresh_find_if_stale();
         if self.find_matches.is_empty() {
             return;
         }
@@ -1220,6 +1236,7 @@ impl EditorBuffer {
     }
 
     pub fn replace_current(&mut self) -> bool {
+        self.refresh_find_if_stale();
         if self.read_only {
             return false;
         }
@@ -1246,6 +1263,7 @@ impl EditorBuffer {
     }
 
     pub fn replace_all(&mut self) -> usize {
+        self.refresh_find_if_stale();
         if self.read_only || self.find_matches.is_empty() {
             return 0;
         }
@@ -1281,6 +1299,7 @@ impl EditorBuffer {
     }
 
     fn recompute_find_matches(&mut self) {
+        self.find_version=self.doc.version();
         self.find_matches.clear();
         self.find_error = None;
         if self.find_query.is_empty() {
@@ -1295,7 +1314,7 @@ impl EditorBuffer {
             {
                 Ok(re) => {
                     for m in re.find_iter(&text) {
-                        if m.start() < m.end() {
+                        if m.start() < m.end() && !inside_crlf(self.doc.rope(),m.start()) && !inside_crlf(self.doc.rope(),m.end()) {
                             self.find_matches.push(m.start()..m.end());
                             if self.find_matches.len() >= 10_000 {
                                 break;
@@ -3979,6 +3998,22 @@ mod tests {
         assert!(buf.max_scroll_y() >= 140.0);
         buf.scroll_by(100.0);
         assert_eq!(buf.scroll_y, 100.0);
+    }
+
+    #[test]
+    fn replacement_refreshes_offsets_after_separator_conversion() {
+        for via_editor in [false,true] {
+            let mut b=EditorBuffer::new(1,Document::from_str_preserving("A\nBC"));
+            b.set_find_query("B".into());
+            b.replace_query="X".into();
+            if via_editor {b.set_line_ending(md_core::LineEnding::CrLf);}
+            else {b.doc.set_line_ending(md_core::LineEnding::CrLf);}
+            assert!(b.replace_current());
+            assert_eq!(b.doc.rope().to_string(),"A\r\nXC");
+            b.toggle_regex();
+            b.set_find_query(r"\n".into());
+            assert_eq!(b.replace_all(),0);
+        }
     }
 
     #[test]

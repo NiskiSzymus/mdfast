@@ -1303,7 +1303,8 @@ impl WorkspaceView {
                         LineEnding::Lf => LineEnding::CrLf,
                         LineEnding::CrLf => LineEnding::Lf,
                     };
-                    tab.doc.set_line_ending(next);
+                    tab.set_line_ending(next);
+                    self.request_active_highlight();
                     self.status_message = Some(format!("Line ending set to {}", next.label()));
                 }
             }
