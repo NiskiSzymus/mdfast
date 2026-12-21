@@ -1,6 +1,7 @@
 param(
     [string]$ExePath = "",
-    [switch]$Uninstall
+    [switch]$Uninstall,
+    [switch]$ResolveOnly
 )
 
 $ErrorActionPreference = "Stop"
@@ -19,11 +20,18 @@ if ($Uninstall) {
 }
 
 if ([string]::IsNullOrWhiteSpace($ExePath)) {
-    $ExePath = (Resolve-Path "$PSScriptRoot\..\..\target\release\mdfast.exe").Path
+    $ExePath = Join-Path $PSScriptRoot "mdfast.exe"
+    if (-not (Test-Path -LiteralPath $ExePath -PathType Leaf)) {
+        $ExePath = Join-Path $PSScriptRoot "..\..\target\release\mdfast.exe"
+    }
 }
 
-if (-not (Test-Path $ExePath)) {
+if (-not (Test-Path -LiteralPath $ExePath -PathType Leaf)) {
     throw "Binary not found at: $ExePath. Run 'cargo build --release -p md-app' first."
+}
+$ExePath = (Resolve-Path -LiteralPath $ExePath).Path
+if ($ResolveOnly) {
+    return $ExePath
 }
 
 New-Item -Path "$classes\mdfast.Markdown\DefaultIcon" -Force | Out-Null

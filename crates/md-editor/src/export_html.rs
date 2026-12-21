@@ -1,6 +1,6 @@
 use crate::code_highlight::{CodeTokenKind, highlight_code_line};
 use crate::escape_xml as escape_html;
-use crate::image_cache::parse_line_images;
+use crate::image_cache::{parse_line_images,split_inline_segments,InlineSegment,ParsedImage};
 use crate::latex::render_math_svg;
 use crate::live_preview::{
     BlockGroupKind, LineKind, LiveBlockIndex, LiveStyleRole, classify_line, extract_link_url,
@@ -73,10 +73,12 @@ pub fn export_markdown_to_html(title: &str, rope: &crop::Rope, is_dark: bool) ->
                 body.push_str(&format!("<li>{inner}</li>\n"));
                 line_idx += 1;
             }
-            LineKind::OrderedList { content_start, .. } => {
+            LineKind::OrderedList { content_start, number, .. } => {
                 if list_mode != ListMode::Ordered {
                     close_list(&mut body, &mut list_mode);
-                    body.push_str("<ol>\n");
+                    let start=number.trim_end_matches(['.',')']).parse::<u32>().unwrap_or(1);
+                    if start==1 { body.push_str("<ol>\n"); }
+                    else {body.push_str(&format!("<ol start=\"{start}\">\n"));}
                     list_mode = ListMode::Ordered;
                 }
                 let inner = render_inline_html(&buf, content_start);
@@ -302,20 +304,7 @@ fn render_image_line_html(raw: &str) -> Option<String> {
     }
     let rendered: Vec<String> = imgs
         .into_iter()
-        .filter_map(|img| {
-            if !is_safe_url(&img.url) {
-                return None;
-            }
-            let tag = format!(
-                "<img src=\"{}\" alt=\"{}\"/>",
-                escape_html(&img.url),
-                escape_html(&img.alt)
-            );
-            Some(match img.link.filter(|l| is_safe_url(l)) {
-                Some(href) => format!("<a href=\"{}\">{tag}</a>", escape_html(&href)),
-                None => tag,
-            })
-        })
+        .filter_map(render_image)
         .collect();
     if rendered.is_empty() {
         None
@@ -324,7 +313,26 @@ fn render_image_line_html(raw: &str) -> Option<String> {
     }
 }
 
-fn render_inline_html(raw: &str, content_start: usize) -> String {
+fn render_image(img:ParsedImage) -> Option<String> {
+    if !is_safe_url(&img.url) {return None;}
+    let tag=format!("<img src=\"{}\" alt=\"{}\"/>",escape_html(&img.url),escape_html(&img.alt));
+    Some(match img.link.filter(|l| is_safe_url(l)) {
+        Some(href) => format!("<a href=\"{}\">{tag}</a>",escape_html(&href)),
+        None=>tag,
+    })
+}
+
+fn render_inline_html(raw:&str,content_start:usize) -> String {
+    if let Some(segments)=split_inline_segments(&raw[content_start..]) {
+        return segments.into_iter().map(|seg|match seg {
+            InlineSegment::Text(text)=>render_text(&text,0),
+            InlineSegment::Image(img)=>render_image(img).unwrap_or_default(),
+        }).collect();
+    }
+    render_text(raw,content_start)
+}
+
+fn render_text(raw: &str, content_start: usize) -> String {
     let map = project_inline_line(raw, content_start);
     let text = &map.display_text;
     if map.spans.is_empty() {
@@ -419,6 +427,16 @@ let unclosed = 1;
         assert!(html.contains("<svg"));
         assert!(html.contains("<span class=\"tok-kw\">let</span>"));
         assert!(html.contains("</code></pre>"));
+    }
+
+    #[test]
+    fn inline_images_and_list_starts_match_preview() {
+        let md="text ![cat](img.png) **end**\n\n3. first\n4. next\n\n12) last\n";
+        let html=export_markdown_to_html("Title",&crop::Rope::from(md),false);
+        assert!(html.contains("<p>text <img src=\"img.png\" alt=\"cat\"/> <strong>end</strong></p>"));
+        assert!(html.contains("<ol start=\"3\">\n<li>first</li>\n<li>next</li>"));
+        assert!(html.contains("<ol start=\"12\">"));
+        assert!(!render_inline_html("text ![bad](javascript:bad) end",0).contains("<img"));
     }
 
     #[test]

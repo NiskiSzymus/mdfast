@@ -5,12 +5,10 @@ on:
     branches: [main]
     paths-ignore:
       - "**.md"
-      - "packaging/**"
   pull_request:
     branches: [main]
     paths-ignore:
       - "**.md"
-      - "packaging/**"
 
 permissions:
   contents: read
@@ -52,6 +50,10 @@ jobs:
 
       - name: Run workspace tests
         run: cargo test --workspace --locked
+
+      - name: Check portable Windows executable lookup
+        if: matrix.os == 'windows-latest'
+        run: ./packaging/windows/test-zip-association.ps1
 
       - name: Run clippy
         if: matrix.os == 'ubuntu-latest'

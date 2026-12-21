@@ -77,6 +77,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Compress-Archive -Path "target\release\mdfast.exe", "packaging\windows\register-md-association.ps1" -DestinationPath "dist\mdfast-$env:TAG-windows-x64.zip" -Force
 
+          ./packaging/windows/test-zip-association.ps1 -Archive "dist\mdfast-$env:TAG-windows-x64.zip"
           $isccCmd = Get-Command iscc -ErrorAction SilentlyContinue
           $iscc = if ($isccCmd) { $isccCmd.Source } else { $null }
           if (-not $iscc -and (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
