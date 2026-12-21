@@ -10,7 +10,7 @@ pub mod svg_render;
 pub mod theme;
 
 pub use code_highlight::{CodeSpan, CodeTokenKind, highlight_code_line};
-pub use editor_view::{EditorBuffer, EditorCanvas, OutlineEntry};
+pub use editor_view::{EditorBuffer, EditorCanvas, OutlineEntry, SelectionDrag};
 pub use export_html::export_markdown_to_html;
 pub use highlight::{HighlightResult, HighlightWorker, LineSpan, TokenKind};
 pub use image_cache::{
