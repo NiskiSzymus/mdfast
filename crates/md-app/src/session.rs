@@ -197,6 +197,55 @@ impl PendingBackup {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    #[test]
+    fn locked_windows_manifest_keeps_the_last_recoverable_draft() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "mdfast-lock-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let manifest = dir.join("session.json");
+        let state = SessionState {
+            tabs: vec![SessionTab {
+                path: None,
+                backup_file: None,
+                disk_fingerprint: None,
+                dirty: true,
+                line_ending: "CRLF".into(),
+                encoding: "UTF-8".into(),
+                has_bom: false,
+                scroll_y: 0.0,
+            }],
+            ..SessionState::default()
+        };
+        let save = |text: &str| {
+            PendingBackup::new(state.clone(), vec![(0, md_core::Rope::from(text))])
+                .commit(&dir, md_core::write_atomic)
+        };
+        save("before").unwrap();
+        let json = fs::read(&manifest).unwrap();
+        let original: SessionState = serde_json::from_slice(&json).unwrap();
+        let draft = original.tabs[0].backup_file.as_ref().unwrap();
+        // Allow reads but deny the replacement rename, as in the original audit.
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&manifest)
+            .unwrap();
+        assert!(save("after").is_err());
+        drop(lock);
+        assert_eq!(fs::read(&manifest).unwrap(), json);
+        assert_eq!(fs::read(draft).unwrap(), b"before");
+        save("after").unwrap();
+        assert!(!draft.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn failed_writes_preserve_previous_manifest_and_draft_until_retry() {
         let dir = std::env::temp_dir().join(format!(
