@@ -58,6 +58,12 @@ impl EditKind {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Format {
+    pub eol: crate::LineEnding,
+    pub encoding: crate::TextEncoding,
+}
+
 /// Atomic undo/redo unit containing one or more edits plus cursor snapshots.
 #[derive(Debug, Clone)]
 pub struct Transaction {
@@ -66,6 +72,9 @@ pub struct Transaction {
     pub selection_after: Selection,
     timestamp: Instant,
     kind: EditKind,
+    before: u64,
+    after: u64,
+    pub(crate) format: Option<(Format,Format)>,
 }
 
 /// Bounded transactional undo/redo stack with time-based typing coalescing.
@@ -76,6 +85,9 @@ pub struct History {
     max_entries: usize,
     coalesce_window: Duration,
     break_next: bool,
+    current: u64,
+    sequence: u64,
+    saved: Option<u64>,
 }
 
 impl Default for History {
@@ -92,7 +104,31 @@ impl History {
             max_entries: max_entries.max(1),
             coalesce_window,
             break_next: false,
+            current: 0,
+            sequence: 0,
+            saved: Some(0),
         }
+    }
+
+    pub(crate) fn restored(dirty: bool) -> Self {
+        Self { saved: (!dirty).then_some(0), ..Self::default() }
+    }
+
+    pub(crate) fn mark_saved(&mut self) {
+        self.saved = Some(self.current);
+        self.break_coalescing();
+    }
+
+    pub(crate) fn dirty(&self) -> bool {
+        self.saved != Some(self.current)
+    }
+
+    pub(crate) fn record_format(&mut self, before:Format, after:Format, selection:Selection, text_changed:bool) {
+        if !text_changed {
+            self.push_transaction(Vec::new(),selection,selection,Instant::now(),EditKind::Replace);
+        }
+        self.undo_stack.back_mut().unwrap().format=Some((before,after));
+        self.break_coalescing();
     }
 
     /// Forces the next recorded edit to begin a fresh transaction.
@@ -118,8 +154,6 @@ impl History {
         now: Instant,
     ) {
         let kind = EditKind::classify(&edit.deleted, &edit.inserted);
-        self.redo_stack.clear();
-
         let should_coalesce = !self.break_next
             && kind != EditKind::Replace
             && self
@@ -130,27 +164,38 @@ impl History {
         self.break_next = false;
 
         if should_coalesce {
+            self.advance();
             let prev = self.undo_stack.back_mut().expect("checked above");
+            prev.after = self.current;
             prev.edits.push(edit);
             prev.selection_after = selection_after;
             prev.timestamp = now;
         } else {
-            if self.undo_stack.len() >= self.max_entries {
-                self.undo_stack.pop_front();
-            }
-            self.undo_stack.push_back(Transaction {
-                edits: vec![edit],
-                selection_before,
-                selection_after,
-                timestamp: now,
-                kind,
-            });
+            self.push_transaction(vec![edit],selection_before,selection_after,now,kind);
         }
+    }
+
+    fn advance(&mut self) {
+        self.redo_stack.clear();
+        self.sequence += 1;
+        self.current = self.sequence;
+    }
+
+    fn push_transaction(&mut self, edits:Vec<TextEdit>, selection_before:Selection, selection_after:Selection, timestamp:Instant, kind:EditKind) {
+        let before = self.current;
+        self.advance();
+        if self.undo_stack.len() >= self.max_entries {
+            self.undo_stack.pop_front();
+        }
+        self.undo_stack.push_back(Transaction {
+            edits,selection_before,selection_after,timestamp,kind,before,after:self.current,format:None
+        });
     }
 
     pub fn pop_undo(&mut self) -> Option<Transaction> {
         self.break_next = true;
         let tx = self.undo_stack.pop_back()?;
+        self.current = tx.before;
         self.redo_stack.push(tx.clone());
         Some(tx)
     }
@@ -158,6 +203,7 @@ impl History {
     pub fn pop_redo(&mut self) -> Option<Transaction> {
         self.break_next = true;
         let tx = self.redo_stack.pop()?;
+        self.current = tx.after;
         self.undo_stack.push_back(tx.clone());
         Some(tx)
     }
