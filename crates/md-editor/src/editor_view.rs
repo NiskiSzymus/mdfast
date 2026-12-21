@@ -225,6 +225,7 @@ pub struct EditorBuffer {
     cached_outline: Vec<OutlineEntry>,
     block_index: LiveBlockIndex,
     block_index_valid: bool,
+    indexed_lines:usize,
     diagrams: Rc<RefCell<DiagramCache>>,
     images: Rc<RefCell<ImageCache>>,
     pub remote_image_policy: RemoteImagePolicy,
@@ -264,6 +265,7 @@ impl EditorBuffer {
             cached_outline: Vec::new(),
             block_index: LiveBlockIndex::default(),
             block_index_valid: false,
+            indexed_lines:0,
             diagrams: Rc::new(RefCell::new(DiagramCache::new())),
             images: Rc::new(RefCell::new(ImageCache::new())),
             remote_image_policy: RemoteImagePolicy::Auto,
@@ -279,7 +281,25 @@ impl EditorBuffer {
     pub fn ensure_block_index(&mut self) -> &LiveBlockIndex {
         let ver = self.doc.version();
         if !self.block_index_valid || self.block_index.version != ver {
-            self.block_index = LiveBlockIndex::build(self.doc.rope(), ver);
+            // Plain edits outside indexed blocks cannot affect other rows.
+            // Rebuild for potential fences, math delimiters, tables, row
+            // count changes and missed revisions (including compound undo).
+            let rope=self.doc.rope();
+            let can_reuse=self.block_index_valid && self.indexed_lines==rope.line_len()
+                && self.doc.change_since(self.block_index.version).is_some_and(|change|{
+                    let row=change.start_point.row;
+                    if change.old_end_point.row!=row || change.new_end_point.row!=row
+                        || self.block_index.group_for_line(row).is_some() {return false;}
+                    let text=read_line_string(rope,row);
+                    let trimmed=text.trim_start();
+                    !text.contains('|') && !trimmed.starts_with(['~','`','$'])
+                });
+            if can_reuse {
+                self.block_index.version=ver;
+            } else {
+                self.block_index = LiveBlockIndex::build(rope, ver);
+                self.indexed_lines=rope.line_len();
+            }
             self.block_index_valid = true;
         }
         &self.block_index
@@ -4024,6 +4044,21 @@ mod tests {
         assert_eq!(b.doc.rope().to_string(),"new");
         assert!(!b.doc.is_dirty());
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn cached_index_matches_rebuild_for_prose_and_structural_edits() {
+        let mut b=EditorBuffer::new(1,Document::from_str_preserving("hello\n~~~rust\nbody\n~~~\n|a|b|\n|-|-|\n"));
+        let original=b.ensure_block_index().groups.as_ptr();
+        b.insert_text("plain ");
+        assert_eq!(b.ensure_block_index().groups.as_ptr(),original);
+        for (row,text) in [(0,"$$"),(2,"$$"),(1,"~~~"),(4,"text"),(4,"|wide|cell|"),(6,"~~~"),(7,"more\ntext")] {
+            let from=line_byte_start(b.doc.rope(),row);
+            let len=read_line_string(b.doc.rope(),row).len();
+            b.doc.replace_range(from,from+len,text).unwrap();
+            let fresh=LiveBlockIndex::build(b.doc.rope(),b.doc.version());
+            assert_eq!(b.ensure_block_index().groups,fresh.groups);
+        }
     }
 
     #[test]
