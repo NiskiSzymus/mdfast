@@ -1,7 +1,8 @@
-use std::collections::hash_map::DefaultHasher;
 use std::fs;
-use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -102,57 +103,105 @@ pub fn session_file_path() -> PathBuf {
     config_dir().join("session.json")
 }
 
-pub fn backup_dir() -> PathBuf {
-    config_dir().join("backups")
-}
-
 pub fn load_session() -> Option<SessionState> {
     let raw = fs::read_to_string(session_file_path()).ok()?;
     serde_json::from_str(&raw).ok()
 }
 
-pub fn save_session(state: &SessionState) {
-    let dir = config_dir();
-    let _ = fs::create_dir_all(&dir);
-    if let Ok(json) = serde_json::to_string_pretty(state) {
-        let _ = md_core::write_atomic(&session_file_path(), json.as_bytes());
-    }
+static SESSION_IO_LOCK: Mutex<()> = Mutex::new(());
+static SESSION_GEN: AtomicU64 = AtomicU64::new(0);
+
+pub struct PendingBackup {
+    pub state: SessionState,
+    pub snapshots: Vec<(usize, md_core::Rope)>,
+    generation: u64,
 }
 
-pub fn backup_file_path(tab_id: u64, path: Option<&Path>) -> PathBuf {
-    let mut hasher = DefaultHasher::new();
-    tab_id.hash(&mut hasher);
-    if let Some(p) = path {
-        p.hash(&mut hasher);
+impl PendingBackup {
+    pub fn new(state: SessionState, snapshots: Vec<(usize, md_core::Rope)>) -> Self {
+        Self { state, snapshots, generation: SESSION_GEN.fetch_add(1, Ordering::AcqRel) + 1 }
     }
-    backup_dir().join(format!("draft-{:016x}.bak", hasher.finish()))
-}
 
-pub fn write_backup_at(file: &Path, contents: &str) -> bool {
-    let Some(dir) = file.parent() else {
-        return false;
-    };
-    if fs::create_dir_all(dir).is_err() {
-        return false;
-    }
-    md_core::write_atomic(file, contents.as_bytes()).is_ok()
-}
-
-pub fn clear_old_backups(keep: &[PathBuf]) {
-    let Ok(entries) = fs::read_dir(backup_dir()) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !keep.iter().any(|k| k == &path) {
-            let _ = fs::remove_file(&path);
+    pub fn flush(self) -> Result<(), String> {
+        let _guard = SESSION_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if self.generation < SESSION_GEN.load(Ordering::Acquire) {
+            return Err("Superseded session".into());
         }
+        self.commit(&config_dir(), md_core::write_atomic).map_err(|e|e.to_string())
+    }
+
+    fn commit(mut self, root: &Path,
+        write: impl Fn(&Path, &[u8]) -> Result<(),md_core::CoreError>
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let manifest = root.join("session.json");
+        let previous: Option<SessionState> = match fs::read(&manifest) {
+            Ok(raw) => Some(serde_json::from_slice(&raw)?),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => return Err(err.into()),
+        };
+        fs::create_dir_all(root)?;
+        let dir = root.join("backups");
+        if !self.snapshots.is_empty() { fs::create_dir_all(&dir)?; }
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let mut staged = Vec::new();
+        let result = (|| -> Result<(),Box<dyn std::error::Error>> {
+            for (index, rope) in self.snapshots {
+                let file = dir.join(format!("draft-{stamp}-{}-{}-{index}.bak",std::process::id(),self.generation));
+                write(&file, rope.to_string().as_bytes())?;
+                staged.push(file.clone());
+                self.state.tabs[index].backup_file = Some(file);
+            }
+            write(&manifest, &serde_json::to_vec_pretty(&self.state)?)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            for file in staged { let _ = fs::remove_file(file); }
+            return result;
+        }
+        // Only retire drafts owned by the previous committed session.
+        if let Some(old) = previous {
+            for file in old.tabs.into_iter().filter_map(|tab| tab.backup_file) {
+                if file.parent() == Some(dir.as_path())
+                    && file.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("draft-") && n.ends_with(".bak"))
+                    && !staged.contains(&file) {
+                    let _ = fs::remove_file(file);
+                }
+            }
+        }
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_writes_preserve_previous_manifest_and_draft_until_retry() {
+        let dir=std::env::temp_dir().join(format!("mdfast-recovery-{}-{}",std::process::id(),SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        let snapshot = |text: &str| {
+            let tab=SessionTab { path:None,backup_file:None,dirty:true,line_ending:"LF".into(),encoding:"UTF-8".into(),has_bom:false,scroll_y:0. };
+            PendingBackup::new(SessionState{tabs:vec![tab],..SessionState::default()},vec![(0,md_core::Rope::from(text))])
+        };
+        let manifest=dir.join("session.json");
+        let draft=||serde_json::from_slice::<SessionState>(&fs::read(&manifest).unwrap()).unwrap().tabs[0].backup_file.clone().unwrap();
+        snapshot("saved").commit(&dir,md_core::write_atomic).unwrap();
+        let original=draft();
+        for fail_manifest in [false,true] {
+            let res=snapshot("edited").commit(&dir,|path,data| {
+                if (path == manifest) == fail_manifest { return Err(std::io::Error::other("simulated failure").into()); }
+                md_core::write_atomic(path,data)
+            });
+            assert!(res.is_err());
+            assert_eq!(draft(),original);
+            assert_eq!(fs::read_to_string(&original).unwrap(),"saved");
+            assert_eq!(fs::read_dir(dir.join("backups")).unwrap().count(),1);
+        }
+        snapshot("").commit(&dir,md_core::write_atomic).unwrap();
+        assert!(!original.exists());
+        assert_eq!(fs::read(draft()).unwrap(), b"");
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn session_json_roundtrip_preserves_encoding_and_bom() {

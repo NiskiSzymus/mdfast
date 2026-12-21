@@ -5,8 +5,7 @@ use std::cell::RefCell;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::{
@@ -23,17 +22,12 @@ use md_editor::{
 };
 use md_ipc::{ForwardResult, IpcRequest, IpcServer, default_endpoint_name, try_forward};
 
-use crate::session::{
-    SessionState, SessionTab, backup_file_path, clear_old_backups, load_session, save_session,
-    write_backup_at,
-};
+use crate::session::{PendingBackup,SessionState,SessionTab,load_session};
 use crate::watcher::FileWatcher;
 
 const POLL_ACTIVE_INTERVAL: Duration = Duration::from_millis(16);
 const POLL_IDLE_INTERVAL: Duration = Duration::from_millis(150);
 const BACKUP_INTERVAL: Duration = Duration::from_secs(3);
-static SESSION_IO_LOCK: Mutex<()> = Mutex::new(());
-static SESSION_GEN: AtomicU64 = AtomicU64::new(0);
 const HELP_MARKDOWN: &str = include_str!("help.md");
 const HELP_TITLE: &str = "Help.md";
 const PALETTE_VISIBLE_ROWS: usize = 10;
@@ -233,32 +227,11 @@ fn parse_args() -> StartupArgs {
     }
 }
 
-struct PendingBackup {
-    generation: u64,
-    state: SessionState,
-    snapshots: Vec<(PathBuf, md_core::Rope)>,
-}
+type SessionSignature = Vec<(u64,u64,bool,usize,Option<PathBuf>)>;
+type BackupResult = Result<SessionSignature,String>;
 
-fn flush_pending_backup(mut backup: PendingBackup) {
-    let _guard = SESSION_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if backup.generation < SESSION_GEN.load(Ordering::Acquire) {
-        return;
-    }
-    let mut keep_backups = Vec::with_capacity(backup.snapshots.len());
-    for (file, rope) in backup.snapshots {
-        if write_backup_at(&file, &rope.to_string()) {
-            keep_backups.push(file);
-        } else if let Some(tab) = backup
-            .state
-            .tabs
-            .iter_mut()
-            .find(|t| t.backup_file.as_ref() == Some(&file))
-        {
-            tab.backup_file = None;
-        }
-    }
-    clear_old_backups(&keep_backups);
-    save_session(&backup.state);
+fn needs_recovery(tab: &EditorBuffer) -> bool {
+    !tab.read_only && tab.doc.is_dirty()
 }
 
 struct FolderEntry {
@@ -311,7 +284,8 @@ struct WorkspaceView {
     scrollbar_drag_offset: Option<f32>,
     hovering_scrollbar: bool,
     last_backup_at: Instant,
-    last_session_sig: Vec<(u64, u64, bool, usize)>,
+    last_session_sig: SessionSignature,
+    pending_write: Option<mpsc::Receiver<BackupResult>>,
     image_cache: Rc<RefCell<ImageCache>>,
     remote_image_policy: RemoteImagePolicy,
     remote_image_policy_ready: bool,
@@ -392,6 +366,7 @@ impl WorkspaceView {
             hovering_scrollbar: false,
             last_backup_at: Instant::now(),
             last_session_sig: Vec::new(),
+            pending_write: None,
             image_cache: Rc::new(RefCell::new(ImageCache::new())),
             remote_image_policy: RemoteImagePolicy::ClickToLoad,
             remote_image_policy_ready: exit_after_frame1,
@@ -433,7 +408,7 @@ impl WorkspaceView {
             let mut next_delay = POLL_ACTIVE_INTERVAL;
             loop {
                 cx.background_executor().timer(next_delay).await;
-                let mut async_backup: Option<PendingBackup> = None;
+                let mut async_backup = None;
                 let mut stay_active = false;
                 let keep_going = cx.update(|cx| {
                     this.update(cx, |view, cx| {
@@ -513,7 +488,17 @@ impl WorkspaceView {
                             changed = true;
                         }
 
-                        if view.persist_session && view.last_backup_at.elapsed() >= BACKUP_INTERVAL {
+                        if let Some(rx) = &view.pending_write {
+                            match rx.try_recv() {
+                                Err(mpsc::TryRecvError::Empty) => (),
+                                result => {
+                                    view.pending_write = None;
+                                    view.finish_backup(result.unwrap_or_else(|_| Err("Session writer stopped".into())));
+                                    changed = true;
+                                }
+                            }
+                        }
+                        if view.persist_session && !view.pending_session_restore && view.pending_write.is_none() && view.last_backup_at.elapsed() >= BACKUP_INTERVAL {
                             view.last_backup_at = Instant::now();
                             async_backup = view.take_pending_backup_if_changed();
                         }
@@ -533,10 +518,10 @@ impl WorkspaceView {
                 if !keep_going {
                     break;
                 }
-                if let Some(backup) = async_backup {
+                if let Some((backup,sig,tx)) = async_backup {
                     cx.background_executor()
                         .spawn(async move {
-                            flush_pending_backup(backup);
+                            let _ = tx.send(backup.flush().map(|_|sig));
                         })
                         .detach();
                 }
@@ -879,21 +864,22 @@ impl WorkspaceView {
         restored_any
     }
 
-    fn session_signature(&self) -> Vec<(u64, u64, bool, usize)> {
+    fn session_signature(&self) -> SessionSignature {
         self.tabs
             .iter()
-            .map(|t| (t.id, t.doc.version(), t.doc.is_dirty(), self.active_tab))
+            .map(|t| (t.id, t.doc.version(), t.doc.is_dirty(), self.active_tab, t.doc.path().map(Path::to_owned)))
             .collect()
     }
 
-    fn take_pending_backup_if_changed(&mut self) -> Option<PendingBackup> {
+    fn take_pending_backup_if_changed(&mut self) -> Option<(PendingBackup,SessionSignature,mpsc::Sender<BackupResult>)> {
         let sig = self.session_signature();
         if sig == self.last_session_sig {
             return None;
         }
         let backup = self.build_pending_backup();
-        self.last_session_sig = sig;
-        Some(backup)
+        let (tx,rx) = mpsc::channel();
+        self.pending_write=Some(rx);
+        Some((backup,sig,tx))
     }
 
     fn build_pending_backup(&self) -> PendingBackup {
@@ -907,16 +893,12 @@ impl WorkspaceView {
             if idx == self.active_tab {
                 saved_active_tab = saved_tabs.len();
             }
-            let backup_file = if tab.doc.is_dirty() && tab.doc.byte_len() > 0 {
-                let file = backup_file_path(tab.id, tab.doc.path());
-                snapshots.push((file.clone(), tab.doc.snapshot()));
-                Some(file)
-            } else {
-                None
-            };
+            if needs_recovery(tab) {
+                snapshots.push((saved_tabs.len(), tab.doc.snapshot()));
+            }
             saved_tabs.push(SessionTab {
                 path: tab.doc.path().map(Path::to_path_buf),
-                backup_file,
+                backup_file: None,
                 dirty: tab.doc.is_dirty(),
                 line_ending: tab.doc.line_ending().label().to_owned(),
                 encoding: tab.doc.encoding().label().to_owned(),
@@ -924,9 +906,7 @@ impl WorkspaceView {
                 scroll_y: tab.scroll_y,
             });
         }
-        PendingBackup {
-            generation: SESSION_GEN.fetch_add(1, Ordering::AcqRel) + 1,
-            state: SessionState {
+        PendingBackup::new(SessionState {
                 active_tab: saved_active_tab,
                 tabs: saved_tabs,
                 remote_images_auto: self.remote_image_policy.is_auto(),
@@ -940,14 +920,29 @@ impl WorkspaceView {
                 }
                 .to_owned(),
                 recent_files: self.recent_files.clone(),
-            },
-            snapshots,
+            }, snapshots)
+    }
+
+    fn finish_backup(&mut self,result:BackupResult) -> bool {
+        match result {
+            Ok(sig) => { self.last_session_sig=sig; true }
+            Err(err) => {
+                self.last_session_sig.clear();
+                self.status_message=Some(format!("Session save failed: {err}. Retry or use Save As."));
+                false
+            }
         }
     }
 
-    fn persist_session_state(&mut self) {
-        flush_pending_backup(self.build_pending_backup());
-        self.last_session_sig = self.session_signature();
+    fn persist_session_state(&mut self) -> bool {
+        if self.pending_session_restore {return false;}
+        self.pending_write=None;
+        let result=self.build_pending_backup().flush().map(|_|self.session_signature());
+        self.finish_backup(result)
+    }
+
+    fn can_exit(&mut self) -> bool {
+        !self.persist_session || self.persist_session_state() || !self.tabs.iter().any(needs_recovery)
     }
 
     fn request_active_highlight(&mut self) {
@@ -973,7 +968,7 @@ impl WorkspaceView {
         if idx >= self.tabs.len() {
             return;
         }
-        if self.tabs[idx].doc.is_dirty() && self.tabs[idx].doc.byte_len() > 0 {
+        if needs_recovery(&self.tabs[idx]) {
             self.active_tab = idx;
             self.pending_close_tab = Some(self.tabs[idx].id);
             return;
@@ -1313,10 +1308,7 @@ impl WorkspaceView {
                 }
             }
             PaletteCommand::Quit => {
-                if self.persist_session {
-                    self.persist_session_state();
-                }
-                cx.quit();
+                if self.can_exit() {cx.quit();}
             }
         }
         cx.notify();
@@ -3048,10 +3040,7 @@ impl Render for WorkspaceView {
                 }
             }))
             .on_action(cx.listener(|view, _: &Quit, _, cx| {
-                if view.persist_session {
-                    view.persist_session_state();
-                }
-                cx.quit();
+                if view.can_exit() {cx.quit();} else {cx.notify();}
             }))
             .on_key_down(cx.listener(Self::handle_key_down))
             .on_drop(cx.listener(|view, paths: &ExternalPaths, _, cx| {
@@ -3471,12 +3460,11 @@ fn main() {
             // Persist session and unsaved scratch backups immediately when closing via OS button.
             let view_for_close = view.clone();
             window.on_window_should_close(cx, move |_window, cx| {
-                view_for_close.update(cx, |v, _| {
-                    if v.persist_session {
-                        v.persist_session_state();
-                    }
-                });
-                true
+                view_for_close.update(cx, |v, cx| {
+                    let close = v.can_exit();
+                    if !close {cx.notify();}
+                    close
+                })
             });
             view
         })
@@ -3530,4 +3518,14 @@ mod line_edit_tests {
             assert!(super::paths_match(Path::new(r"C:\Notes.md"), Path::new(r"c:\notes.md")));
         }
     }
+}
+
+#[test]
+fn cleared_file_needs_both_close_confirmation_and_recovery() {
+    let mut tab = EditorBuffer::new(1, Document::from_bytes(b"old",Some("a.md".into())));
+    assert!(!needs_recovery(&tab));
+    tab.select_all();
+    tab.backspace();
+    assert_eq!(tab.doc.byte_len(),0);
+    assert!(needs_recovery(&tab));
 }

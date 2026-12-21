@@ -268,7 +268,7 @@ fn restores_backup_metadata_without_fake_undo_step() {
     assert!(doc.has_bom());
     assert_eq!(doc.encoding(), TextEncoding::Utf8);
     assert_eq!(doc.line_ending(), LineEnding::CrLf);
-    assert_eq!(doc.rope().to_string(), "pierwsza\r\ndruga\r\n");
+    assert_eq!(doc.rope().to_string(), "pierwsza\ndruga\n");
     assert!(!doc.can_undo());
 
     // Saving preserves the UTF-8 BOM.
@@ -280,4 +280,13 @@ fn restores_backup_metadata_without_fake_undo_step() {
     let saved = fs::read(&target).unwrap();
     assert!(saved.starts_with(&[0xEF, 0xBB, 0xBF]));
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn restored_mixed_separators_and_leading_text_survive_new_edits() {
+    let source = "\u{feff}A\r\nB\nC";
+    let mut doc = Document::from_backup_bytes(source.as_bytes(),None,TextEncoding::Utf8,false,LineEnding::CrLf,true);
+    assert_eq!(doc.rope().to_string(),source);
+    doc.replace_range(doc.byte_len(),doc.byte_len(),"\n").unwrap();
+    assert_eq!(doc.rope().to_string(),format!("{source}\r\n"));
 }
