@@ -240,6 +240,9 @@ struct FolderEntry {
     is_dir: bool,
 }
 
+#[derive(Clone,Copy)]
+enum PendingAction { Close, Reload(Option<TextEncoding>) }
+
 struct WorkspaceView {
     tabs: Vec<EditorBuffer>,
     active_tab: usize,
@@ -279,7 +282,7 @@ struct WorkspaceView {
     palette_scroll: usize,
     tab_scroll: usize,
     status_message: Option<String>,
-    pending_close_tab: Option<u64>,
+    pending_action: Option<(u64,PendingAction)>,
     dragging_selection: bool,
     scrollbar_drag_offset: Option<f32>,
     hovering_scrollbar: bool,
@@ -360,7 +363,7 @@ impl WorkspaceView {
             palette_scroll: 0,
             tab_scroll: 0,
             status_message: None,
-            pending_close_tab: None,
+            pending_action: None,
             dragging_selection: false,
             scrollbar_drag_offset: None,
             hovering_scrollbar: false,
@@ -964,13 +967,42 @@ impl WorkspaceView {
         }
     }
 
+    fn request_reload(&mut self, encoding:Option<TextEncoding>) {
+        let tab = self.active_tab();
+        if tab.read_only {
+            self.status_message=Some("Read-only tab.".to_owned());
+        } else if tab.doc.path().is_some() && needs_recovery(tab) {
+            self.pending_action=Some((tab.id,PendingAction::Reload(encoding)));
+        } else {
+            self.complete_action(self.active_tab,PendingAction::Reload(encoding),false);
+        }
+    }
+
+    fn complete_action(&mut self,idx:usize,action:PendingAction,discard:bool) {
+        self.pending_action=None;
+        match action {
+            PendingAction::Close => self.force_close_tab_at(idx),
+            PendingAction::Reload(encoding) => {
+                let tab=&mut self.tabs[idx];
+                let result = if discard {tab.discard_and_reload(encoding)}
+                    else if let Some(enc)=encoding {tab.reload_with_encoding(enc)}
+                    else {tab.reload_from_disk()};
+                self.status_message=Some(match result {
+                    Ok(())=>format!("Document encoding: {}",tab.doc.encoding().label()),
+                    Err(err)=>format!("Reload failed: {err}"),
+                });
+                self.request_active_highlight();
+            }
+        }
+    }
+
     fn close_tab_at(&mut self, idx: usize) {
         if idx >= self.tabs.len() {
             return;
         }
         if needs_recovery(&self.tabs[idx]) {
             self.active_tab = idx;
-            self.pending_close_tab = Some(self.tabs[idx].id);
+            self.pending_action = Some((self.tabs[idx].id,PendingAction::Close));
             return;
         }
         self.force_close_tab_at(idx);
@@ -981,8 +1013,8 @@ impl WorkspaceView {
             return;
         }
         let closed_id = self.tabs[idx].id;
-        if self.pending_close_tab == Some(closed_id) {
-            self.pending_close_tab = None;
+        if self.pending_action.is_some_and(|(id,_)|id==closed_id) {
+            self.pending_action = None;
         }
         self.tabs.remove(idx);
         if self.tabs.is_empty() {
@@ -1254,46 +1286,9 @@ impl WorkspaceView {
                     self.persist_session_state();
                 }
             }
-            PaletteCommand::ReopenUtf8 => {
-                if self.active_tab().read_only {
-                    self.status_message = Some("Read-only tab.".to_owned());
-                } else {
-                    let res = self.active_tab_mut().reload_with_encoding(TextEncoding::Utf8);
-                    self.status_message = Some(match res {
-                        Ok(()) => "Reloaded as UTF-8".to_owned(),
-                        Err(e) => format!("Reload failed: {e}"),
-                    });
-                    self.request_active_highlight();
-                }
-            }
-            PaletteCommand::ReopenWin1250 => {
-                if self.active_tab().read_only {
-                    self.status_message = Some("Read-only tab.".to_owned());
-                } else {
-                    let res = self
-                        .active_tab_mut()
-                        .reload_with_encoding(TextEncoding::Windows1250);
-                    self.status_message = Some(match res {
-                        Ok(()) => "Reloaded as Windows-1250".to_owned(),
-                        Err(e) => format!("Reload failed: {e}"),
-                    });
-                    self.request_active_highlight();
-                }
-            }
-            PaletteCommand::ReopenIso88592 => {
-                if self.active_tab().read_only {
-                    self.status_message = Some("Read-only tab.".to_owned());
-                } else {
-                    let res = self
-                        .active_tab_mut()
-                        .reload_with_encoding(TextEncoding::Iso88592);
-                    self.status_message = Some(match res {
-                        Ok(()) => "Reloaded as ISO-8859-2".to_owned(),
-                        Err(e) => format!("Reload failed: {e}"),
-                    });
-                    self.request_active_highlight();
-                }
-            }
+            PaletteCommand::ReopenUtf8 => self.request_reload(Some(TextEncoding::Utf8)),
+            PaletteCommand::ReopenWin1250 => self.request_reload(Some(TextEncoding::Windows1250)),
+            PaletteCommand::ReopenIso88592 => self.request_reload(Some(TextEncoding::Iso88592)),
             PaletteCommand::ToggleLineEnding => {
                 if self.active_tab().read_only {
                     self.status_message = Some("Read-only tab.".to_owned());
@@ -1947,7 +1942,8 @@ impl Render for WorkspaceView {
                     .child("+"),
             );
 
-        let close_confirm_banner = self.pending_close_tab.and_then(|tab_id| {
+        let confirmation_banner = self.pending_action.and_then(|(tab_id,action)| {
+            let verb=match action {PendingAction::Close=>"closing",PendingAction::Reload(_)=>"reloading"};
             let idx = self.tabs.iter().position(|t| t.id == tab_id)?;
             let title = self.tabs[idx].display_title();
             Some(
@@ -1962,7 +1958,7 @@ impl Render for WorkspaceView {
                     .border_b_1()
                     .border_color(theme.match_active_bg)
                     .text_size(px(12.0))
-                    .child(format!("Unsaved changes in {title}. Save before closing?"))
+                    .child(format!("Unsaved changes in {title}. Save before {verb}?"))
                     .child(
                         div()
                             .flex()
@@ -1980,9 +1976,9 @@ impl Render for WorkspaceView {
                                             let has_path = view.active_tab().doc.path().is_some();
                                             view.save_active(cx);
                                             if has_path && !view.active_tab().doc.is_dirty() {
-                                                view.force_close_tab_at(idx);
+                                                view.complete_action(idx,action,false);
                                             } else {
-                                                view.pending_close_tab = None;
+                                                view.pending_action = None;
                                             }
                                             cx.notify();
                                         }),
@@ -1997,7 +1993,8 @@ impl Render for WorkspaceView {
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |view, _, _, cx| {
-                                            view.force_close_tab_at(idx);
+                                            view.active_tab=idx;
+                                            view.complete_action(idx,action,true);
                                             cx.notify();
                                         }),
                                     )
@@ -2011,7 +2008,7 @@ impl Render for WorkspaceView {
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|view, _, _, cx| {
-                                            view.pending_close_tab = None;
+                                            view.pending_action = None;
                                             cx.notify();
                                         }),
                                     )
@@ -2047,12 +2044,7 @@ impl Render for WorkspaceView {
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|view, _, _, cx| {
-                                        let res = view.active_tab_mut().reload_from_disk();
-                                        view.status_message = Some(match res {
-                                            Ok(()) => "Reloaded from disk".to_owned(),
-                                            Err(e) => format!("Reload failed: {e}"),
-                                        });
-                                        view.request_active_highlight();
+                                        view.request_reload(None);
                                         cx.notify();
                                     }),
                                 )
@@ -3057,7 +3049,7 @@ impl Render for WorkspaceView {
                 cx.notify();
             }))
             .child(tab_bar)
-            .when_some(close_confirm_banner, |el, b| el.child(b))
+            .when_some(confirmation_banner, |el, b| el.child(b))
             .when_some(recent_overlay, |el, r| el.child(r))
             .when_some(goto_overlay, |el, g| el.child(g))
             .when_some(palette_overlay, |el, p| el.child(p))
