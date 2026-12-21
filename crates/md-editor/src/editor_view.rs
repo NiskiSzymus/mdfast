@@ -3581,6 +3581,33 @@ mod tests {
     }
 
     #[test]
+    fn joining_crlf_lines_preserves_exact_saved_bytes_across_undo_redo() {
+        let file = std::env::temp_dir().join(format!("mdfast-crlf-{}.md", std::process::id()));
+        for backward in [false, true] {
+            let original = b"\xef\xbb\xbfA\r\nB\r\n";
+            std::fs::write(&file, original).unwrap();
+            let mut b = EditorBuffer::new(1, Document::open(&file).unwrap());
+            b.move_line_end(false);
+            if backward {
+                b.move_right(false);
+                b.backspace();
+            } else {
+                b.delete_forward();
+            }
+            b.save_to(&file).unwrap();
+            assert_eq!(std::fs::read(&file).unwrap(), b"\xef\xbb\xbfAB\r\n");
+            b.undo();
+            assert!(b.doc.is_dirty());
+            b.save_to(&file).unwrap();
+            assert_eq!(std::fs::read(&file).unwrap(), original);
+            b.redo();
+            b.save_to(&file).unwrap();
+            assert_eq!(std::fs::read(&file).unwrap(), b"\xef\xbb\xbfAB\r\n");
+        }
+        std::fs::remove_file(file).unwrap();
+    }
+
+    #[test]
     fn crlf_is_one_cursor_and_deletion_step() {
         for sep in ["\r\n", "\n"] {
             let src = format!("ą{sep}B");
