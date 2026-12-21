@@ -4016,6 +4016,30 @@ mod tests {
     }
 
     #[test]
+    fn double_click_drag_snaps_every_letter_to_the_same_whole_word() {
+        let text = "first żółty center right final";
+        let mut buf = EditorBuffer::new(1, Document::from_str_preserving(text));
+        let pos = point(px(4.), px(4.));
+        set_test_hit(&buf, text.find("center").unwrap() + 2);
+        let drag = buf.begin_selection_drag(pos, false, true).unwrap();
+        let words = [
+            ("first", "first żółty center"),
+            ("żółty", "żółty center"),
+            ("center", "center"),
+            ("right", "center right"),
+            ("final", "center right final"),
+        ];
+        for (word, expected) in words.into_iter().chain(words.into_iter().rev()) {
+            let start = text.find(word).unwrap();
+            for (offset, _) in word.char_indices() {
+                set_test_hit(&buf, start + offset);
+                assert!(buf.extend_selection_drag(drag, pos));
+                assert_eq!(buf.selected_text().as_deref(), Some(expected));
+            }
+        }
+    }
+
+    #[test]
     fn ordinary_drag_and_shift_extension_keep_character_precision() {
         let mut buf = EditorBuffer::new(1, Document::from_str_preserving("hello world"));
         let pos = point(px(4.), px(4.));
