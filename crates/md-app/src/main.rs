@@ -230,6 +230,21 @@ fn parse_args() -> StartupArgs {
 type SessionSignature = Vec<(u64,u64,bool,usize,Option<PathBuf>)>;
 type BackupResult = Result<SessionSignature,String>;
 
+fn open_tab_for(tabs:&[EditorBuffer], path:&Path)->Option<usize> {
+    tabs.iter().position(|tab|tab.doc.path().is_some_and(|p|paths_match(p,path)))
+}
+
+#[derive(Debug,PartialEq)]
+enum DraftTarget { New, Replace(usize), Detached }
+
+fn draft_target(tabs:&[EditorBuffer], path:Option<&Path>)->DraftTarget {
+    match path.and_then(|p|open_tab_for(tabs,p)) {
+        Some(i) if tabs[i].doc.is_dirty()=>DraftTarget::Detached,
+        Some(i)=>DraftTarget::Replace(i),
+        None=>DraftTarget::New,
+    }
+}
+
 fn needs_recovery(tab: &EditorBuffer) -> bool {
     !tab.read_only && tab.doc.is_dirty()
 }
@@ -683,11 +698,7 @@ impl WorkspaceView {
     }
 
     fn open_help_tab(&mut self) {
-        if let Some(existing) = self
-            .tabs
-            .iter()
-            .position(|t| t.read_only && t.title_override.as_deref() == Some(HELP_TITLE))
-        {
+        if let Some(existing) = self.tabs.iter().position(|t|t.read_only && t.title_override.as_deref()==Some(HELP_TITLE)) {
             self.active_tab = existing;
             self.status_message = None;
             return;
@@ -716,11 +727,7 @@ impl WorkspaceView {
 
     fn open_path(&mut self, path: &Path) {
         let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        if let Some(existing) = self
-            .tabs
-            .iter()
-            .position(|t| t.doc.path().is_some_and(|p| p == canonical))
-        {
+        if let Some(existing) = open_tab_for(&self.tabs,&canonical) {
             self.active_tab = existing;
             self.status_message = None;
             return;
@@ -809,6 +816,7 @@ impl WorkspaceView {
             return false;
         };
         let keep_empty_only = !self.is_single_untouched_empty();
+        let cli_active=self.active_tab;
         let mut restored_any = false;
         for tab in state.tabs {
             if let Some(backup) = tab.backup_file.as_ref().filter(|p| p.exists())
@@ -818,6 +826,11 @@ impl WorkspaceView {
                     .path
                     .as_ref()
                     .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone()));
+                let destination=draft_target(&self.tabs,path.as_deref());
+                let path=if destination==DraftTarget::Detached {
+                    self.status_message=Some("Conflicting draft restored as an untitled copy.".into());
+                    None
+                } else { path };
                 let restored_encoding = match tab.encoding.as_str() {
                     "Windows-1250" => TextEncoding::Windows1250,
                     "ISO-8859-2" => TextEncoding::Iso88592,
@@ -845,7 +858,9 @@ impl WorkspaceView {
                 let mut buf = self.make_buffer(doc);
                 buf.external_change_pending=buf.doc.disk_changed();
                 buf.scroll_y = tab.scroll_y;
-                if !keep_empty_only && self.is_single_untouched_empty() && !restored_any {
+                if let DraftTarget::Replace(index)=destination {
+                    self.tabs[index]=buf;
+                } else if !keep_empty_only && self.is_single_untouched_empty() && !restored_any {
                     self.tabs[0] = buf;
                 } else {
                     self.tabs.push(buf);
@@ -853,14 +868,14 @@ impl WorkspaceView {
                 restored_any = true;
             } else if let Some(path) = tab.path.as_ref().filter(|p| p.exists()) {
                 let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.clone());
-                if !self.tabs.iter().any(|t| t.doc.path() == Some(canonical.as_path())) {
+                if open_tab_for(&self.tabs,&canonical).is_none() {
                     self.open_path(&canonical);
                     self.active_tab_mut().scroll_y = tab.scroll_y;
                     restored_any = true;
                 }
             }
         }
-        if !keep_empty_only && restored_any && state.active_tab < self.tabs.len() {
+        if keep_empty_only { self.active_tab=cli_active; } else if restored_any && state.active_tab < self.tabs.len() {
             self.active_tab = state.active_tab;
         }
         restored_any
@@ -3536,4 +3551,15 @@ fn cleared_file_needs_both_close_confirmation_and_recovery() {
     tab.backspace();
     assert_eq!(tab.doc.byte_len(),0);
     assert!(needs_recovery(&tab));
+}
+
+#[test]
+fn cli_file_and_recovered_draft_share_one_writable_path() {
+    let path=Path::new("notes.md");
+    let mut tabs=vec![EditorBuffer::new(1,Document::from_bytes(b"disk",Some(path.into())))];
+    assert_eq!(draft_target(&tabs,Some(path)),DraftTarget::Replace(0));
+    tabs[0].insert_text("local");
+    assert_eq!(draft_target(&tabs,Some(path)),DraftTarget::Detached);
+    assert_eq!(draft_target(&tabs,None),DraftTarget::New);
+    assert_eq!(draft_target(&tabs,Some(Path::new("other.md"))),DraftTarget::New);
 }
