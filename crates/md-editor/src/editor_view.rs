@@ -39,6 +39,15 @@ const GUTTER_PADDING_X: f32 = 12.0;
 const DEFAULT_FONT_SIZE: f32 = 14.0;
 const DEFAULT_LINE_HEIGHT: f32 = 22.0;
 
+/// A pointer gesture keeps its original anchor even when the pointer reverses direction.
+#[derive(Clone, Copy)]
+pub struct SelectionDrag {
+    doc_id: u64,
+    version: u64,
+    origin: Selection,
+    by_word: bool,
+}
+
 /// Cached geometry of a single painted visual row for accurate mouse hit-testing.
 struct PaintedRow {
     y: Pixels,
@@ -1067,6 +1076,61 @@ impl EditorBuffer {
         if let Some(offset) = self.hit_test_offset(pos) {
             self.select_word_at(offset);
         }
+    }
+
+    pub fn begin_selection_drag(
+        &mut self,
+        pos: Point<Pixels>,
+        extend: bool,
+        double_click: bool,
+    ) -> Option<SelectionDrag> {
+        let by_word = double_click && !extend;
+        if by_word {
+            self.select_word_at(self.hit_test_offset(pos)?);
+        } else if self.handle_click(pos, extend) {
+            return None;
+        }
+        Some(SelectionDrag {
+            doc_id: self.id,
+            version: self.doc.version(),
+            origin: self.doc.selection(),
+            by_word,
+        })
+    }
+
+    /// Returns false if the tab or document changed under the gesture.
+    pub fn extend_selection_drag(&mut self, drag: SelectionDrag, pos: Point<Pixels>) -> bool {
+        if self.id != drag.doc_id || self.doc.version() != drag.version {
+            return false;
+        }
+        let Some(offset) = self.hit_test_offset(pos) else {
+            return true;
+        };
+        let selection = if drag.by_word {
+            let target = word_range_at(self.doc.rope(), offset);
+            if target.start < drag.origin.anchor {
+                Selection {
+                    anchor: drag.origin.head,
+                    head: target.start,
+                }
+            } else {
+                Selection {
+                    anchor: drag.origin.anchor,
+                    head: target.end.max(drag.origin.head),
+                }
+            }
+        } else {
+            Selection {
+                anchor: drag.origin.anchor,
+                head: offset.min(self.doc.byte_len()),
+            }
+        };
+        if self.doc.set_selection(selection).is_err() {
+            return false;
+        }
+        self.live_line_unselected = false;
+        self.ensure_caret_visible();
+        true
     }
 
     pub fn select_word_at(&mut self, offset: usize) {
@@ -3902,6 +3966,108 @@ mod tests {
         assert!((buf.scroll_y - 700.0).abs() < 1.0);
         buf.toggle_line_numbers();
         assert!((buf.scroll_y - 700.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn double_click_drag_keeps_the_original_word_when_reversing_and_crossing_lines() {
+        let text = "zażółć foo_bar, baz!\r\n\r\nostatnie słowo";
+        for mode in [ViewMode::Raw, ViewMode::Live] {
+            let mut buf = EditorBuffer::new(1, Document::from_str_preserving(text));
+            buf.view_mode = mode;
+            buf.read_only = true;
+            let pos = point(px(4.), px(4.));
+            let start = text.find('_').unwrap();
+            set_test_hit(&buf, start);
+            let drag = buf.begin_selection_drag(pos, false, true).unwrap();
+            assert_eq!(buf.selected_text().as_deref(), Some("foo_bar"));
+            for (offset, expected) in [
+                (text.find("baz").unwrap() + 1, "foo_bar, baz"),
+                (text.len(), "foo_bar, baz!\r\n\r\nostatnie słowo"),
+                (text.find("\r\n").unwrap() + 2, "foo_bar, baz!\r\n"),
+                (text.find('ó').unwrap(), "zażółć foo_bar"),
+                (start, "foo_bar"),
+                (text.find(',').unwrap(), "foo_bar,"),
+            ] {
+                set_test_hit(&buf, offset);
+                assert!(buf.extend_selection_drag(drag, pos));
+                assert_eq!(buf.selected_text().as_deref(), Some(expected));
+                assert_eq!(
+                    buf.doc.selection().head < buf.doc.selection().anchor,
+                    offset < start
+                );
+            }
+            assert!(!buf.doc.is_dirty());
+        }
+    }
+
+    // Use fixed document offsets from the canvas hit-test path without requiring a GPU.
+    fn set_test_hit(buf: &EditorBuffer, offset: usize) {
+        buf.layout.borrow_mut().rows = vec![PaintedRow {
+            y: px(0.),
+            height: px(20.),
+            text_x: px(0.),
+            doc_line_start: 0,
+            seg_byte_start: 0,
+            seg_byte_end: 0,
+            live_map: None,
+            shaped: None,
+            jump_to_offset: Some(offset),
+        }];
+    }
+
+    #[test]
+    fn double_click_drag_snaps_every_letter_to_the_same_whole_word() {
+        let text = "first żółty center right final";
+        let mut buf = EditorBuffer::new(1, Document::from_str_preserving(text));
+        let pos = point(px(4.), px(4.));
+        set_test_hit(&buf, text.find("center").unwrap() + 2);
+        let drag = buf.begin_selection_drag(pos, false, true).unwrap();
+        let words = [
+            ("first", "first żółty center"),
+            ("żółty", "żółty center"),
+            ("center", "center"),
+            ("right", "center right"),
+            ("final", "center right final"),
+        ];
+        for (word, expected) in words.into_iter().chain(words.into_iter().rev()) {
+            let start = text.find(word).unwrap();
+            for (offset, _) in word.char_indices() {
+                set_test_hit(&buf, start + offset);
+                assert!(buf.extend_selection_drag(drag, pos));
+                assert_eq!(buf.selected_text().as_deref(), Some(expected));
+            }
+        }
+    }
+
+    #[test]
+    fn ordinary_drag_and_shift_extension_keep_character_precision() {
+        let mut buf = EditorBuffer::new(1, Document::from_str_preserving("hello world"));
+        let pos = point(px(4.), px(4.));
+        set_test_hit(&buf, 1);
+        let drag = buf.begin_selection_drag(pos, false, false).unwrap();
+        set_test_hit(&buf, 3);
+        assert!(buf.extend_selection_drag(drag, pos));
+        assert_eq!(buf.selected_text().as_deref(), Some("el"));
+        let shift = buf.begin_selection_drag(pos, true, true).unwrap();
+        set_test_hit(&buf, 8);
+        assert!(buf.extend_selection_drag(shift, pos));
+        assert_eq!(buf.selected_text().as_deref(), Some("ello wo"));
+    }
+
+    #[test]
+    fn stale_word_drag_cannot_change_another_tab_or_edited_text() {
+        let mut buf = EditorBuffer::new(1, Document::from_str_preserving("hello world"));
+        let mut other = EditorBuffer::new(2, Document::from_str_preserving("other tab"));
+        let pos = point(px(4.), px(4.));
+        set_test_hit(&buf, 1);
+        let drag = buf.begin_selection_drag(pos, false, true).unwrap();
+        set_test_hit(&other, 8);
+        assert!(!other.extend_selection_drag(drag, pos));
+        assert!(other.doc.selection().is_collapsed());
+        buf.insert_text("new");
+        let caret = buf.doc.selection();
+        assert!(!buf.extend_selection_drag(drag, pos));
+        assert_eq!(buf.doc.selection(), caret);
     }
 
     #[test]

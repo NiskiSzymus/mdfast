@@ -18,7 +18,7 @@ use gpui_kit::{
 use md_core::{Document, LineEnding, TextEncoding};
 use md_editor::{
     DiagramCache, EditorBuffer, EditorCanvas, EditorTheme, HighlightWorker, ImageCache,
-    RemoteImagePolicy, ViewMode, export_markdown_to_html,
+    RemoteImagePolicy, SelectionDrag, ViewMode, export_markdown_to_html,
 };
 use md_ipc::{ForwardResult, IpcRequest, IpcServer, default_endpoint_name, try_forward};
 
@@ -338,7 +338,7 @@ struct WorkspaceView {
     tab_scroll: usize,
     status_message: Option<String>,
     pending_action: Option<(u64, PendingAction)>,
-    dragging_selection: bool,
+    selection_drag: Option<SelectionDrag>,
     scrollbar_drag_offset: Option<f32>,
     hovering_scrollbar: bool,
     last_backup_at: Instant,
@@ -419,7 +419,7 @@ impl WorkspaceView {
             tab_scroll: 0,
             status_message: None,
             pending_action: None,
-            dragging_selection: false,
+            selection_drag: None,
             scrollbar_drag_offset: None,
             hovering_scrollbar: false,
             last_backup_at: Instant::now(),
@@ -3264,11 +3264,12 @@ impl Render for WorkspaceView {
                                 cx.listener(|view, event: &MouseDownEvent, window, cx| {
                                     window.focus(&view.focus_handle, cx);
                                     view.find_input_focused = false;
+                                    view.selection_drag = None;
+                                    view.scrollbar_drag_offset = None;
                                     if let Some(grab) =
                                         view.active_tab_mut().scrollbar_press(event.position)
                                     {
                                         view.scrollbar_drag_offset = Some(grab);
-                                        view.dragging_selection = false;
                                         view.request_active_highlight();
                                         cx.notify();
                                         return;
@@ -3279,26 +3280,17 @@ impl Render for WorkspaceView {
                                             view.active_tab().link_at_point(event.position)
                                     {
                                         view.open_link(&url, cx);
-                                        view.dragging_selection = false;
                                         cx.notify();
                                         return;
                                     }
-                                    let is_double_click =
-                                        event.click_count == 2 && !event.modifiers.shift;
-                                    let toggled = if is_double_click {
-                                        view.active_tab_mut().select_word_at_point(event.position);
-                                        false
-                                    } else {
-                                        view.active_tab_mut()
-                                            .handle_click(event.position, event.modifiers.shift)
-                                    };
-                                    if toggled || is_double_click {
-                                        view.dragging_selection = false;
-                                        if toggled {
-                                            view.request_active_highlight();
-                                        }
-                                    } else {
-                                        view.dragging_selection = true;
+                                    view.selection_drag =
+                                        view.active_tab_mut().begin_selection_drag(
+                                            event.position,
+                                            event.modifiers.shift,
+                                            event.click_count == 2,
+                                        );
+                                    if view.selection_drag.is_none() {
+                                        view.request_active_highlight();
                                     }
                                     cx.notify();
                                 }),
@@ -3306,29 +3298,37 @@ impl Render for WorkspaceView {
                             .on_mouse_down(
                                 MouseButton::Right,
                                 cx.listener(|view, event: &MouseDownEvent, _, cx| {
+                                    view.selection_drag = None;
                                     if view.active_tab_mut().toggle_checkbox_at(event.position) {
-                                        view.dragging_selection = false;
                                         view.request_active_highlight();
                                         cx.notify();
                                         return;
                                     }
                                     if view.active_tab().view_mode == md_editor::ViewMode::Live {
                                         view.active_tab_mut().clear_active_line();
-                                        view.dragging_selection = false;
                                         cx.notify();
                                     }
                                 }),
                             )
                             .on_mouse_move(cx.listener(|view, event: &MouseMoveEvent, _, cx| {
+                                if !event.dragging() {
+                                    view.selection_drag = None;
+                                    view.scrollbar_drag_offset = None;
+                                }
                                 if let Some(grab) = view.scrollbar_drag_offset {
                                     view.active_tab_mut().scrollbar_drag(event.position, grab);
                                     view.hovering_scrollbar = true;
                                     view.request_active_highlight();
                                     cx.notify();
-                                } else if view.dragging_selection {
-                                    view.active_tab_mut()
-                                        .set_caret_from_point(event.position, true);
-                                    cx.notify();
+                                } else if let Some(drag) = view.selection_drag {
+                                    if view
+                                        .active_tab_mut()
+                                        .extend_selection_drag(drag, event.position)
+                                    {
+                                        cx.notify();
+                                    } else {
+                                        view.selection_drag = None;
+                                    }
                                 } else {
                                     let over = view.active_tab().is_over_scrollbar(event.position);
                                     if over != view.hovering_scrollbar {
@@ -3340,10 +3340,17 @@ impl Render for WorkspaceView {
                             .on_mouse_up(
                                 MouseButton::Left,
                                 cx.listener(|view, _: &MouseUpEvent, _, cx| {
-                                    view.dragging_selection = false;
+                                    view.selection_drag = None;
                                     if view.scrollbar_drag_offset.take().is_some() {
                                         cx.notify();
                                     }
+                                }),
+                            )
+                            .on_mouse_up_out(
+                                MouseButton::Left,
+                                cx.listener(|view, _: &MouseUpEvent, _, _| {
+                                    view.selection_drag = None;
+                                    view.scrollbar_drag_offset = None;
                                 }),
                             )
                             .on_scroll(cx.listener(|view, event: &ScrollEvent, _, cx| {

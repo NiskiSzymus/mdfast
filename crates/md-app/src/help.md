@@ -34,7 +34,7 @@ This built-in tab is read-only. Press `Ctrl+E` to inspect the raw Markdown sourc
 ## Mouse actions
 
 - Middle-click a tab to close it.
-- Double-click a word to select it.
+- Double-click a word to select it. Hold the left mouse button on the second click and drag in either direction to select whole words, even across lines.
 - Right-click in Live Preview to exit active-line syntax reveal.
 - Right-click `[ ]` or `[x]` in editable Live Preview tabs to toggle task checkboxes.
 - `Ctrl+Click` a link to open URLs in your browser or local `.md` files in a new tab.
