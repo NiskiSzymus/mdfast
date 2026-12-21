@@ -3721,13 +3721,17 @@ fn build_raw_text_runs(
     runs
 }
 
+fn inside_crlf(rope: &crop::Rope, i: usize) -> bool {
+    i > 0 && i < rope.byte_len() && rope.byte(i-1) == b'\r' && rope.byte(i) == b'\n'
+}
+
 fn prev_char_boundary(rope: &crop::Rope, offset: usize) -> usize {
     let mut i = offset.min(rope.byte_len());
     if i == 0 {
         return 0;
     }
     i -= 1;
-    while i > 0 && !rope.is_char_boundary(i) {
+    while i > 0 && (!rope.is_char_boundary(i) || inside_crlf(rope, i)) {
         i -= 1;
     }
     i
@@ -3740,7 +3744,7 @@ fn next_char_boundary(rope: &crop::Rope, offset: usize) -> usize {
         return len;
     }
     i += 1;
-    while i < len && !rope.is_char_boundary(i) {
+    while i < len && (!rope.is_char_boundary(i) || inside_crlf(rope, i)) {
         i += 1;
     }
     i
@@ -3812,7 +3816,7 @@ fn prev_word_boundary(rope: &crop::Rope, offset: usize) -> usize {
         return 0;
     }
     let mut win_start = end.saturating_sub(256);
-    while win_start > 0 && !rope.is_char_boundary(win_start) {
+    while win_start > 0 && (!rope.is_char_boundary(win_start) || inside_crlf(rope, win_start)) {
         win_start -= 1;
     }
     let text = rope.byte_slice(win_start..end).to_string();
@@ -3843,7 +3847,7 @@ fn next_word_boundary(rope: &crop::Rope, offset: usize) -> usize {
         return len;
     }
     let mut win_end = (start + 256).min(len);
-    while win_end < len && !rope.is_char_boundary(win_end) {
+    while win_end < len && (!rope.is_char_boundary(win_end) || inside_crlf(rope, win_end)) {
         win_end += 1;
     }
     let text = rope.byte_slice(start..win_end).to_string();
@@ -3888,6 +3892,30 @@ mod tests {
             b.move_vertical(-100, true);
             assert_eq!(b.cursor_line_col().0, 1);
             b.outline_headings();
+        }
+    }
+
+    #[test]
+    fn crlf_is_one_cursor_and_deletion_step() {
+        for sep in ["\r\n", "\n"] {
+            let src = format!("ą{sep}B");
+            let mut b = EditorBuffer::new(1, Document::from_str_preserving(&src));
+            b.move_line_end(false);
+            b.move_right(true);
+            assert_eq!(b.selected_text().as_deref(),Some(sep));
+            b.move_left(false);
+            b.delete_forward();
+            assert_eq!(b.doc.rope().to_string(), "ąB");
+            b.undo();
+            assert_eq!(b.doc.rope().to_string(),src);
+            b.move_right(false);
+            b.backspace();
+            assert_eq!(b.doc.rope().to_string(), "ąB");
+            b.undo();
+            b.move_left(true);
+            assert_eq!(b.selected_text().as_deref(),Some(sep));
+            b.redo();
+            assert_eq!(b.doc.rope().to_string(), "ąB");
         }
     }
 
