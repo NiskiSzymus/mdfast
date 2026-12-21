@@ -133,8 +133,8 @@ fn compute_highlights(engine: &mut MarkdownEngine, job: HighlightJob) -> Highlig
 
     // Keep Frame 1 fast on huge files: parse full doc only under 512 KiB; otherwise parse
     // prefix when near the top or run fast line-local Markdown styling for deep scrolls.
-    let use_ts = job.rope.byte_len() <= MAX_FULL_PARSE_BYTES
-        || range_end_byte <= PREFIX_HIGHLIGHT_LIMIT;
+    let use_ts =
+        job.rope.byte_len() <= MAX_FULL_PARSE_BYTES || range_end_byte <= PREFIX_HIGHLIGHT_LIMIT;
 
     let mut lines = vec![Vec::<LineSpan>::new(); end_line - start_line];
 
@@ -211,7 +211,8 @@ fn compute_highlights(engine: &mut MarkdownEngine, job: HighlightJob) -> Highlig
         }
 
         // Viewport-scoped inline styling (`**strong**`, `*em*`, `` `code` ``, `[text](url)`).
-        let inline_slices = engine.parse_inline_in_range(&job.rope, range_start_byte..range_end_byte);
+        let inline_slices =
+            engine.parse_inline_in_range(&job.rope, range_start_byte..range_end_byte);
         for slice in inline_slices {
             let mut cursor = slice.tree.walk();
             let mut visited = false;
@@ -225,10 +226,11 @@ fn compute_highlights(engine: &mut MarkdownEngine, job: HighlightJob) -> Highlig
                             "strong_emphasis" => Some((TokenKind::Strong, true, false)),
                             "emphasis" => Some((TokenKind::Emphasis, false, true)),
                             "code_span" => Some((TokenKind::Code, false, false)),
-                            "inline_link" | "shortcut_link" | "full_reference_link"
-                            | "uri_autolink" | "email_autolink" => {
-                                Some((TokenKind::Link, false, false))
-                            }
+                            "inline_link"
+                            | "shortcut_link"
+                            | "full_reference_link"
+                            | "uri_autolink"
+                            | "email_autolink" => Some((TokenKind::Link, false, false)),
                             "emphasis_delimiter" | "code_span_delimiter" => {
                                 Some((TokenKind::Marker, false, false))
                             }
@@ -303,7 +305,9 @@ fn push_byte_range(
 
     let first = rope.line_of_byte(rs).max(start_line);
     let last_probe = floor_char_boundary(rope, re.saturating_sub(1));
-    let last = rope.line_of_byte(last_probe).min(end_line.saturating_sub(1));
+    let last = rope
+        .line_of_byte(last_probe)
+        .min(end_line.saturating_sub(1));
 
     for line_idx in first..=last {
         let line_start = rope.byte_of_line(line_idx);
@@ -412,7 +416,8 @@ mod tests {
     #[test]
     fn switching_and_shrinking_documents_never_uses_stale_tree() {
         let mut engine = MarkdownEngine::new();
-        let longer = Rope::from("# Longer Heading\n\nParagraph with **bold** text and extra bytes.\n");
+        let longer =
+            Rope::from("# Longer Heading\n\nParagraph with **bold** text and extra bytes.\n");
         let r1 = compute_highlights(
             &mut engine,
             HighlightJob {

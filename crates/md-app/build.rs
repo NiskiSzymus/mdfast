@@ -16,7 +16,10 @@ fn main() {
     let canonical_icon = match fs::canonicalize(&icon_path) {
         Ok(p) => p,
         Err(err) => {
-            println!("cargo:warning=Skipping Windows icon embed (missing {}): {err}", icon_path.display());
+            println!(
+                "cargo:warning=Skipping Windows icon embed (missing {}): {err}",
+                icon_path.display()
+            );
             return;
         }
     };

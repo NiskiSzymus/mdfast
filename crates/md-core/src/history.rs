@@ -74,7 +74,7 @@ pub struct Transaction {
     kind: EditKind,
     before: u64,
     after: u64,
-    pub(crate) format: Option<(Format,Format)>,
+    pub(crate) format: Option<(Format, Format)>,
 }
 
 /// Bounded transactional undo/redo stack with time-based typing coalescing.
@@ -111,7 +111,10 @@ impl History {
     }
 
     pub(crate) fn restored(dirty: bool) -> Self {
-        Self { saved: (!dirty).then_some(0), ..Self::default() }
+        Self {
+            saved: (!dirty).then_some(0),
+            ..Self::default()
+        }
     }
 
     pub(crate) fn mark_saved(&mut self) {
@@ -123,11 +126,23 @@ impl History {
         self.saved != Some(self.current)
     }
 
-    pub(crate) fn record_format(&mut self, before:Format, after:Format, selection:Selection, text_changed:bool) {
+    pub(crate) fn record_format(
+        &mut self,
+        before: Format,
+        after: Format,
+        selection: Selection,
+        text_changed: bool,
+    ) {
         if !text_changed {
-            self.push_transaction(Vec::new(),selection,selection,Instant::now(),EditKind::Replace);
+            self.push_transaction(
+                Vec::new(),
+                selection,
+                selection,
+                Instant::now(),
+                EditKind::Replace,
+            );
         }
-        self.undo_stack.back_mut().unwrap().format=Some((before,after));
+        self.undo_stack.back_mut().unwrap().format = Some((before, after));
         self.break_coalescing();
     }
 
@@ -171,7 +186,7 @@ impl History {
             prev.selection_after = selection_after;
             prev.timestamp = now;
         } else {
-            self.push_transaction(vec![edit],selection_before,selection_after,now,kind);
+            self.push_transaction(vec![edit], selection_before, selection_after, now, kind);
         }
     }
 
@@ -181,14 +196,28 @@ impl History {
         self.current = self.sequence;
     }
 
-    fn push_transaction(&mut self, edits:Vec<TextEdit>, selection_before:Selection, selection_after:Selection, timestamp:Instant, kind:EditKind) {
+    fn push_transaction(
+        &mut self,
+        edits: Vec<TextEdit>,
+        selection_before: Selection,
+        selection_after: Selection,
+        timestamp: Instant,
+        kind: EditKind,
+    ) {
         let before = self.current;
         self.advance();
         if self.undo_stack.len() >= self.max_entries {
             self.undo_stack.pop_front();
         }
         self.undo_stack.push_back(Transaction {
-            edits,selection_before,selection_after,timestamp,kind,before,after:self.current,format:None
+            edits,
+            selection_before,
+            selection_after,
+            timestamp,
+            kind,
+            before,
+            after: self.current,
+            format: None,
         });
     }
 
@@ -208,7 +237,13 @@ impl History {
         Some(tx)
     }
 
-    fn can_coalesce(&self, prev: &Transaction, next: &TextEdit, kind: EditKind, now: Instant) -> bool {
+    fn can_coalesce(
+        &self,
+        prev: &Transaction,
+        next: &TextEdit,
+        kind: EditKind,
+        now: Instant,
+    ) -> bool {
         if prev.kind != kind {
             return false;
         }

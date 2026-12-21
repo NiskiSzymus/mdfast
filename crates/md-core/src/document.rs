@@ -1,13 +1,15 @@
 use std::fs::{self, OpenOptions};
+use std::hash::{DefaultHasher, Hasher};
 use std::io::Write;
-use std::hash::{DefaultHasher,Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crop::Rope;
 
-use crate::encoding::{LineEnding, TextEncoding, decode_auto, decode_with, encode_with, normalize_line_endings};
+use crate::encoding::{
+    LineEnding, TextEncoding, decode_auto, decode_with, encode_with, normalize_line_endings,
+};
 use crate::error::CoreError;
 use crate::history::{Format, History, Selection, TextEdit};
 
@@ -47,8 +49,8 @@ pub fn editor_line_count(rope: &Rope) -> usize {
     rope.line_of_byte(rope.byte_len()) + 1
 }
 
-fn fingerprint(bytes:&[u8])->u64 {
-    let mut hasher=DefaultHasher::new();
+fn fingerprint(bytes: &[u8]) -> u64 {
+    let mut hasher = DefaultHasher::new();
     hasher.write(bytes);
     hasher.finish()
 }
@@ -62,7 +64,7 @@ pub struct Document {
     selection: Selection,
     history: History,
     path: Option<PathBuf>,
-    disk_fingerprint:Option<u64>,
+    disk_fingerprint: Option<u64>,
     version: u64,
     last_change: Option<DocumentChange>,
 }
@@ -84,9 +86,9 @@ impl Document {
             selection: Selection::default(),
             history: History::default(),
             path: None,
-            disk_fingerprint:None,
+            disk_fingerprint: None,
             version: 0,
-            last_change:None,
+            last_change: None,
         }
     }
 
@@ -100,9 +102,9 @@ impl Document {
             selection: Selection::default(),
             history: History::default(),
             path: None,
-            disk_fingerprint:None,
+            disk_fingerprint: None,
             version: 0,
-            last_change:None,
+            last_change: None,
         }
     }
 
@@ -116,10 +118,10 @@ impl Document {
             has_bom: decoded.has_bom,
             selection: Selection::default(),
             history: History::default(),
-            disk_fingerprint:path.as_ref().map(|_|fingerprint(bytes)),
+            disk_fingerprint: path.as_ref().map(|_| fingerprint(bytes)),
             path,
             version: 0,
-            last_change:None,
+            last_change: None,
         }
     }
 
@@ -142,10 +144,10 @@ impl Document {
             has_bom: has_bom && encoding == TextEncoding::Utf8,
             selection: Selection::default(),
             history: History::restored(dirty),
-            disk_fingerprint:None,
+            disk_fingerprint: None,
             path,
             version: 0,
-            last_change:None,
+            last_change: None,
         }
     }
 
@@ -163,10 +165,10 @@ impl Document {
             has_bom: decoded.has_bom,
             selection: Selection::default(),
             history: History::default(),
-            disk_fingerprint:path.as_ref().map(|_|fingerprint(bytes)),
+            disk_fingerprint: path.as_ref().map(|_| fingerprint(bytes)),
             path,
             version: 0,
-            last_change:None,
+            last_change: None,
         })
     }
 
@@ -187,17 +189,21 @@ impl Document {
         Self::from_bytes_with_encoding(&bytes, encoding, Some(path))
     }
 
-    pub fn disk_fingerprint(&self)->Option<u64>{self.disk_fingerprint}
+    pub fn disk_fingerprint(&self) -> Option<u64> {
+        self.disk_fingerprint
+    }
 
-    pub fn restore_disk_fingerprint(&mut self, baseline:Option<u64>){
-        self.disk_fingerprint=baseline;
+    pub fn restore_disk_fingerprint(&mut self, baseline: Option<u64>) {
+        self.disk_fingerprint = baseline;
     }
 
     /// Missing files and old drafts without a baseline need an explicit Save As.
     pub fn disk_changed(&self) -> bool {
         self.path().is_some_and(|path| {
-            let Some(expected)=self.disk_fingerprint else {return true;};
-            !fs::read(path).is_ok_and(|bytes|fingerprint(&bytes)==expected)
+            let Some(expected) = self.disk_fingerprint else {
+                return true;
+            };
+            !fs::read(path).is_ok_and(|bytes| fingerprint(&bytes) == expected)
         })
     }
 
@@ -205,10 +211,13 @@ impl Document {
     pub fn save_to(&mut self, target: impl AsRef<Path>) -> Result<(), CoreError> {
         let target = target.as_ref();
         let encoded = encode_with(&self.rope.to_string(), self.encoding, self.has_bom)?;
-        let same_target=self.path().is_some_and(|p|p==target ||
-            fs::canonicalize(p).is_ok_and(|src|fs::canonicalize(target).is_ok_and(|dst|src==dst)));
-        write_checked(target,&encoded,||same_target && self.disk_changed())?;
-        self.disk_fingerprint=Some(fingerprint(&encoded));
+        let same_target = self.path().is_some_and(|p| {
+            p == target
+                || fs::canonicalize(p)
+                    .is_ok_and(|src| fs::canonicalize(target).is_ok_and(|dst| src == dst))
+        });
+        write_checked(target, &encoded, || same_target && self.disk_changed())?;
+        self.disk_fingerprint = Some(fingerprint(&encoded));
         self.path = Some(target.to_path_buf());
         self.history.mark_saved();
         Ok(())
@@ -241,7 +250,10 @@ impl Document {
     }
 
     fn format(&self) -> Format {
-        Format { eol:self.line_ending, encoding:self.encoding }
+        Format {
+            eol: self.line_ending,
+            encoding: self.encoding,
+        }
     }
 
     fn restore_format(&mut self, format: Format) {
@@ -258,7 +270,7 @@ impl Document {
         let current = self.rope.to_string();
         let converted = normalize_line_endings(&current, line_ending);
         let len = self.rope.byte_len();
-        let before=self.format();
+        let before = self.format();
         self.line_ending = line_ending;
         let text_changed = converted.as_ref() != current;
         self.history.break_coalescing();
@@ -266,9 +278,10 @@ impl Document {
             let _ = self.replace_range(0, len, converted.as_ref());
         } else {
             self.version += 1;
-            self.last_change=None;
+            self.last_change = None;
         }
-        self.history.record_format(before,self.format(),self.selection,text_changed);
+        self.history
+            .record_format(before, self.format(), self.selection, text_changed);
     }
 
     #[inline]
@@ -281,9 +294,10 @@ impl Document {
         if self.encoding != encoding {
             let before = self.format();
             self.encoding = encoding;
-            self.history.record_format(before,self.format(),self.selection,false);
+            self.history
+                .record_format(before, self.format(), self.selection, false);
             self.version += 1;
-            self.last_change=None;
+            self.last_change = None;
         }
     }
 
@@ -333,8 +347,12 @@ impl Document {
     }
 
     /// A single text delta is valid only for a cache of the preceding revision.
-    pub fn change_since(&self,version:u64) -> Option<DocumentChange> {
-        if version.checked_add(1)==Some(self.version) { self.last_change } else {None}
+    pub fn change_since(&self, version: u64) -> Option<DocumentChange> {
+        if version.checked_add(1) == Some(self.version) {
+            self.last_change
+        } else {
+            None
+        }
     }
 
     pub fn break_undo_group(&mut self) {
@@ -363,30 +381,44 @@ impl Document {
         self.validate_range(start_byte, end_byte)?;
 
         let normalized = normalize_line_endings(text, self.line_ending);
-        self.apply_text(start_byte,end_byte,normalized,now)
+        self.apply_text(start_byte, end_byte, normalized, now)
     }
 
     /// Replace ordered, disjoint matches in one undo step. Only the replacement
     /// is normalized, so mixed separators between matches survive untouched.
-    pub fn replace_matches(&mut self, matches:&[std::ops::Range<usize>], text:&str) -> Result<(),CoreError> {
-        let Some(first) = matches.first() else {return Ok(());};
-        let replacement=normalize_line_endings(text,self.line_ending);
-        let mut cursor=first.start;
-        let mut result=String::new();
+    pub fn replace_matches(
+        &mut self,
+        matches: &[std::ops::Range<usize>],
+        text: &str,
+    ) -> Result<(), CoreError> {
+        let Some(first) = matches.first() else {
+            return Ok(());
+        };
+        let replacement = normalize_line_endings(text, self.line_ending);
+        let mut cursor = first.start;
+        let mut result = String::new();
         for range in matches {
-            self.validate_range(cursor,range.start)?;
-            self.validate_range(range.start,range.end)?;
-            for chunk in self.rope.byte_slice(cursor..range.start).chunks() {result.push_str(chunk);}
+            self.validate_range(cursor, range.start)?;
+            self.validate_range(range.start, range.end)?;
+            for chunk in self.rope.byte_slice(cursor..range.start).chunks() {
+                result.push_str(chunk);
+            }
             result.push_str(&replacement);
-            cursor=range.end;
+            cursor = range.end;
         }
         self.history.break_coalescing();
-        self.apply_text(first.start,cursor,result.into(),Instant::now())?;
+        self.apply_text(first.start, cursor, result.into(), Instant::now())?;
         self.history.break_coalescing();
         Ok(())
     }
 
-    fn apply_text(&mut self,start_byte:usize,end_byte:usize,normalized:std::borrow::Cow<'_,str>,now:Instant) -> Result<DocumentChange,CoreError> {
+    fn apply_text(
+        &mut self,
+        start_byte: usize,
+        end_byte: usize,
+        normalized: std::borrow::Cow<'_, str>,
+        now: Instant,
+    ) -> Result<DocumentChange, CoreError> {
         let deleted = self.rope.byte_slice(start_byte..end_byte).to_string();
         if deleted == normalized.as_ref() {
             let start_point = byte_to_point(&self.rope, start_byte);
@@ -423,7 +455,7 @@ impl Document {
             now,
         );
 
-        let change=DocumentChange {
+        let change = DocumentChange {
             start_byte,
             old_end_byte: end_byte,
             new_end_byte,
@@ -431,7 +463,7 @@ impl Document {
             old_end_point,
             new_end_point,
         };
-        self.last_change=Some(change);
+        self.last_change = Some(change);
         Ok(change)
     }
 
@@ -465,9 +497,15 @@ impl Document {
             });
         }
         self.selection = tx.selection_before;
-        if let Some((before,_)) = tx.format { self.restore_format(before); }
+        if let Some((before, _)) = tx.format {
+            self.restore_format(before);
+        }
         self.version += 1;
-        self.last_change=if changes.len()==1 {Some(changes[0])} else {None};
+        self.last_change = if changes.len() == 1 {
+            Some(changes[0])
+        } else {
+            None
+        };
         changes
     }
 
@@ -495,9 +533,15 @@ impl Document {
             });
         }
         self.selection = tx.selection_after;
-        if let Some((_,after)) = tx.format { self.restore_format(after); }
+        if let Some((_, after)) = tx.format {
+            self.restore_format(after);
+        }
         self.version += 1;
-        self.last_change=if changes.len()==1 {Some(changes[0])} else {None};
+        self.last_change = if changes.len() == 1 {
+            Some(changes[0])
+        } else {
+            None
+        };
         changes
     }
 
@@ -533,11 +577,18 @@ impl Document {
 
 /// Writes bytes to a uniquely named sibling temp file, flushes to disk, and renames atomically.
 pub fn write_atomic(target: &Path, bytes: &[u8]) -> Result<(), CoreError> {
-    write_checked(target,bytes,||false)
+    write_checked(target, bytes, || false)
 }
 
-fn write_checked(target:&Path,bytes:&[u8],conflict:impl FnOnce()->bool)->Result<(),CoreError> {
-    let parent = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+fn write_checked(
+    target: &Path,
+    bytes: &[u8],
+    conflict: impl FnOnce() -> bool,
+) -> Result<(), CoreError> {
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -554,7 +605,9 @@ fn write_checked(target:&Path,bytes:&[u8],conflict:impl FnOnce()->bool)->Result<
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
-        if conflict() {return Err(CoreError::ExternalChange);}
+        if conflict() {
+            return Err(CoreError::ExternalChange);
+        }
         fs::rename(&temp_path, target)?;
         Ok(())
     })();

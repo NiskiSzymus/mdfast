@@ -1,8 +1,8 @@
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -175,7 +175,9 @@ impl Drop for IpcServer {
 }
 
 fn write_request(writer: &mut impl Write, paths: &[PathBuf]) -> io::Result<()> {
-    let count = u32::try_from(paths.len()).unwrap_or(MAX_MESSAGE_PATHS).min(MAX_MESSAGE_PATHS);
+    let count = u32::try_from(paths.len())
+        .unwrap_or(MAX_MESSAGE_PATHS)
+        .min(MAX_MESSAGE_PATHS);
     writer.write_all(&count.to_le_bytes())?;
     for path in paths.iter().take(count as usize) {
         let absolute = std::path::absolute(path)?;
@@ -248,8 +250,14 @@ mod tests {
             std::env::current_dir().unwrap().join("first.md"),
             std::env::current_dir().unwrap().join("zażółć.md"),
         ];
-        assert!(matches!(try_forward(&endpoint, &files), ForwardResult::Forwarded));
-        assert!(matches!(try_forward(&endpoint, &[]), ForwardResult::Forwarded));
+        assert!(matches!(
+            try_forward(&endpoint, &files),
+            ForwardResult::Forwarded
+        ));
+        assert!(matches!(
+            try_forward(&endpoint, &[]),
+            ForwardResult::Forwarded
+        ));
 
         let first = server
             .receiver()
@@ -268,20 +276,32 @@ mod tests {
 
     #[test]
     fn relative_file_is_resolved_in_sending_process() {
-        const KEY:&str="MDFAST_TEST_FORWARD_ENDPOINT";
-        if let Ok(endpoint)=std::env::var(KEY) {
-            assert!(matches!(try_forward(&endpoint,&["notes.md".into()]),ForwardResult::Forwarded));
+        const KEY: &str = "MDFAST_TEST_FORWARD_ENDPOINT";
+        if let Ok(endpoint) = std::env::var(KEY) {
+            assert!(matches!(
+                try_forward(&endpoint, &["notes.md".into()]),
+                ForwardResult::Forwarded
+            ));
             return;
         }
-        let endpoint=unique_endpoint();
-        let server=IpcServer::bind(&endpoint).unwrap();
-        let dir=std::env::temp_dir();
-        let result=std::process::Command::new(std::env::current_exe().unwrap())
-            .current_dir(&dir).env(KEY,endpoint)
-            .args(["--exact","tests::relative_file_is_resolved_in_sending_process"]).output().unwrap();
+        let endpoint = unique_endpoint();
+        let server = IpcServer::bind(&endpoint).unwrap();
+        let dir = std::env::temp_dir();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .current_dir(&dir)
+            .env(KEY, endpoint)
+            .args([
+                "--exact",
+                "tests::relative_file_is_resolved_in_sending_process",
+            ])
+            .output()
+            .unwrap();
         assert!(result.status.success());
-        let request=server.receiver().recv_timeout(Duration::from_secs(2)).unwrap();
-        assert_eq!(request,IpcRequest::OpenFiles(vec![dir.join("notes.md")]));
+        let request = server
+            .receiver()
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(request, IpcRequest::OpenFiles(vec![dir.join("notes.md")]));
     }
 
     #[test]
@@ -298,7 +318,10 @@ mod tests {
         for _ in 0..50 {
             let endpoint = unique_endpoint();
             let server = IpcServer::bind(&endpoint).expect("bind IPC server");
-            assert!(matches!(try_forward(&endpoint, &[]), ForwardResult::Forwarded));
+            assert!(matches!(
+                try_forward(&endpoint, &[]),
+                ForwardResult::Forwarded
+            ));
             let req = server
                 .receiver()
                 .recv_timeout(Duration::from_secs(2))

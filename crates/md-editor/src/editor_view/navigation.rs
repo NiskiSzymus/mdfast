@@ -1,5 +1,5 @@
+use super::{EditorBuffer, Selection, read_rope_line_into};
 use std::ops::Range;
-use super::{EditorBuffer,Selection,read_rope_line_into};
 
 impl EditorBuffer {
     pub fn move_left(&mut self, extend: bool) {
@@ -38,12 +38,7 @@ impl EditorBuffer {
         let head = self.doc.selection().head.min(self.doc.byte_len());
         let cur_line = self.doc.rope().line_of_byte(head);
         let line_start = self.doc.rope().byte_of_line(cur_line);
-        let col_chars = self
-            .doc
-            .rope()
-            .byte_slice(line_start..head)
-            .chars()
-            .count();
+        let col_chars = self.doc.rope().byte_slice(line_start..head).chars().count();
 
         let total = self.doc.line_count().max(1);
         let target_line = (cur_line as isize + delta_lines).clamp(0, (total - 1) as isize) as usize;
@@ -74,7 +69,11 @@ impl EditorBuffer {
         let head = self.doc.selection().head.min(self.doc.byte_len());
         let line = self.doc.rope().line_of_byte(head);
         let start = self.doc.rope().byte_of_line(line);
-        let len = if line < self.doc.rope().line_len() { self.doc.rope().line(line).byte_len() } else { 0 };
+        let len = if line < self.doc.rope().line_len() {
+            self.doc.rope().line(line).byte_len()
+        } else {
+            0
+        };
         self.set_caret(start + len, extend);
     }
 
@@ -103,7 +102,7 @@ impl EditorBuffer {
 }
 
 pub(super) fn inside_crlf(rope: &crop::Rope, i: usize) -> bool {
-    i > 0 && i < rope.byte_len() && rope.byte(i-1) == b'\r' && rope.byte(i) == b'\n'
+    i > 0 && i < rope.byte_len() && rope.byte(i - 1) == b'\r' && rope.byte(i) == b'\n'
 }
 
 pub(super) fn prev_char_boundary(rope: &crop::Rope, offset: usize) -> usize {
@@ -236,7 +235,10 @@ pub(super) fn next_word_boundary(rope: &crop::Rope, offset: usize) -> usize {
     while let Some(&(idx, ch)) = iter.peek() {
         if ch.is_whitespace() {
             iter.next();
-            if iter.peek().is_some_and(|&(_, next_c)| !next_c.is_whitespace()) {
+            if iter
+                .peek()
+                .is_some_and(|&(_, next_c)| !next_c.is_whitespace())
+            {
                 return start + idx + ch.len_utf8();
             }
         } else {
@@ -252,4 +254,3 @@ pub(super) fn next_word_boundary(rope: &crop::Rope, offset: usize) -> usize {
     }
     win_end
 }
-

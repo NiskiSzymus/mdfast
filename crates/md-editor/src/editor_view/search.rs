@@ -1,11 +1,13 @@
 use super::navigation::inside_crlf;
-use super::{EditorBuffer,Selection,ViewMode};
+use super::{EditorBuffer, Selection, ViewMode};
 use regex::RegexBuilder;
 pub(super) const DISPLAY_MATCH_LIMIT: usize = 10_000;
 
 impl EditorBuffer {
-    pub fn set_line_ending(&mut self, ending:md_core::LineEnding) {
-        if self.read_only {return;}
+    pub fn set_line_ending(&mut self, ending: md_core::LineEnding) {
+        if self.read_only {
+            return;
+        }
         self.doc.set_line_ending(ending);
         self.refresh_find_if_stale();
     }
@@ -83,7 +85,11 @@ impl EditorBuffer {
             return false;
         };
         let replacement = self.replace_query.clone();
-        if self.doc.replace_range(range.start, range.end, &replacement).is_ok() {
+        if self
+            .doc
+            .replace_range(range.start, range.end, &replacement)
+            .is_ok()
+        {
             self.recompute_find_matches();
             if self.find_matches.is_empty() {
                 self.active_match = None;
@@ -107,7 +113,11 @@ impl EditorBuffer {
             self.collect_matches(usize::MAX);
         }
         let count = self.find_matches.len();
-        if self.doc.replace_matches(&self.find_matches, &self.replace_query).is_err() {
+        if self
+            .doc
+            .replace_matches(&self.find_matches, &self.replace_query)
+            .is_err()
+        {
             self.recompute_find_matches();
             return 0;
         }
@@ -139,8 +149,8 @@ impl EditorBuffer {
         self.collect_matches(DISPLAY_MATCH_LIMIT);
     }
 
-    fn collect_matches(&mut self, limit:usize) {
-        self.find_version=self.doc.version();
+    fn collect_matches(&mut self, limit: usize) {
+        self.find_version = self.doc.version();
         self.find_matches.clear();
         self.find_error = None;
         if self.find_query.is_empty() {
@@ -155,7 +165,10 @@ impl EditorBuffer {
             {
                 Ok(re) => {
                     for m in re.find_iter(&text) {
-                        if m.start() < m.end() && !inside_crlf(self.doc.rope(),m.start()) && !inside_crlf(self.doc.rope(),m.end()) {
+                        if m.start() < m.end()
+                            && !inside_crlf(self.doc.rope(), m.start())
+                            && !inside_crlf(self.doc.rope(), m.end())
+                        {
                             self.find_matches.push(m.start()..m.end());
                             if self.find_matches.len() >= limit {
                                 break;
@@ -255,5 +268,4 @@ impl EditorBuffer {
             self.center_line_in_viewport(target_line);
         }
     }
-
 }
