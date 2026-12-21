@@ -219,12 +219,13 @@ pub struct EditorBuffer {
     pub highlight: Option<HighlightResult>,
     highlight_requested_version: Option<u64>,
     highlight_requested_range: Range<usize>,
-    word_count_version: Option<u64>,
+    word_count_source: Option<(u64,crop::Rope)>,
     cached_word_count: usize,
     outline_version: Option<u64>,
     cached_outline: Vec<OutlineEntry>,
     block_index: LiveBlockIndex,
     block_index_valid: bool,
+    indexed_lines:usize,
     diagrams: Rc<RefCell<DiagramCache>>,
     images: Rc<RefCell<ImageCache>>,
     pub remote_image_policy: RemoteImagePolicy,
@@ -258,12 +259,13 @@ impl EditorBuffer {
             highlight: None,
             highlight_requested_version: None,
             highlight_requested_range: 0..0,
-            word_count_version: None,
+            word_count_source: None,
             cached_word_count: 0,
             outline_version: None,
             cached_outline: Vec::new(),
             block_index: LiveBlockIndex::default(),
             block_index_valid: false,
+            indexed_lines:0,
             diagrams: Rc::new(RefCell::new(DiagramCache::new())),
             images: Rc::new(RefCell::new(ImageCache::new())),
             remote_image_policy: RemoteImagePolicy::Auto,
@@ -279,7 +281,25 @@ impl EditorBuffer {
     pub fn ensure_block_index(&mut self) -> &LiveBlockIndex {
         let ver = self.doc.version();
         if !self.block_index_valid || self.block_index.version != ver {
-            self.block_index = LiveBlockIndex::build(self.doc.rope(), ver);
+            // Plain edits outside indexed blocks cannot affect other rows.
+            // Rebuild for potential fences, math delimiters, tables, row
+            // count changes and missed revisions (including compound undo).
+            let rope=self.doc.rope();
+            let can_reuse=self.block_index_valid && self.indexed_lines==rope.line_len()
+                && self.doc.change_since(self.block_index.version).is_some_and(|change|{
+                    let row=change.start_point.row;
+                    if change.old_end_point.row!=row || change.new_end_point.row!=row
+                        || self.block_index.group_for_line(row).is_some() {return false;}
+                    let text=read_line_string(rope,row);
+                    let trimmed=text.trim_start();
+                    !text.contains('|') && !trimmed.starts_with(['~','`','$'])
+                });
+            if can_reuse {
+                self.block_index.version=ver;
+            } else {
+                self.block_index = LiveBlockIndex::build(rope, ver);
+                self.indexed_lines=rope.line_len();
+            }
             self.block_index_valid = true;
         }
         &self.block_index
@@ -392,7 +412,7 @@ impl EditorBuffer {
         self.external_change_pending=false;
         self.block_index_valid=false;
         self.outline_version=None;
-        self.word_count_version=None;
+        self.word_count_source=None;
         self.highlight=None;
         self.highlight_requested_version=None;
         self.layout.borrow_mut().height_overrides.clear();
@@ -476,27 +496,34 @@ impl EditorBuffer {
         };
     }
 
-    /// Returns a lazily cached word count computed only when document version changes.
+    /// Count whole rows on each side of an edit so joining/splitting words is exact.
     pub fn word_count(&mut self) -> usize {
-        let ver = self.doc.version();
-        if self.word_count_version == Some(ver) {
-            return self.cached_word_count;
-        }
-        let mut count = 0usize;
-        let mut in_word = false;
-        for chunk in self.doc.rope().chunks() {
-            for ch in chunk.chars() {
-                if ch.is_whitespace() {
-                    in_word = false;
-                } else if !in_word {
-                    in_word = true;
-                    count += 1;
-                }
+        fn count(rope:&crop::Rope, start:usize, end:usize)->usize {
+            let from=line_byte_start(rope,start);
+            let until=line_byte_start(rope,end);
+            let mut in_word=false;
+            let mut words=0;
+            for ch in rope.byte_slice(from..until).chars() {
+                let word=!ch.is_whitespace();
+                if word && !in_word { words+=1; }
+                in_word=word;
             }
+            words
         }
-        self.word_count_version = Some(ver);
-        self.cached_word_count = count;
-        count
+        let ver=self.doc.version();
+        let rope=self.doc.rope();
+        let total=match &self.word_count_source {
+            Some((v,_)) if *v==ver => return self.cached_word_count,
+            Some((v,old)) if let Some(change)=self.doc.change_since(*v) => {
+                let start=change.start_point.row;
+                self.cached_word_count - count(old,start,change.old_end_point.row+1)
+                    + count(rope,start,change.new_end_point.row+1)
+            }
+            _=>count(rope,0,rope.line_len())
+        };
+        self.word_count_source=Some((ver,self.doc.snapshot()));
+        self.cached_word_count=total;
+        total
     }
 
     /// 1-based `(line, column_in_chars)` for the status bar.
@@ -4017,6 +4044,35 @@ mod tests {
         assert_eq!(b.doc.rope().to_string(),"new");
         assert!(!b.doc.is_dirty());
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn cached_index_matches_rebuild_for_prose_and_structural_edits() {
+        let mut b=EditorBuffer::new(1,Document::from_str_preserving("hello\n~~~rust\nbody\n~~~\n|a|b|\n|-|-|\n"));
+        let original=b.ensure_block_index().groups.as_ptr();
+        b.insert_text("plain ");
+        assert_eq!(b.ensure_block_index().groups.as_ptr(),original);
+        for (row,text) in [(0,"$$"),(2,"$$"),(1,"~~~"),(4,"text"),(4,"|wide|cell|"),(6,"~~~"),(7,"more\ntext")] {
+            let from=line_byte_start(b.doc.rope(),row);
+            let len=read_line_string(b.doc.rope(),row).len();
+            b.doc.replace_range(from,from+len,text).unwrap();
+            let fresh=LiveBlockIndex::build(b.doc.rope(),b.doc.version());
+            assert_eq!(b.ensure_block_index().groups,fresh.groups);
+        }
+    }
+
+    #[test]
+    fn word_count_matches_full_scan_after_split_join_undo_and_skipped_edits() {
+        let mut b=EditorBuffer::new(1,Document::from_str_preserving("hello świat\r\nnext\r\n"));
+        assert_eq!(b.word_count(),3);
+        for (start,end,text) in [(5,6,""),(2,2,"\nnew "),(0,3,""),(0,0,"猫 ")] {
+            b.doc.replace_range(start,end,text).unwrap();
+            assert_eq!(b.word_count(),b.doc.rope().to_string().split_whitespace().count());
+        }
+        b.undo(); b.undo();
+        assert_eq!(b.word_count(),b.doc.rope().to_string().split_whitespace().count());
+        b.select_all(); b.backspace();
+        assert_eq!(b.word_count(),0);
     }
 
     #[test]

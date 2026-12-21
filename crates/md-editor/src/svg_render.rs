@@ -74,6 +74,10 @@ impl DiagramCache {
         Some(cached)
     }
 
+    pub fn is_font_db_loading() -> bool {
+        FONT_DB_LOADING.load(Ordering::Acquire) && !Self::is_font_db_ready()
+    }
+
     pub fn is_font_db_ready() -> bool {
         FONT_DB.get().is_some()
     }

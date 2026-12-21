@@ -64,6 +64,7 @@ pub struct Document {
     path: Option<PathBuf>,
     disk_fingerprint:Option<u64>,
     version: u64,
+    last_change: Option<DocumentChange>,
 }
 
 impl Default for Document {
@@ -85,6 +86,7 @@ impl Document {
             path: None,
             disk_fingerprint:None,
             version: 0,
+            last_change:None,
         }
     }
 
@@ -100,6 +102,7 @@ impl Document {
             path: None,
             disk_fingerprint:None,
             version: 0,
+            last_change:None,
         }
     }
 
@@ -116,6 +119,7 @@ impl Document {
             disk_fingerprint:path.as_ref().map(|_|fingerprint(bytes)),
             path,
             version: 0,
+            last_change:None,
         }
     }
 
@@ -141,6 +145,7 @@ impl Document {
             disk_fingerprint:None,
             path,
             version: 0,
+            last_change:None,
         }
     }
 
@@ -161,6 +166,7 @@ impl Document {
             disk_fingerprint:path.as_ref().map(|_|fingerprint(bytes)),
             path,
             version: 0,
+            last_change:None,
         })
     }
 
@@ -260,6 +266,7 @@ impl Document {
             let _ = self.replace_range(0, len, converted.as_ref());
         } else {
             self.version += 1;
+            self.last_change=None;
         }
         self.history.record_format(before,self.format(),self.selection,text_changed);
     }
@@ -276,6 +283,7 @@ impl Document {
             self.encoding = encoding;
             self.history.record_format(before,self.format(),self.selection,false);
             self.version += 1;
+            self.last_change=None;
         }
     }
 
@@ -322,6 +330,11 @@ impl Document {
     #[inline]
     pub fn can_redo(&self) -> bool {
         self.history.can_redo()
+    }
+
+    /// A single text delta is valid only for a cache of the preceding revision.
+    pub fn change_since(&self,version:u64) -> Option<DocumentChange> {
+        if version.checked_add(1)==Some(self.version) { self.last_change } else {None}
     }
 
     pub fn break_undo_group(&mut self) {
@@ -410,14 +423,16 @@ impl Document {
             now,
         );
 
-        Ok(DocumentChange {
+        let change=DocumentChange {
             start_byte,
             old_end_byte: end_byte,
             new_end_byte,
             start_point,
             old_end_point,
             new_end_point,
-        })
+        };
+        self.last_change=Some(change);
+        Ok(change)
     }
 
     /// Inserts `text` at the current selection (replacing any selected range).
@@ -452,6 +467,7 @@ impl Document {
         self.selection = tx.selection_before;
         if let Some((before,_)) = tx.format { self.restore_format(before); }
         self.version += 1;
+        self.last_change=if changes.len()==1 {Some(changes[0])} else {None};
         changes
     }
 
@@ -481,6 +497,7 @@ impl Document {
         self.selection = tx.selection_after;
         if let Some((_,after)) = tx.format { self.restore_format(after); }
         self.version += 1;
+        self.last_change=if changes.len()==1 {Some(changes[0])} else {None};
         changes
     }
 
