@@ -320,6 +320,30 @@ impl Document {
         self.validate_range(start_byte, end_byte)?;
 
         let normalized = normalize_line_endings(text, self.line_ending);
+        self.apply_text(start_byte,end_byte,normalized,now)
+    }
+
+    /// Replace ordered, disjoint matches in one undo step. Only the replacement
+    /// is normalized, so mixed separators between matches survive untouched.
+    pub fn replace_matches(&mut self, matches:&[std::ops::Range<usize>], text:&str) -> Result<(),CoreError> {
+        let Some(first) = matches.first() else {return Ok(());};
+        let replacement=normalize_line_endings(text,self.line_ending);
+        let mut cursor=first.start;
+        let mut result=String::new();
+        for range in matches {
+            self.validate_range(cursor,range.start)?;
+            self.validate_range(range.start,range.end)?;
+            for chunk in self.rope.byte_slice(cursor..range.start).chunks() {result.push_str(chunk);}
+            result.push_str(&replacement);
+            cursor=range.end;
+        }
+        self.history.break_coalescing();
+        self.apply_text(first.start,cursor,result.into(),Instant::now())?;
+        self.history.break_coalescing();
+        Ok(())
+    }
+
+    fn apply_text(&mut self,start_byte:usize,end_byte:usize,normalized:std::borrow::Cow<'_,str>,now:Instant) -> Result<DocumentChange,CoreError> {
         let deleted = self.rope.byte_slice(start_byte..end_byte).to_string();
         if deleted == normalized.as_ref() {
             let start_point = byte_to_point(&self.rope, start_byte);

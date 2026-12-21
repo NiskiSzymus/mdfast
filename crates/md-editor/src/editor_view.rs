@@ -29,6 +29,7 @@ use crate::read_rope_line_into;
 use crate::svg_render::{DiagramCache, hash_diagram};
 use crate::theme::EditorTheme;
 
+const DISPLAY_MATCH_LIMIT: usize = 10_000;
 const OVERSCAN_LINES: usize = 6;
 const TEXT_PADDING_X: f32 = 16.0;
 const TEXT_PADDING_Y: f32 = 12.0;
@@ -1267,12 +1268,13 @@ impl EditorBuffer {
         if self.read_only || self.find_matches.is_empty() {
             return 0;
         }
-        let matches: Vec<Range<usize>> = self.find_matches.iter().rev().cloned().collect();
-        let replacement = self.replace_query.clone();
-        let count = matches.len();
-        self.doc.break_undo_group();
-        for range in matches {
-            let _ = self.doc.replace_range(range.start, range.end, &replacement);
+        if self.find_matches.len() == DISPLAY_MATCH_LIMIT {
+            self.collect_matches(usize::MAX);
+        }
+        let count = self.find_matches.len();
+        if self.doc.replace_matches(&self.find_matches, &self.replace_query).is_err() {
+            self.recompute_find_matches();
+            return 0;
         }
         self.recompute_find_matches();
         self.active_match = None;
@@ -1299,6 +1301,10 @@ impl EditorBuffer {
     }
 
     fn recompute_find_matches(&mut self) {
+        self.collect_matches(DISPLAY_MATCH_LIMIT);
+    }
+
+    fn collect_matches(&mut self, limit:usize) {
         self.find_version=self.doc.version();
         self.find_matches.clear();
         self.find_error = None;
@@ -1316,7 +1322,7 @@ impl EditorBuffer {
                     for m in re.find_iter(&text) {
                         if m.start() < m.end() && !inside_crlf(self.doc.rope(),m.start()) && !inside_crlf(self.doc.rope(),m.end()) {
                             self.find_matches.push(m.start()..m.end());
-                            if self.find_matches.len() >= 10_000 {
+                            if self.find_matches.len() >= limit {
                                 break;
                             }
                         }
@@ -1345,7 +1351,7 @@ impl EditorBuffer {
                     let s = offset + pos;
                     let e = s + needle.len();
                     self.find_matches.push((line_start + s)..(line_start + e));
-                    if self.find_matches.len() >= 10_000 {
+                    if self.find_matches.len() >= limit {
                         return;
                     }
                     offset = s + step;
@@ -1376,7 +1382,7 @@ impl EditorBuffer {
                     let e = s + needle_bytes;
                     if line_buf.is_char_boundary(s) && line_buf.is_char_boundary(e) {
                         self.find_matches.push((line_start + s)..(line_start + e));
-                        if self.find_matches.len() >= 10_000 {
+                        if self.find_matches.len() >= limit {
                             return;
                         }
                     }
@@ -1388,7 +1394,7 @@ impl EditorBuffer {
                     let s = offset + pos;
                     let e = s + self.find_query.len();
                     self.find_matches.push((line_start + s)..(line_start + e));
-                    if self.find_matches.len() >= 10_000 {
+                    if self.find_matches.len() >= limit {
                         return;
                     }
                     offset = s + self.find_query.len().max(1);
@@ -4013,6 +4019,27 @@ mod tests {
             b.toggle_regex();
             b.set_find_query(r"\n".into());
             assert_eq!(b.replace_all(),0);
+        }
+    }
+
+    #[test]
+    fn replace_all_exceeds_display_cap_in_one_undo_step() {
+        let src=format!("{}\r\na\na","a".repeat(9999));
+        for regex in [false,true] {
+            let mut b=EditorBuffer::new(1,Document::from_str_preserving(&src));
+            if regex { b.toggle_regex(); }
+            b.set_find_query("a".into());
+            b.replace_query="xx".into();
+            assert_eq!(b.find_matches.len(),DISPLAY_MATCH_LIMIT);
+            let sel=b.doc.selection();
+            assert_eq!(b.replace_all(),10001);
+            assert_eq!(b.doc.rope().to_string(),src.replace('a',"xx"));
+            b.undo();
+            assert_eq!(b.doc.rope().to_string(),src);
+            assert_eq!(b.doc.selection(),sel);
+            assert!(!b.doc.is_dirty());
+            b.redo();
+            assert_eq!(b.doc.rope().to_string(),src.replace('a',"xx"));
         }
     }
 
