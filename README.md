@@ -1,53 +1,89 @@
-<p>
+<div align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="assets/logo-light.svg">
-    <img alt="mdfast" src="assets/logo-light.svg" height="56">
+    <img src="assets/logo-light.svg" alt="mdfast — a fast native Markdown editor" width="360">
   </picture>
-</p>
 
-Fast, standalone, native Markdown editor written in **Rust + GPUI Kit** (zero WebView, zero vault lock-in, exact `CRLF`/`LF` and encoding fidelity).
+  <p><strong>A fast, native Markdown editor built with Rust.</strong></p>
 
-## Features
-- **File-first speed:** Single native binary (~16.9 MB), DirectX 11 / Metal / Vulkan rendering via `gpui-kit = "1"` (`gpui-pre` lean profile), single-instance IPC via OS named pipes / Unix domain sockets.
-- **Lossless document core (`md-core`):** `crop::Rope` UTF-8 byte buffer, $O(1)$ snapshots, locked `CRLF`/`LF` preservation, UTF-8 BOM + **Windows-1250** / **ISO-8859-2** detection & strict round-trip encoding (`encoding_rs`), transactional Undo/Redo with 400 ms coalescing, atomic temp-file saves.
-- **Inline Live Preview (`Ctrl+E`):** Active-line syntax reveal, scaled headings (`H1`–`H6`), emphasis/bold/strikethrough, inline code pills, safe `Ctrl+Click` links, blockquotes, horizontal rules, right-click task checkboxes (`[ ]`/`[x]`), aligned GFM tables, and ordered lists. Remote images default to click-to-load for privacy.
-- **Extended code highlighting:** Zero-startup-cost tokenizer covering 34+ languages (Rust, JS/TS/TSX, Python, C/C++, C#, Java, Kotlin, Go, Swift, Ruby, PHP, Shell, PowerShell, SQL, Lua, Zig, Scala, Elixir, Dockerfile, Diff, GraphQL, Protobuf, HTML/XML, CSS, JSON/TOML/YAML, Mermaid).
-- **Zero-WebView native LaTeX & Mermaid:** Lazily rendered via `resvg` + `tiny-skia` into cached BGRA GPU textures (`flowchart`/`graph`, `sequenceDiagram`, `stateDiagram`, display `$$...$$` fractions, inline `$...$` Unicode math).
-- **Productivity tools:** Heading Outline (`Ctrl+Shift+O`), Command Palette (`Ctrl+Shift+P`), lazy Folder Tree (`Ctrl+Shift+E`), Find/Replace with case & regex (`Ctrl+F` / `Ctrl+H`), Notepad++-style session restore & scratch backups, non-destructive external file watcher, standalone HTML export, Windows `.md` association scripts.
+  <p>
+    <a href="https://github.com/NiskiSzymus/mdfast/actions/workflows/ci.yml"><img src="https://github.com/NiskiSzymus/mdfast/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI status"></a>
+    <img src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-blue.svg" alt="MIT or Apache-2.0 license">
+    <img src="https://img.shields.io/badge/rust-2024%20edition-orange.svg?logo=rust" alt="Rust 2024 edition">
+  </p>
+</div>
 
-## Workspace Layout
-- `crates/md-core` — Pure Rust document buffer, encoding/EOL preservation, history, incremental `tree-sitter-md` engine, atomic I/O.
-- `crates/md-ipc` — Cross-platform single-instance local socket client/server (`interprocess`).
-- `crates/md-editor` — GPUI theme, background highlighter, Live Preview projection, code tokenizer, native Mermaid/LaTeX SVG renderers, HTML exporter, custom `EditorCanvas` element.
-- `crates/md-app` — `mdfast` desktop binary (window, tabs, sidebars, command palette, session restore, file watcher).
+mdfast is a standalone desktop editor for people who want Markdown files to stay ordinary files. It opens quickly, edits documents in a native interface, and keeps line endings and supported text encodings intact.
 
-## Key Shortcuts
+## Highlights
+
+- **Native interface:** powered by GPUI Kit, with no embedded WebView.
+- **Live Preview:** edit Markdown with inline formatting, headings, tables, task lists, blockquotes, and code blocks. Press `Ctrl+E` to switch between preview and raw Markdown.
+- **Careful file handling:** preserves `CRLF` or `LF`, UTF-8 BOMs, Windows-1250, and ISO-8859-2. Saves are atomic, and external file changes are checked before saving.
+- **Useful navigation:** tabs, a heading outline, a folder sidebar, soft wrapping, line numbers, and go-to-line.
+- **Code and diagrams:** syntax highlighting for 34+ languages, plus native Mermaid and LaTeX rendering.
+- **Search and export:** case-aware and regex search, Replace All with undo, and standalone HTML export.
+- **Recovery:** session restore and scratch backups help protect unsaved work.
+- **Whole-word mouse selection:** double-click a word, then keep holding the left button and drag to extend the selection by whole words.
+
+## Quick start
+
+### Build from source
+
+You need the [Rust toolchain](https://www.rust-lang.org/tools/install) with support for the Rust 2024 edition. Linux builds also need the system libraries listed in the [CI workflow](.github/workflows/ci.yml).
+
+```bash
+git clone https://github.com/NiskiSzymus/mdfast.git
+cd mdfast
+cargo build --release -p md-app
+```
+
+Run the app, optionally opening one or more Markdown files:
+
+```bash
+# Windows PowerShell
+.\target\release\mdfast.exe README.md
+
+# Linux or macOS
+./target/release/mdfast README.md
+```
+
+To run the workspace test suite:
+
+```bash
+cargo test --workspace --locked
+```
+
+## Keyboard shortcuts
+
 | Shortcut | Action |
 | --- | --- |
-| `Ctrl+T` / `Ctrl+O` / `Ctrl+W` | New / Open / Close tab |
-| `Ctrl+S` / `Ctrl+Shift+S` | Save / Save As (atomic) |
-| `Ctrl+E` | Toggle Live Preview / Raw mode |
-| `Ctrl+F` / `Ctrl+H` | Find / Find & Replace (regex + case) |
-| `Ctrl+Shift+P` | Command Palette (incl. encoding reload & HTML export) |
-| `Ctrl+Shift+O` | Toggle Heading Outline |
-| `Ctrl+Shift+E` | Toggle Lazy Folder Sidebar |
-| `Alt+Z` / `Alt+L` | Toggle Soft Wrap / Line Numbers |
+| `Ctrl+T` / `Ctrl+O` / `Ctrl+W` | New / open / close tab |
+| `Ctrl+S` / `Ctrl+Shift+S` | Save / Save As |
+| `Ctrl+E` | Toggle Live Preview / raw Markdown |
+| `Ctrl+F` / `Ctrl+H` | Find / Find and Replace |
+| `F3` / `Shift+F3` | Next / previous search match |
+| `Ctrl+Shift+P` | Open the Command Palette |
+| `Ctrl+Shift+O` | Toggle the heading outline |
+| `Ctrl+Shift+E` | Toggle the folder sidebar |
+| `Ctrl+G` | Go to line |
+| `Alt+Z` / `Alt+L` | Toggle soft wrap / line numbers |
+| `Ctrl+Z` / `Ctrl+Y` | Undo / redo |
 
-## Build & Run
-```powershell
-cargo test --workspace
-cargo build --release -p md-app
-.\target\release\mdfast.exe --startup-stats path\to\file.md
-```
+## Workspace
 
-For Windows Explorer context menu & `.md` Open-With registration (current user):
-```powershell
-.\packaging\windows\register-md-association.ps1
-```
+| Crate | Purpose |
+| --- | --- |
+| [`md-core`](crates/md-core) | Document buffers, encoding and line-ending preservation, history, parsing, and file I/O |
+| [`md-ipc`](crates/md-ipc) | Cross-platform single-instance communication |
+| [`md-editor`](crates/md-editor) | Editor UI, highlighting, Live Preview, Mermaid and LaTeX rendering, and HTML export |
+| [`md-app`](crates/md-app) | Desktop application, tabs, sidebars, session recovery, and file watching |
 
-## Measured Benchmarks (Windows, `--release`)
-- **Binary size:** ~16.9 MB (measured: 17,739,776 bytes)
-- **Idle RAM:** 59.66 MB WorkingSet on empty tab (`68.53 MB` PrivateBytes); 65.14 MB WorkingSet with `README.md` open (`72.91 MB` PrivateBytes), vs 250–600 MB+ for Electron editors
-- **50k-line document (`bench_50k`):** load `2.44 ms`, rope edit `p50 = 4.90 µs` (`p95 = 10.2 µs`), $O(1)$ snapshot `0.20 µs` *(files `>512 KB` use prefix 64 KB + fast line-local highlighting in `HighlightWorker`)*
-- **App Frame 1 overhead:** `2.22 ms` (`kit_init` `0.36 ms` + `window_cb → frame1` `1.86 ms`); total cold start `338.33 ms` (`gpui_platform_windows` DX11/`runtime_shaders` init takes `284.74 ms`)
+## Platform builds
+
+The CI workflow builds and tests on Windows, Linux, and macOS. Tagged releases are built for Windows x64, Linux x64, and macOS ARM64 by the [release workflow](.github/workflows/release.yml).
+
+## License
+
+The workspace is dual-licensed under `MIT OR Apache-2.0`, as declared in the root `Cargo.toml`.
