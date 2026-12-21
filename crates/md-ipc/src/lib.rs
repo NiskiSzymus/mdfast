@@ -178,7 +178,8 @@ fn write_request(writer: &mut impl Write, paths: &[PathBuf]) -> io::Result<()> {
     let count = u32::try_from(paths.len()).unwrap_or(MAX_MESSAGE_PATHS).min(MAX_MESSAGE_PATHS);
     writer.write_all(&count.to_le_bytes())?;
     for path in paths.iter().take(count as usize) {
-        let raw = path.to_string_lossy();
+        let absolute = std::path::absolute(path)?;
+        let raw = absolute.to_string_lossy();
         let bytes = raw.as_bytes();
         let len = u32::try_from(bytes.len()).map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidInput, "IPC path exceeds u32 length")
@@ -244,8 +245,8 @@ mod tests {
         let server = IpcServer::bind(&endpoint).expect("bind IPC server");
 
         let files = vec![
-            PathBuf::from(r"C:\notes\first.md"),
-            PathBuf::from(r"C:\notes\zażółć.md"),
+            std::env::current_dir().unwrap().join("first.md"),
+            std::env::current_dir().unwrap().join("zażółć.md"),
         ];
         assert!(matches!(try_forward(&endpoint, &files), ForwardResult::Forwarded));
         assert!(matches!(try_forward(&endpoint, &[]), ForwardResult::Forwarded));
@@ -263,6 +264,24 @@ mod tests {
         assert_eq!(second, IpcRequest::Focus);
 
         server.shutdown();
+    }
+
+    #[test]
+    fn relative_file_is_resolved_in_sending_process() {
+        const KEY:&str="MDFAST_TEST_FORWARD_ENDPOINT";
+        if let Ok(endpoint)=std::env::var(KEY) {
+            assert!(matches!(try_forward(&endpoint,&["notes.md".into()]),ForwardResult::Forwarded));
+            return;
+        }
+        let endpoint=unique_endpoint();
+        let server=IpcServer::bind(&endpoint).unwrap();
+        let dir=std::env::temp_dir();
+        let result=std::process::Command::new(std::env::current_exe().unwrap())
+            .current_dir(&dir).env(KEY,endpoint)
+            .args(["--exact","tests::relative_file_is_resolved_in_sending_process"]).output().unwrap();
+        assert!(result.status.success());
+        let request=server.receiver().recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(request,IpcRequest::OpenFiles(vec![dir.join("notes.md")]));
     }
 
     #[test]
