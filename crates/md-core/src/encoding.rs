@@ -32,11 +32,7 @@ impl LineEnding {
     }
 
     pub fn os_default() -> Self {
-        if cfg!(windows) {
-            Self::CrLf
-        } else {
-            Self::Lf
-        }
+        if cfg!(windows) { Self::CrLf } else { Self::Lf }
     }
 
     /// Detects the dominant line ending by sampling the leading 64 KiB.
@@ -170,7 +166,11 @@ pub fn decode_with(bytes: &[u8], encoding: TextEncoding) -> Result<DecodedText, 
 
 /// Encodes UTF-8 text back into the locked encoding and optional UTF-8 BOM.
 /// Fails rather than substituting unmappable characters silently.
-pub fn encode_with(text: &str, encoding: TextEncoding, has_bom: bool) -> Result<Vec<u8>, CoreError> {
+pub fn encode_with(
+    text: &str,
+    encoding: TextEncoding,
+    has_bom: bool,
+) -> Result<Vec<u8>, CoreError> {
     match encoding {
         TextEncoding::Utf8 => {
             let mut out = Vec::with_capacity(text.len() + if has_bom { UTF8_BOM.len() } else { 0 });

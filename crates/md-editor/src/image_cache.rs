@@ -315,7 +315,13 @@ impl ImageCache {
                 let mut agent: Option<ureq::Agent> = None;
                 while let Ok(req) = req_rx.recv() {
                     let result = load_and_decode(&req, &mut agent);
-                    if res_tx.send(DecodedImage { key: req.key, result }).is_err() {
+                    if res_tx
+                        .send(DecodedImage {
+                            key: req.key,
+                            result,
+                        })
+                        .is_err()
+                    {
                         break;
                     }
                 }
@@ -336,7 +342,8 @@ fn load_and_decode(
     } else {
         let path = resolve_local_image_path(&req.url, req.base_dir.as_deref())
             .ok_or_else(|| DecodeError::Message("Invalid image path".to_owned()))?;
-        let meta = fs::metadata(&path).map_err(|_| DecodeError::Message("File not found".to_owned()))?;
+        let meta =
+            fs::metadata(&path).map_err(|_| DecodeError::Message("File not found".to_owned()))?;
         if meta.len() > MAX_DOWNLOAD_BYTES {
             return Err(DecodeError::Message("Image exceeds 10 MB limit".to_owned()));
         }
@@ -711,12 +718,30 @@ mod tests {
             resolve_local_image_path("img/my%20pic.png?raw=true#gh-dark-mode-only", Some(base)),
             Some(PathBuf::from("/docs/project").join("img/my pic.png"))
         );
-        assert_eq!(resolve_local_image_path("javascript:alert(1)", Some(base)), None);
-        assert_eq!(resolve_local_image_path("data:image/png;base64,abc", Some(base)), None);
-        assert_eq!(resolve_local_image_path("file://attacker/share/img.png", Some(base)), None);
-        assert_eq!(resolve_local_image_path(r"\\attacker\share\img.png", Some(base)), None);
-        assert_eq!(resolve_local_image_path("%5c%5cattacker%5cshare%5cimg.png", Some(base)), None);
-        assert_eq!(resolve_local_image_path("//attacker/share/img.png", Some(base)), None);
+        assert_eq!(
+            resolve_local_image_path("javascript:alert(1)", Some(base)),
+            None
+        );
+        assert_eq!(
+            resolve_local_image_path("data:image/png;base64,abc", Some(base)),
+            None
+        );
+        assert_eq!(
+            resolve_local_image_path("file://attacker/share/img.png", Some(base)),
+            None
+        );
+        assert_eq!(
+            resolve_local_image_path(r"\\attacker\share\img.png", Some(base)),
+            None
+        );
+        assert_eq!(
+            resolve_local_image_path("%5c%5cattacker%5cshare%5cimg.png", Some(base)),
+            None
+        );
+        assert_eq!(
+            resolve_local_image_path("//attacker/share/img.png", Some(base)),
+            None
+        );
     }
 
     #[test]
@@ -731,7 +756,9 @@ mod tests {
 
     #[test]
     fn detects_svg_bytes() {
-        assert!(looks_like_svg_bytes(b"  <svg xmlns='http://www.w3.org/2000/svg'></svg>"));
+        assert!(looks_like_svg_bytes(
+            b"  <svg xmlns='http://www.w3.org/2000/svg'></svg>"
+        ));
         assert!(looks_like_svg_bytes(b"<?xml version='1.0'?><svg></svg>"));
         assert!(!looks_like_svg_bytes(b"\x89PNG\r\n\x1a\n"));
     }
@@ -744,7 +771,9 @@ mod tests {
         let segs = split_inline_segments("Tutaj jest ![ikona](local-badge.svg) w zdaniu.").unwrap();
         assert_eq!(segs.len(), 3);
         assert_eq!(segs[0], InlineSegment::Text("Tutaj jest ".to_owned()));
-        assert!(matches!(&segs[1], InlineSegment::Image(img) if img.alt == "ikona" && img.url == "local-badge.svg"));
+        assert!(
+            matches!(&segs[1], InlineSegment::Image(img) if img.alt == "ikona" && img.url == "local-badge.svg")
+        );
         assert_eq!(segs[2], InlineSegment::Text(" w zdaniu.".to_owned()));
     }
 

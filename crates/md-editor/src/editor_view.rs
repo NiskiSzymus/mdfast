@@ -10,7 +10,11 @@ use gpui_kit::{
     Style, TextAlign, TextRun, UnderlineStyle, Window, fill, font, point, px, size,
 };
 use md_core::{CoreError, Document, Selection, TextEncoding};
-use regex::RegexBuilder;
+mod navigation;
+mod search;
+use navigation::{
+    next_char_boundary, next_word_boundary, prev_char_boundary, prev_word_boundary, word_range_at,
+};
 
 use crate::code_highlight::highlight_code_line;
 use crate::highlight::{HighlightResult, LineSpan, TokenKind};
@@ -28,7 +32,6 @@ use crate::read_rope_line_into;
 use crate::svg_render::{DiagramCache, hash_diagram};
 use crate::theme::EditorTheme;
 
-const DISPLAY_MATCH_LIMIT: usize = 10_000;
 const OVERSCAN_LINES: usize = 6;
 const TEXT_PADDING_X: f32 = 16.0;
 const TEXT_PADDING_Y: f32 = 12.0;
@@ -101,7 +104,10 @@ struct LayoutCache {
 
 impl LayoutCache {
     fn line_height_for(&self, line: usize, default_lh: f32) -> f32 {
-        self.height_overrides.get(&line).copied().unwrap_or(default_lh)
+        self.height_overrides
+            .get(&line)
+            .copied()
+            .unwrap_or(default_lh)
     }
 
     fn set_measured_height(&mut self, line: usize, measured_h: f32, default_lh: f32) {
@@ -219,13 +225,13 @@ pub struct EditorBuffer {
     pub highlight: Option<HighlightResult>,
     highlight_requested_version: Option<u64>,
     highlight_requested_range: Range<usize>,
-    word_count_source: Option<(u64,crop::Rope)>,
+    word_count_source: Option<(u64, crop::Rope)>,
     cached_word_count: usize,
     outline_version: Option<u64>,
     cached_outline: Vec<OutlineEntry>,
     block_index: LiveBlockIndex,
     block_index_valid: bool,
-    indexed_lines:usize,
+    indexed_lines: usize,
     diagrams: Rc<RefCell<DiagramCache>>,
     images: Rc<RefCell<ImageCache>>,
     pub remote_image_policy: RemoteImagePolicy,
@@ -265,7 +271,7 @@ impl EditorBuffer {
             cached_outline: Vec::new(),
             block_index: LiveBlockIndex::default(),
             block_index_valid: false,
-            indexed_lines:0,
+            indexed_lines: 0,
             diagrams: Rc::new(RefCell::new(DiagramCache::new())),
             images: Rc::new(RefCell::new(ImageCache::new())),
             remote_image_policy: RemoteImagePolicy::Auto,
@@ -284,21 +290,29 @@ impl EditorBuffer {
             // Plain edits outside indexed blocks cannot affect other rows.
             // Rebuild for potential fences, math delimiters, tables, row
             // count changes and missed revisions (including compound undo).
-            let rope=self.doc.rope();
-            let can_reuse=self.block_index_valid && self.indexed_lines==rope.line_len()
-                && self.doc.change_since(self.block_index.version).is_some_and(|change|{
-                    let row=change.start_point.row;
-                    if change.old_end_point.row!=row || change.new_end_point.row!=row
-                        || self.block_index.group_for_line(row).is_some() {return false;}
-                    let text=read_line_string(rope,row);
-                    let trimmed=text.trim_start();
-                    !text.contains('|') && !trimmed.starts_with(['~','`','$'])
-                });
+            let rope = self.doc.rope();
+            let can_reuse = self.block_index_valid
+                && self.indexed_lines == rope.line_len()
+                && self
+                    .doc
+                    .change_since(self.block_index.version)
+                    .is_some_and(|change| {
+                        let row = change.start_point.row;
+                        if change.old_end_point.row != row
+                            || change.new_end_point.row != row
+                            || self.block_index.group_for_line(row).is_some()
+                        {
+                            return false;
+                        }
+                        let text = read_line_string(rope, row);
+                        let trimmed = text.trim_start();
+                        !text.contains('|') && !trimmed.starts_with(['~', '`', '$'])
+                    });
             if can_reuse {
-                self.block_index.version=ver;
+                self.block_index.version = ver;
             } else {
                 self.block_index = LiveBlockIndex::build(rope, ver);
-                self.indexed_lines=rope.line_len();
+                self.indexed_lines = rope.line_len();
             }
             self.block_index_valid = true;
         }
@@ -379,8 +393,8 @@ impl EditorBuffer {
         let res = self.doc.save_to(target);
         if res.is_ok() {
             self.external_change_pending = false;
-        } else if matches!(res,Err(CoreError::ExternalChange)) {
-            self.external_change_pending=true;
+        } else if matches!(res, Err(CoreError::ExternalChange)) {
+            self.external_change_pending = true;
         }
         res
     }
@@ -393,28 +407,34 @@ impl EditorBuffer {
         self.reload(Some(encoding), false)
     }
 
-    pub fn discard_and_reload(&mut self, encoding:Option<TextEncoding>) -> Result<(),CoreError> {
+    pub fn discard_and_reload(&mut self, encoding: Option<TextEncoding>) -> Result<(), CoreError> {
         self.reload(encoding, true)
     }
 
-    fn reload(&mut self,encoding:Option<TextEncoding>,discard:bool) -> Result<(),CoreError> {
-        if self.read_only {return Ok(());}
-        let Some(path)=self.doc.path() else {
-            if let Some(enc)=encoding {self.doc.set_encoding(enc);}
+    fn reload(&mut self, encoding: Option<TextEncoding>, discard: bool) -> Result<(), CoreError> {
+        if self.read_only {
+            return Ok(());
+        }
+        let Some(path) = self.doc.path() else {
+            if let Some(enc) = encoding {
+                self.doc.set_encoding(enc);
+            }
             return Ok(());
         };
-        if self.doc.is_dirty() && !discard {return Err(CoreError::UnsavedChanges);}
-        let doc=match encoding {
-            Some(enc)=>Document::open_with_encoding(path,enc)?,
-            None=>Document::open(path)?,
+        if self.doc.is_dirty() && !discard {
+            return Err(CoreError::UnsavedChanges);
+        }
+        let doc = match encoding {
+            Some(enc) => Document::open_with_encoding(path, enc)?,
+            None => Document::open(path)?,
         };
-        self.doc=doc;
-        self.external_change_pending=false;
-        self.block_index_valid=false;
-        self.outline_version=None;
-        self.word_count_source=None;
-        self.highlight=None;
-        self.highlight_requested_version=None;
+        self.doc = doc;
+        self.external_change_pending = false;
+        self.block_index_valid = false;
+        self.outline_version = None;
+        self.word_count_source = None;
+        self.highlight = None;
+        self.highlight_requested_version = None;
         self.layout.borrow_mut().height_overrides.clear();
         self.refresh_find_if_active();
         Ok(())
@@ -498,31 +518,33 @@ impl EditorBuffer {
 
     /// Count whole rows on each side of an edit so joining/splitting words is exact.
     pub fn word_count(&mut self) -> usize {
-        fn count(rope:&crop::Rope, start:usize, end:usize)->usize {
-            let from=line_byte_start(rope,start);
-            let until=line_byte_start(rope,end);
-            let mut in_word=false;
-            let mut words=0;
+        fn count(rope: &crop::Rope, start: usize, end: usize) -> usize {
+            let from = line_byte_start(rope, start);
+            let until = line_byte_start(rope, end);
+            let mut in_word = false;
+            let mut words = 0;
             for ch in rope.byte_slice(from..until).chars() {
-                let word=!ch.is_whitespace();
-                if word && !in_word { words+=1; }
-                in_word=word;
+                let word = !ch.is_whitespace();
+                if word && !in_word {
+                    words += 1;
+                }
+                in_word = word;
             }
             words
         }
-        let ver=self.doc.version();
-        let rope=self.doc.rope();
-        let total=match &self.word_count_source {
-            Some((v,_)) if *v==ver => return self.cached_word_count,
-            Some((v,old)) if let Some(change)=self.doc.change_since(*v) => {
-                let start=change.start_point.row;
-                self.cached_word_count - count(old,start,change.old_end_point.row+1)
-                    + count(rope,start,change.new_end_point.row+1)
+        let ver = self.doc.version();
+        let rope = self.doc.rope();
+        let total = match &self.word_count_source {
+            Some((v, _)) if *v == ver => return self.cached_word_count,
+            Some((v, old)) if let Some(change) = self.doc.change_since(*v) => {
+                let start = change.start_point.row;
+                self.cached_word_count - count(old, start, change.old_end_point.row + 1)
+                    + count(rope, start, change.new_end_point.row + 1)
             }
-            _=>count(rope,0,rope.line_len())
+            _ => count(rope, 0, rope.line_len()),
         };
-        self.word_count_source=Some((ver,self.doc.snapshot()));
-        self.cached_word_count=total;
+        self.word_count_source = Some((ver, self.doc.snapshot()));
+        self.cached_word_count = total;
         total
     }
 
@@ -531,12 +553,7 @@ impl EditorBuffer {
         let head = self.doc.selection().head.min(self.doc.byte_len());
         let line = self.doc.rope().line_of_byte(head);
         let line_start = self.doc.rope().byte_of_line(line);
-        let col = self
-            .doc
-            .rope()
-            .byte_slice(line_start..head)
-            .chars()
-            .count();
+        let col = self.doc.rope().byte_slice(line_start..head).chars().count();
         (line + 1, col + 1)
     }
 
@@ -599,7 +616,9 @@ impl EditorBuffer {
         if prefix_len > 0 && col >= prefix_len {
             self.live_line_unselected = false;
             if is_empty_marker {
-                let _ = self.doc.replace_range(line_start, line_start + line.len(), "");
+                let _ = self
+                    .doc
+                    .replace_range(line_start, line_start + line.len(), "");
             } else {
                 let _ = self.doc.insert_at_selection(&format!("\n{continuation}"));
             }
@@ -622,7 +641,13 @@ impl EditorBuffer {
         }
         let (s, e) = sel.range();
         let start_line = self.doc.rope().line_of_byte(s);
-        let end_probe = if e > s && self.doc.rope().byte_of_line(self.doc.rope().line_of_byte(e)) == e {
+        let end_probe = if e > s
+            && self
+                .doc
+                .rope()
+                .byte_of_line(self.doc.rope().line_of_byte(e))
+                == e
+        {
             e.saturating_sub(1)
         } else {
             e
@@ -660,7 +685,13 @@ impl EditorBuffer {
         let sel = self.doc.selection();
         let (s, e) = sel.range();
         let start_line = self.doc.rope().line_of_byte(s);
-        let end_probe = if e > s && self.doc.rope().byte_of_line(self.doc.rope().line_of_byte(e)) == e {
+        let end_probe = if e > s
+            && self
+                .doc
+                .rope()
+                .byte_of_line(self.doc.rope().line_of_byte(e))
+                == e
+        {
             e.saturating_sub(1)
         } else {
             e
@@ -687,7 +718,9 @@ impl EditorBuffer {
             }
         }
         if removed_total > 0 {
-            let new_s = s.saturating_sub(removed_first).max(self.doc.rope().byte_of_line(start_line));
+            let new_s = s
+                .saturating_sub(removed_first)
+                .max(self.doc.rope().byte_of_line(start_line));
             let new_e = e.saturating_sub(removed_total).max(new_s);
             let (anchor, head) = if sel.head >= sel.anchor {
                 (new_s, new_e)
@@ -866,90 +899,6 @@ impl EditorBuffer {
         Some(self.doc.rope().byte_slice(s..e).to_string())
     }
 
-    pub fn move_left(&mut self, extend: bool) {
-        let sel = self.doc.selection();
-        let new_head = if !extend && !sel.is_collapsed() {
-            sel.range().0
-        } else {
-            prev_char_boundary(self.doc.rope(), sel.head)
-        };
-        self.set_caret(new_head, extend);
-    }
-
-    pub fn move_right(&mut self, extend: bool) {
-        let sel = self.doc.selection();
-        let new_head = if !extend && !sel.is_collapsed() {
-            sel.range().1
-        } else {
-            next_char_boundary(self.doc.rope(), sel.head)
-        };
-        self.set_caret(new_head, extend);
-    }
-
-    pub fn move_word_left(&mut self, extend: bool) {
-        let head = self.doc.selection().head;
-        let target = prev_word_boundary(self.doc.rope(), head);
-        self.set_caret(target, extend);
-    }
-
-    pub fn move_word_right(&mut self, extend: bool) {
-        let head = self.doc.selection().head;
-        let target = next_word_boundary(self.doc.rope(), head);
-        self.set_caret(target, extend);
-    }
-
-    pub fn move_vertical(&mut self, delta_lines: isize, extend: bool) {
-        let head = self.doc.selection().head.min(self.doc.byte_len());
-        let cur_line = self.doc.rope().line_of_byte(head);
-        let line_start = self.doc.rope().byte_of_line(cur_line);
-        let col_chars = self
-            .doc
-            .rope()
-            .byte_slice(line_start..head)
-            .chars()
-            .count();
-
-        let total = self.doc.line_count().max(1);
-        let target_line = (cur_line as isize + delta_lines).clamp(0, (total - 1) as isize) as usize;
-        let target_start = self.doc.rope().byte_of_line(target_line);
-        if target_line == self.doc.rope().line_len() {
-            self.set_caret(target_start, extend);
-            return;
-        }
-        let target_slice = self.doc.rope().line(target_line);
-        let mut offset = target_start;
-        for (idx, ch) in target_slice.chars().enumerate() {
-            if idx >= col_chars {
-                break;
-            }
-            offset += ch.len_utf8();
-        }
-        self.set_caret(offset, extend);
-    }
-
-    pub fn move_line_start(&mut self, extend: bool) {
-        let head = self.doc.selection().head.min(self.doc.byte_len());
-        let line = self.doc.rope().line_of_byte(head);
-        let start = self.doc.rope().byte_of_line(line);
-        self.set_caret(start, extend);
-    }
-
-    pub fn move_line_end(&mut self, extend: bool) {
-        let head = self.doc.selection().head.min(self.doc.byte_len());
-        let line = self.doc.rope().line_of_byte(head);
-        let start = self.doc.rope().byte_of_line(line);
-        let len = if line < self.doc.rope().line_len() { self.doc.rope().line(line).byte_len() } else { 0 };
-        self.set_caret(start + len, extend);
-    }
-
-    pub fn move_doc_start(&mut self, extend: bool) {
-        self.set_caret(0, extend);
-    }
-
-    pub fn move_doc_end(&mut self, extend: bool) {
-        self.set_caret(self.doc.byte_len(), extend);
-    }
-
     pub fn page_lines(&self) -> isize {
         let h = f32::from(self.layout.borrow().last_bounds.size.height);
         let rows = ((h - TEXT_PADDING_Y * 2.0) / self.line_height).floor() as isize;
@@ -964,7 +913,8 @@ impl EditorBuffer {
     pub fn max_scroll_y(&self) -> f64 {
         let cache = self.layout.borrow();
         let viewport_h = f32::from(cache.last_bounds.size.height) as f64;
-        let line_estimate = (cache.total_doc_height(self.doc.line_count().max(1), self.line_height)
+        let line_estimate = (cache
+            .total_doc_height(self.doc.line_count().max(1), self.line_height)
             + TEXT_PADDING_Y as f64 * 2.0
             - viewport_h)
             .max(0.0);
@@ -1013,7 +963,10 @@ impl EditorBuffer {
         };
         let x = f32::from(pos.x);
         let y = f32::from(pos.y);
-        x >= sb.track_x && x <= sb.track_x + sb.track_w && y >= sb.track_y && y <= sb.track_y + sb.track_h
+        x >= sb.track_x
+            && x <= sb.track_x + sb.track_w
+            && y >= sb.track_y
+            && y <= sb.track_y + sb.track_h
     }
 
     /// Handles left mouse-down on the vertical scrollbar track or thumb.
@@ -1050,9 +1003,12 @@ impl EditorBuffer {
     /// Returns `true` if the click triggered an image load.
     pub fn handle_click(&mut self, pos: Point<Pixels>, extend: bool) -> bool {
         if !extend {
-            let img_hit = self.layout.borrow().image_hits.iter().find_map(|ih| {
-                ih.bounds.contains(&pos).then_some(ih.key)
-            });
+            let img_hit = self
+                .layout
+                .borrow()
+                .image_hits
+                .iter()
+                .find_map(|ih| ih.bounds.contains(&pos).then_some(ih.key));
             if let Some(key) = img_hit {
                 self.images.borrow_mut().allow_and_retry(key);
                 return true;
@@ -1081,7 +1037,11 @@ impl EditorBuffer {
         let replacement = if checked { "[ ]" } else { "[x]" };
         if self
             .doc
-            .replace_range(line_start + range.start, line_start + range.end, replacement)
+            .replace_range(
+                line_start + range.start,
+                line_start + range.end,
+                replacement,
+            )
             .is_err()
         {
             return false;
@@ -1093,6 +1053,7 @@ impl EditorBuffer {
         });
         self.live_line_unselected = true;
         self.block_index_valid = false;
+        self.refresh_find_if_active();
         true
     }
 
@@ -1142,7 +1103,10 @@ impl EditorBuffer {
         };
         drop(cache);
 
-        let line_idx = self.doc.rope().line_of_byte(doc_offset.min(self.doc.byte_len()));
+        let line_idx = self
+            .doc
+            .rope()
+            .line_of_byte(doc_offset.min(self.doc.byte_len()));
         let line_start = self.doc.rope().byte_of_line(line_idx);
         let mut line = String::new();
         read_rope_line_into(self.doc.rope(), line_idx, &mut line);
@@ -1177,7 +1141,9 @@ impl EditorBuffer {
         } else if let Some(shaped) = &best_row.shaped {
             let local_x = (pos.x - best_row.text_x).max(px(0.0));
             let rel_byte = shaped.closest_index_for_x(local_x);
-            let max_rel = best_row.seg_byte_end.saturating_sub(best_row.seg_byte_start);
+            let max_rel = best_row
+                .seg_byte_end
+                .saturating_sub(best_row.seg_byte_start);
             let clamped_rel = rel_byte.min(max_rel);
             if let Some(live_map) = &best_row.live_map {
                 let doc_rel = live_map.display_to_doc_offset(best_row.seg_byte_start + clamped_rel);
@@ -1188,273 +1154,6 @@ impl EditorBuffer {
         } else {
             Some(best_row.doc_line_start)
         }
-    }
-
-    pub fn set_line_ending(&mut self, ending:md_core::LineEnding) {
-        if self.read_only {return;}
-        self.doc.set_line_ending(ending);
-        self.refresh_find_if_stale();
-    }
-
-    fn refresh_find_if_stale(&mut self) {
-        if self.find_version != self.doc.version() {
-            self.refresh_find_if_active();
-        }
-    }
-
-    pub fn set_find_query(&mut self, query: String) {
-        self.find_query = query;
-        self.recompute_find_matches();
-        if !self.find_matches.is_empty() {
-            let head = self.doc.selection().head;
-            let idx = self
-                .find_matches
-                .iter()
-                .position(|r| r.start >= head)
-                .unwrap_or(0);
-            self.active_match = Some(idx);
-            self.jump_to_match(idx);
-        } else {
-            self.active_match = None;
-        }
-    }
-
-    pub fn find_next(&mut self) {
-        self.refresh_find_if_stale();
-        if self.find_matches.is_empty() {
-            return;
-        }
-        let next = self
-            .active_match
-            .map(|i| (i + 1) % self.find_matches.len())
-            .unwrap_or(0);
-        self.active_match = Some(next);
-        self.jump_to_match(next);
-    }
-
-    pub fn find_prev(&mut self) {
-        self.refresh_find_if_stale();
-        if self.find_matches.is_empty() {
-            return;
-        }
-        let prev = self
-            .active_match
-            .map(|i| (i + self.find_matches.len() - 1) % self.find_matches.len())
-            .unwrap_or(0);
-        self.active_match = Some(prev);
-        self.jump_to_match(prev);
-    }
-
-    pub fn toggle_case_sensitive(&mut self) {
-        self.find_case_sensitive = !self.find_case_sensitive;
-        self.recompute_find_matches();
-        self.active_match = (!self.find_matches.is_empty()).then_some(0);
-    }
-
-    pub fn toggle_regex(&mut self) {
-        self.find_regex = !self.find_regex;
-        self.recompute_find_matches();
-        self.active_match = (!self.find_matches.is_empty()).then_some(0);
-    }
-
-    pub fn replace_current(&mut self) -> bool {
-        self.refresh_find_if_stale();
-        if self.read_only {
-            return false;
-        }
-        let Some(idx) = self.active_match else {
-            return false;
-        };
-        let Some(range) = self.find_matches.get(idx).cloned() else {
-            return false;
-        };
-        let replacement = self.replace_query.clone();
-        if self.doc.replace_range(range.start, range.end, &replacement).is_ok() {
-            self.recompute_find_matches();
-            if self.find_matches.is_empty() {
-                self.active_match = None;
-            } else {
-                let next = idx.min(self.find_matches.len() - 1);
-                self.active_match = Some(next);
-                self.jump_to_match(next);
-            }
-            true
-        } else {
-            false
-        }
-    }
-
-    pub fn replace_all(&mut self) -> usize {
-        self.refresh_find_if_stale();
-        if self.read_only || self.find_matches.is_empty() {
-            return 0;
-        }
-        if self.find_matches.len() == DISPLAY_MATCH_LIMIT {
-            self.collect_matches(usize::MAX);
-        }
-        let count = self.find_matches.len();
-        if self.doc.replace_matches(&self.find_matches, &self.replace_query).is_err() {
-            self.recompute_find_matches();
-            return 0;
-        }
-        self.recompute_find_matches();
-        self.active_match = None;
-        count
-    }
-
-    pub fn clear_find(&mut self) {
-        self.find_query.clear();
-        self.replace_query.clear();
-        self.find_error = None;
-        self.find_matches.clear();
-        self.active_match = None;
-    }
-
-    fn refresh_find_if_active(&mut self) {
-        if !self.find_query.is_empty() {
-            self.recompute_find_matches();
-            if self.find_matches.is_empty() {
-                self.active_match = None;
-            } else if let Some(idx) = self.active_match {
-                self.active_match = Some(idx.min(self.find_matches.len() - 1));
-            }
-        }
-    }
-
-    fn recompute_find_matches(&mut self) {
-        self.collect_matches(DISPLAY_MATCH_LIMIT);
-    }
-
-    fn collect_matches(&mut self, limit:usize) {
-        self.find_version=self.doc.version();
-        self.find_matches.clear();
-        self.find_error = None;
-        if self.find_query.is_empty() {
-            return;
-        }
-
-        if self.find_regex {
-            let text = self.doc.rope().to_string();
-            match RegexBuilder::new(&self.find_query)
-                .case_insensitive(!self.find_case_sensitive)
-                .build()
-            {
-                Ok(re) => {
-                    for m in re.find_iter(&text) {
-                        if m.start() < m.end() && !inside_crlf(self.doc.rope(),m.start()) && !inside_crlf(self.doc.rope(),m.end()) {
-                            self.find_matches.push(m.start()..m.end());
-                            if self.find_matches.len() >= limit {
-                                break;
-                            }
-                        }
-                    }
-                }
-                Err(err) => {
-                    self.find_error = Some(err.to_string());
-                }
-            }
-            return;
-        }
-
-        // Stream line-by-line so literal Find never allocates a full-document String per keystroke.
-        let rope = self.doc.rope();
-        let total = rope.line_len();
-        let mut line_buf = String::with_capacity(256);
-
-        if self.find_case_sensitive {
-            let needle = &self.find_query;
-            let step = needle.len().max(1);
-            for line_idx in 0..total {
-                crate::read_rope_line_into(rope, line_idx, &mut line_buf);
-                let line_start = rope.byte_of_line(line_idx);
-                let mut offset = 0usize;
-                while let Some(pos) = line_buf[offset..].find(needle) {
-                    let s = offset + pos;
-                    let e = s + needle.len();
-                    self.find_matches.push((line_start + s)..(line_start + e));
-                    if self.find_matches.len() >= limit {
-                        return;
-                    }
-                    offset = s + step;
-                }
-            }
-            return;
-        }
-
-        let needle = self.find_query.to_lowercase();
-        let needle_bytes = needle.len();
-        if needle_bytes == 0 {
-            return;
-        }
-        let mut lower_buf = String::with_capacity(256);
-        for line_idx in 0..total {
-            crate::read_rope_line_into(rope, line_idx, &mut line_buf);
-            let line_start = rope.byte_of_line(line_idx);
-            lower_buf.clear();
-            for ch in line_buf.chars() {
-                for lc in ch.to_lowercase() {
-                    lower_buf.push(lc);
-                }
-            }
-            if lower_buf.len() == line_buf.len() {
-                let mut offset = 0usize;
-                while let Some(pos) = lower_buf[offset..].find(&needle) {
-                    let s = offset + pos;
-                    let e = s + needle_bytes;
-                    if line_buf.is_char_boundary(s) && line_buf.is_char_boundary(e) {
-                        self.find_matches.push((line_start + s)..(line_start + e));
-                        if self.find_matches.len() >= limit {
-                            return;
-                        }
-                    }
-                    offset = s + needle_bytes.max(1);
-                }
-            } else {
-                let mut offset = 0usize;
-                while let Some(pos) = line_buf[offset..].find(&self.find_query) {
-                    let s = offset + pos;
-                    let e = s + self.find_query.len();
-                    self.find_matches.push((line_start + s)..(line_start + e));
-                    if self.find_matches.len() >= limit {
-                        return;
-                    }
-                    offset = s + self.find_query.len().max(1);
-                }
-            }
-        }
-    }
-
-    fn jump_to_match(&mut self, idx: usize) {
-        if let Some(range) = self.find_matches.get(idx).cloned() {
-            let _ = self.doc.set_selection(Selection {
-                anchor: range.start,
-                head: range.end,
-            });
-            // Keep the matched line rendered in Live Preview instead of flipping it to raw edit mode.
-            if self.view_mode == ViewMode::Live {
-                self.live_line_unselected = true;
-            }
-            let target_line = self
-                .doc
-                .rope()
-                .line_of_byte(range.start.min(self.doc.byte_len()));
-            self.center_line_in_viewport(target_line);
-        }
-    }
-
-    fn set_caret(&mut self, head: usize, extend: bool) {
-        self.live_line_unselected = false;
-        let clamped = head.min(self.doc.byte_len());
-        let anchor = if extend {
-            self.doc.selection().anchor
-        } else {
-            clamped
-        };
-        let _ = self.doc.set_selection(Selection {
-            anchor,
-            head: clamped,
-        });
-        self.ensure_caret_visible();
     }
 }
 
@@ -1511,7 +1210,10 @@ impl EditorCanvas {
             active_match: buffer.active_match,
             diagrams: Rc::clone(&buffer.diagrams),
             images: Rc::clone(&buffer.images),
-            doc_base_dir: buffer.doc.path().and_then(|p| p.parent().map(Path::to_path_buf)),
+            doc_base_dir: buffer
+                .doc
+                .path()
+                .and_then(|p| p.parent().map(Path::to_path_buf)),
             remote_image_policy: buffer.remote_image_policy,
             remote_image_policy_ready: buffer.remote_image_policy_ready,
             layout: Rc::clone(&buffer.layout),
@@ -1539,7 +1241,10 @@ impl Element for EditorCanvas {
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         let style = Style {
-            size: size(gpui_kit::relative(1.0).into(), gpui_kit::relative(1.0).into()),
+            size: size(
+                gpui_kit::relative(1.0).into(),
+                gpui_kit::relative(1.0).into(),
+            ),
             ..Style::default()
         };
         (window.request_layout(style, [], cx), ())
@@ -1595,7 +1300,8 @@ impl Element for EditorCanvas {
         };
 
         let text_origin_x = bounds.origin.x + gutter_width + px(TEXT_PADDING_X);
-        let content_width = (bounds.size.width - gutter_width - px(TEXT_PADDING_X * 2.0)).max(px(64.0));
+        let content_width =
+            (bounds.size.width - gutter_width - px(TEXT_PADDING_X * 2.0)).max(px(64.0));
         let max_wrap_chars = if self.soft_wrap {
             ((f32::from(content_width) / char_advance).floor() as usize).max(16)
         } else {
@@ -1614,7 +1320,11 @@ impl Element for EditorCanvas {
 
         let height_key = HeightCacheKey {
             line_count: total_lines,
-            view_mode: if self.view_mode == ViewMode::Live { 0 } else { 1 },
+            view_mode: if self.view_mode == ViewMode::Live {
+                0
+            } else {
+                1
+            },
             font_size_bits: self.font_size.to_bits(),
             line_height_bits: self.line_height.to_bits(),
         };
@@ -1649,7 +1359,8 @@ impl Element for EditorCanvas {
         let mut painted_rows: Vec<PaintedRow> = Vec::with_capacity(visible_count + OVERSCAN_LINES);
         let mut checkboxes: Vec<CheckboxHit> = Vec::new();
         let mut image_hits: Vec<ImageHit> = Vec::new();
-        let mut measured_heights: Vec<(usize, f32)> = Vec::with_capacity(visible_count + OVERSCAN_LINES);
+        let mut measured_heights: Vec<(usize, f32)> =
+            Vec::with_capacity(visible_count + OVERSCAN_LINES);
         let mut cursor_y = base_y - px(overscan_h);
         let max_y = bounds.origin.y + bounds.size.height + base_lh * 2.0;
         let min_y = bounds.origin.y - base_lh * 6.0;
@@ -1677,8 +1388,14 @@ impl Element for EditorCanvas {
             };
 
             // Collapsed SVG block rendering for inactive Mermaid and display Math blocks.
-            if let LineKind::MermaidLine { group_idx, is_first }
-            | LineKind::MathLine { group_idx, is_first } = &line_kind
+            if let LineKind::MermaidLine {
+                group_idx,
+                is_first,
+            }
+            | LineKind::MathLine {
+                group_idx,
+                is_first,
+            } = &line_kind
             {
                 let group = &self.block_index.groups[*group_idx];
                 let group_active = !suppress_active
@@ -1702,10 +1419,8 @@ impl Element for EditorCanvas {
                                 &body_text,
                                 self.theme.is_dark,
                             );
-                            let rendered = self
-                                .diagrams
-                                .borrow_mut()
-                                .get_or_render(key, &svg_src, 2.0);
+                            let rendered =
+                                self.diagrams.borrow_mut().get_or_render(key, &svg_src, 2.0);
                             if let Some(cached) = rendered {
                                 let max_w = f32::from(content_width).max(120.0);
                                 let scale = (max_w / cached.width as f32).min(1.0);
@@ -1855,7 +1570,9 @@ impl Element for EditorCanvas {
                                     row_h = draw_h;
                                 }
                             }
-                            ImageLookup::Deferred | ImageLookup::Loading | ImageLookup::Failed(_) => {
+                            ImageLookup::Deferred
+                            | ImageLookup::Loading
+                            | ImageLookup::Failed(_) => {
                                 let label = if img.alt.is_empty() {
                                     img.url.as_str()
                                 } else {
@@ -1874,7 +1591,9 @@ impl Element for EditorCanvas {
                                         self.theme.fg_muted,
                                     ),
                                     ImageLookup::Failed(err) => (
-                                        format!("Image unavailable ({err}): {short_label} (click to retry)"),
+                                        format!(
+                                            "Image unavailable ({err}): {short_label} (click to retry)"
+                                        ),
                                         true,
                                         self.theme.diff_remove,
                                     ),
@@ -2010,7 +1729,9 @@ impl Element for EditorCanvas {
                                     &runs,
                                     None,
                                 );
-                                if x > text_origin_x && x + shaped.width > text_origin_x + content_width {
+                                if x > text_origin_x
+                                    && x + shaped.width > text_origin_x + content_width
+                                {
                                     x = text_origin_x;
                                     y += row_h + px(2.0);
                                     row_h = base_lh;
@@ -2112,7 +1833,8 @@ impl Element for EditorCanvas {
                                             None,
                                         );
                                         let pad_x = px(6.0);
-                                        let chip_w = (shaped.width + pad_x * 2.0).min(content_width);
+                                        let chip_w =
+                                            (shaped.width + pad_x * 2.0).min(content_width);
                                         let chip_h = base_lh;
                                         if x > text_origin_x
                                             && x + chip_w > text_origin_x + content_width
@@ -2249,7 +1971,11 @@ impl Element for EditorCanvas {
                             true,
                             false,
                         );
-                        let find_spans = self.live_find_spans(line_start, &live_map, 0..live_map.display_text.len());
+                        let find_spans = self.live_find_spans(
+                            line_start,
+                            &live_map,
+                            0..live_map.display_text.len(),
+                        );
                         let runs = apply_find_to_runs(runs, &find_spans, self.theme);
                         let shaped = window.text_system().shape_line(
                             SharedString::from(live_map.display_text.clone()),
@@ -2267,7 +1993,13 @@ impl Element for EditorCanvas {
                             &live_map.spans,
                             self.theme.inline_code_bg,
                         );
-                        paint_shaped_line(&shaped, point(text_origin_x, cursor_y), h_lh, window, cx);
+                        paint_shaped_line(
+                            &shaped,
+                            point(text_origin_x, cursor_y),
+                            h_lh,
+                            window,
+                            cx,
+                        );
                         if rule {
                             let rb = Bounds {
                                 origin: point(text_origin_x, cursor_y + h_lh + px(2.0)),
@@ -2312,7 +2044,10 @@ impl Element for EditorCanvas {
                         );
                         for d in 0..depth {
                             let bar = Bounds {
-                                origin: point(text_origin_x + px(d as f32 * 14.0), cursor_y + px(2.0)),
+                                origin: point(
+                                    text_origin_x + px(d as f32 * 14.0),
+                                    cursor_y + px(2.0),
+                                ),
                                 size: size(px(3.0), base_lh - px(4.0)),
                             };
                             window.paint_quad(fill(bar, self.theme.quote_bar));
@@ -2329,7 +2064,11 @@ impl Element for EditorCanvas {
                             false,
                             true,
                         );
-                        let find_spans = self.live_find_spans(line_start, &live_map, 0..live_map.display_text.len());
+                        let find_spans = self.live_find_spans(
+                            line_start,
+                            &live_map,
+                            0..live_map.display_text.len(),
+                        );
                         let runs = apply_find_to_runs(runs, &find_spans, self.theme);
                         let shaped = window.text_system().shape_line(
                             SharedString::from(live_map.display_text.clone()),
@@ -2392,7 +2131,11 @@ impl Element for EditorCanvas {
                             false,
                             false,
                         );
-                        let find_spans = self.live_find_spans(line_start, &live_map, 0..live_map.display_text.len());
+                        let find_spans = self.live_find_spans(
+                            line_start,
+                            &live_map,
+                            0..live_map.display_text.len(),
+                        );
                         let runs = apply_find_to_runs(runs, &find_spans, self.theme);
                         let shaped = window.text_system().shape_line(
                             SharedString::from(live_map.display_text.clone()),
@@ -2480,7 +2223,11 @@ impl Element for EditorCanvas {
                             false,
                             false,
                         );
-                        let find_spans = self.live_find_spans(line_start, &live_map, 0..live_map.display_text.len());
+                        let find_spans = self.live_find_spans(
+                            line_start,
+                            &live_map,
+                            0..live_map.display_text.len(),
+                        );
                         let runs = apply_find_to_runs(runs, &find_spans, self.theme);
                         let shaped = window.text_system().shape_line(
                             SharedString::from(live_map.display_text.clone()),
@@ -2550,7 +2297,10 @@ impl Element for EditorCanvas {
                         };
                         window.paint_quad(fill(cb_bounds, border_color));
                         let inner = Bounds {
-                            origin: point(cb_bounds.origin.x + px(1.5), cb_bounds.origin.y + px(1.5)),
+                            origin: point(
+                                cb_bounds.origin.x + px(1.5),
+                                cb_bounds.origin.y + px(1.5),
+                            ),
                             size: size(cb_size - px(3.0), cb_size - px(3.0)),
                         };
                         window.paint_quad(fill(
@@ -2599,11 +2349,19 @@ impl Element for EditorCanvas {
                             &ui_font,
                             &mono_font,
                             self.theme,
-                            if checked { self.theme.fg_muted } else { self.theme.fg },
+                            if checked {
+                                self.theme.fg_muted
+                            } else {
+                                self.theme.fg
+                            },
                             false,
                             false,
                         );
-                        let find_spans = self.live_find_spans(line_start, &live_map, 0..live_map.display_text.len());
+                        let find_spans = self.live_find_spans(
+                            line_start,
+                            &live_map,
+                            0..live_map.display_text.len(),
+                        );
                         let runs = apply_find_to_runs(runs, &find_spans, self.theme);
                         let shaped = window.text_system().shape_line(
                             SharedString::from(live_map.display_text.clone()),
@@ -2768,8 +2526,10 @@ impl Element for EditorCanvas {
                             self.theme,
                         );
                         let row_h = base_lh + px(4.0);
-                        let total_chars: usize = col_widths.iter().sum::<usize>() + col_widths.len() * 3;
-                        let table_w = px((total_chars as f32 * char_advance + 16.0).min(f32::from(content_width)));
+                        let total_chars: usize =
+                            col_widths.iter().sum::<usize>() + col_widths.len() * 3;
+                        let table_w = px((total_chars as f32 * char_advance + 16.0)
+                            .min(f32::from(content_width)));
                         let row_bounds = Bounds {
                             origin: point(text_origin_x, cursor_y),
                             size: size(table_w, row_h),
@@ -2799,7 +2559,11 @@ impl Element for EditorCanvas {
                                 is_header,
                                 false,
                             );
-                            let cell_find = self.live_find_spans(line_start, &cell_map, 0..cell_map.display_text.len());
+                            let cell_find = self.live_find_spans(
+                                line_start,
+                                &cell_map,
+                                0..cell_map.display_text.len(),
+                            );
                             let runs = apply_find_to_runs(runs, &cell_find, self.theme);
                             let shaped = window.text_system().shape_line(
                                 SharedString::from(cell_map.display_text),
@@ -2807,7 +2571,13 @@ impl Element for EditorCanvas {
                                 &runs,
                                 None,
                             );
-                            paint_shaped_line(&shaped, point(cx_off, cursor_y + px(2.0)), base_lh, window, cx);
+                            paint_shaped_line(
+                                &shaped,
+                                point(cx_off, cursor_y + px(2.0)),
+                                base_lh,
+                                window,
+                                cx,
+                            );
                             cx_off += cell_w;
                             if ci + 1 < col_widths.len() {
                                 let vline = Bounds {
@@ -2871,7 +2641,8 @@ impl Element for EditorCanvas {
                                     false,
                                     false,
                                 );
-                                let find_spans = self.live_find_spans(line_start, &live_map, seg.clone());
+                                let find_spans =
+                                    self.live_find_spans(line_start, &live_map, seg.clone());
                                 let runs = apply_find_to_runs(runs, &find_spans, self.theme);
                                 let shaped = window.text_system().shape_line(
                                     SharedString::from(seg_text.to_owned()),
@@ -2889,7 +2660,13 @@ impl Element for EditorCanvas {
                                     &live_map.spans,
                                     self.theme.inline_code_bg,
                                 );
-                                paint_shaped_line(&shaped, point(text_origin_x, cursor_y), base_lh, window, cx);
+                                paint_shaped_line(
+                                    &shaped,
+                                    point(text_origin_x, cursor_y),
+                                    base_lh,
+                                    window,
+                                    cx,
+                                );
                                 painted_rows.push(PaintedRow {
                                     y: cursor_y,
                                     height: base_lh,
@@ -2961,11 +2738,7 @@ impl Element for EditorCanvas {
                                 }
 
                                 let runs = build_raw_text_runs(
-                                    seg_text,
-                                    seg.start,
-                                    line_spans,
-                                    &mono_font,
-                                    self.theme,
+                                    seg_text, seg.start, line_spans, &mono_font, self.theme,
                                 );
                                 let raw_find = self.raw_find_spans(seg_byte_start..seg_byte_end);
                                 let runs = apply_find_to_runs(runs, &raw_find, self.theme);
@@ -2984,9 +2757,8 @@ impl Element for EditorCanvas {
                                     let s = sel_start
                                         .max(seg_byte_start)
                                         .saturating_sub(seg_byte_start);
-                                    let e = sel_end
-                                        .min(seg_byte_end)
-                                        .saturating_sub(seg_byte_start);
+                                    let e =
+                                        sel_end.min(seg_byte_end).saturating_sub(seg_byte_start);
                                     let x0 = text_origin_x + shaped.x_for_index(s);
                                     let mut x1 = text_origin_x + shaped.x_for_index(e);
                                     if sel_end > seg_byte_end && e == seg_text.len() {
@@ -3003,7 +2775,13 @@ impl Element for EditorCanvas {
                                     }
                                 }
 
-                                paint_shaped_line(&shaped, point(text_origin_x, cursor_y), base_lh, window, cx);
+                                paint_shaped_line(
+                                    &shaped,
+                                    point(text_origin_x, cursor_y),
+                                    base_lh,
+                                    window,
+                                    cx,
+                                );
 
                                 // Caret
                                 let caret_in_row = caret >= seg_byte_start
@@ -3142,7 +2920,8 @@ impl EditorCanvas {
         if self.find_matches.is_empty() || seg_display_range.start >= seg_display_range.end {
             return Vec::new();
         }
-        let line_doc_end = doc_line_start + live_map.display_to_doc_offset(live_map.display_text.len());
+        let line_doc_end =
+            doc_line_start + live_map.display_to_doc_offset(live_map.display_text.len());
         let mut out = Vec::new();
         for (mi, mr) in self.find_matches.iter().enumerate() {
             if mr.end <= doc_line_start || mr.start >= line_doc_end {
@@ -3150,8 +2929,12 @@ impl EditorCanvas {
             }
             let ds = live_map.doc_to_display_offset(mr.start.saturating_sub(doc_line_start));
             let de = live_map.doc_to_display_offset(mr.end.saturating_sub(doc_line_start));
-            let s = ds.max(seg_display_range.start).saturating_sub(seg_display_range.start);
-            let e = de.min(seg_display_range.end).saturating_sub(seg_display_range.start);
+            let s = ds
+                .max(seg_display_range.start)
+                .saturating_sub(seg_display_range.start);
+            let e = de
+                .min(seg_display_range.end)
+                .saturating_sub(seg_display_range.start);
             if s < e {
                 out.push((s..e, self.active_match == Some(mi)));
             }
@@ -3767,178 +3550,61 @@ fn build_raw_text_runs(
     runs
 }
 
-fn inside_crlf(rope: &crop::Rope, i: usize) -> bool {
-    i > 0 && i < rope.byte_len() && rope.byte(i-1) == b'\r' && rope.byte(i) == b'\n'
-}
-
-fn prev_char_boundary(rope: &crop::Rope, offset: usize) -> usize {
-    let mut i = offset.min(rope.byte_len());
-    if i == 0 {
-        return 0;
-    }
-    i -= 1;
-    while i > 0 && (!rope.is_char_boundary(i) || inside_crlf(rope, i)) {
-        i -= 1;
-    }
-    i
-}
-
-fn next_char_boundary(rope: &crop::Rope, offset: usize) -> usize {
-    let len = rope.byte_len();
-    let mut i = offset.min(len);
-    if i >= len {
-        return len;
-    }
-    i += 1;
-    while i < len && (!rope.is_char_boundary(i) || inside_crlf(rope, i)) {
-        i += 1;
-    }
-    i
-}
-
-fn is_word_char(ch: char) -> bool {
-    ch.is_alphanumeric() || ch == '_'
-}
-
-fn word_range_at(rope: &crop::Rope, offset: usize) -> Range<usize> {
-    let clamped = offset.min(rope.byte_len());
-    let line_idx = rope.line_of_byte(clamped);
-    let line_start = rope.byte_of_line(line_idx);
-    let mut line = String::new();
-    read_rope_line_into(rope, line_idx, &mut line);
-    if line.is_empty() {
-        return line_start..line_start;
-    }
-
-    let mut rel = clamped.saturating_sub(line_start).min(line.len());
-    while rel > 0 && !line.is_char_boundary(rel) {
-        rel -= 1;
-    }
-
-    let after = line[rel..].chars().next();
-    let before = line[..rel].chars().next_back();
-    let (anchor, class_ch) = match (after, before) {
-        (Some(ch), _) if is_word_char(ch) => (rel, ch),
-        (None | Some(' ' | '\t'), Some(prev)) if is_word_char(prev) => {
-            (rel - prev.len_utf8(), prev)
-        }
-        (Some(ch), _) => (rel, ch),
-        (None, Some(prev)) => (rel - prev.len_utf8(), prev),
-        (None, None) => return line_start..line_start,
-    };
-
-    let same_class = |c: char| {
-        if is_word_char(class_ch) {
-            is_word_char(c)
-        } else if class_ch.is_whitespace() {
-            c.is_whitespace()
-        } else {
-            !is_word_char(c) && !c.is_whitespace()
-        }
-    };
-
-    let mut start = anchor;
-    for (idx, ch) in line[..anchor].char_indices().rev() {
-        if !same_class(ch) {
-            break;
-        }
-        start = idx;
-    }
-
-    let mut end = anchor;
-    for (idx, ch) in line[anchor..].char_indices() {
-        if !same_class(ch) {
-            break;
-        }
-        end = anchor + idx + ch.len_utf8();
-    }
-
-    (line_start + start)..(line_start + end)
-}
-
-fn prev_word_boundary(rope: &crop::Rope, offset: usize) -> usize {
-    let end = offset.min(rope.byte_len());
-    if end == 0 {
-        return 0;
-    }
-    let mut win_start = end.saturating_sub(256);
-    while win_start > 0 && (!rope.is_char_boundary(win_start) || inside_crlf(rope, win_start)) {
-        win_start -= 1;
-    }
-    let text = rope.byte_slice(win_start..end).to_string();
-    let mut pos = end;
-    let mut iter = text.char_indices().rev();
-    while let Some((idx, ch)) = iter.next() {
-        if !ch.is_whitespace() {
-            pos = win_start + idx;
-            let is_word = is_word_char(ch);
-            for (i2, c2) in iter {
-                let w2 = is_word_char(c2);
-                if c2.is_whitespace() || w2 != is_word {
-                    break;
-                }
-                pos = win_start + i2;
-            }
-            break;
-        }
-        pos = win_start + idx;
-    }
-    pos
-}
-
-fn next_word_boundary(rope: &crop::Rope, offset: usize) -> usize {
-    let len = rope.byte_len();
-    let start = offset.min(len);
-    if start >= len {
-        return len;
-    }
-    let mut win_end = (start + 256).min(len);
-    while win_end < len && (!rope.is_char_boundary(win_end) || inside_crlf(rope, win_end)) {
-        win_end += 1;
-    }
-    let text = rope.byte_slice(start..win_end).to_string();
-    let mut iter = text.char_indices().peekable();
-    while let Some(&(idx, ch)) = iter.peek() {
-        if ch.is_whitespace() {
-            iter.next();
-            if iter.peek().is_some_and(|&(_, next_c)| !next_c.is_whitespace()) {
-                return start + idx + ch.len_utf8();
-            }
-        } else {
-            let is_word = is_word_char(ch);
-            for (i2, c2) in iter {
-                let w2 = is_word_char(c2);
-                if c2.is_whitespace() || w2 != is_word {
-                    return start + i2;
-                }
-            }
-            return win_end;
-        }
-    }
-    win_end
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn cursor_rows_include_empty_and_final_lines() {
-        for (src, rows) in [("",1), ("\n",2), ("\r\n",2), ("x\n",2), ("x\r\n",2), ("x",1)] {
+        for (src, rows) in [
+            ("", 1),
+            ("\n", 2),
+            ("\r\n", 2),
+            ("x\n", 2),
+            ("x\r\n", 2),
+            ("x", 1),
+        ] {
             let mut b = EditorBuffer::new(1, Document::from_str_preserving(src));
             assert_eq!(b.doc.line_count(), rows);
             b.move_vertical(1, false);
             b.move_line_end(false);
-            assert_eq!(b.doc.selection().head,src.len());
+            assert_eq!(b.doc.selection().head, src.len());
             b.move_doc_end(false);
             b.move_vertical(100, false);
             b.move_line_end(false);
-            assert_eq!(b.doc.selection().head,src.len());
+            assert_eq!(b.doc.selection().head, src.len());
             assert_eq!(b.cursor_line_col().0, rows);
             b.move_vertical(-100, true);
             assert_eq!(b.cursor_line_col().0, 1);
             b.outline_headings();
         }
+    }
+
+    #[test]
+    fn joining_crlf_lines_preserves_exact_saved_bytes_across_undo_redo() {
+        let file = std::env::temp_dir().join(format!("mdfast-crlf-{}.md", std::process::id()));
+        for backward in [false, true] {
+            let original = b"\xef\xbb\xbfA\r\nB\r\n";
+            std::fs::write(&file, original).unwrap();
+            let mut b = EditorBuffer::new(1, Document::open(&file).unwrap());
+            b.move_line_end(false);
+            if backward {
+                b.move_right(false);
+                b.backspace();
+            } else {
+                b.delete_forward();
+            }
+            b.save_to(&file).unwrap();
+            assert_eq!(std::fs::read(&file).unwrap(), b"\xef\xbb\xbfAB\r\n");
+            b.undo();
+            assert!(b.doc.is_dirty());
+            b.save_to(&file).unwrap();
+            assert_eq!(std::fs::read(&file).unwrap(), original);
+            b.redo();
+            b.save_to(&file).unwrap();
+            assert_eq!(std::fs::read(&file).unwrap(), b"\xef\xbb\xbfAB\r\n");
+        }
+        std::fs::remove_file(file).unwrap();
     }
 
     #[test]
@@ -3948,18 +3614,18 @@ mod tests {
             let mut b = EditorBuffer::new(1, Document::from_str_preserving(&src));
             b.move_line_end(false);
             b.move_right(true);
-            assert_eq!(b.selected_text().as_deref(),Some(sep));
+            assert_eq!(b.selected_text().as_deref(), Some(sep));
             b.move_left(false);
             b.delete_forward();
             assert_eq!(b.doc.rope().to_string(), "ąB");
             b.undo();
-            assert_eq!(b.doc.rope().to_string(),src);
+            assert_eq!(b.doc.rope().to_string(), src);
             b.move_right(false);
             b.backspace();
             assert_eq!(b.doc.rope().to_string(), "ąB");
             b.undo();
             b.move_left(true);
-            assert_eq!(b.selected_text().as_deref(),Some(sep));
+            assert_eq!(b.selected_text().as_deref(), Some(sep));
             b.redo();
             assert_eq!(b.doc.rope().to_string(), "ąB");
         }
@@ -4029,86 +3695,117 @@ mod tests {
 
     #[test]
     fn both_reload_paths_require_explicit_discard_and_preserve_edits_on_io_error() {
-        let path=std::env::temp_dir().join(format!("mdfast-reload-{}.md",std::process::id()));
-        std::fs::write(&path,"old").unwrap();
-        let mut b=EditorBuffer::new(1,Document::open(&path).unwrap());
+        let path = std::env::temp_dir().join(format!("mdfast-reload-{}.md", std::process::id()));
+        std::fs::write(&path, "old").unwrap();
+        let mut b = EditorBuffer::new(1, Document::open(&path).unwrap());
         b.insert_text("local ");
-        assert!(matches!(b.reload_from_disk(),Err(CoreError::UnsavedChanges)));
-        assert!(matches!(b.reload_with_encoding(TextEncoding::Windows1250),Err(CoreError::UnsavedChanges)));
+        assert!(matches!(
+            b.reload_from_disk(),
+            Err(CoreError::UnsavedChanges)
+        ));
+        assert!(matches!(
+            b.reload_with_encoding(TextEncoding::Windows1250),
+            Err(CoreError::UnsavedChanges)
+        ));
         assert!(b.doc.can_undo());
         std::fs::remove_file(&path).unwrap();
         assert!(b.discard_and_reload(None).is_err());
-        assert_eq!(b.doc.rope().to_string(),"local old");
-        std::fs::write(&path,"new").unwrap();
-        b.discard_and_reload(Some(TextEncoding::Windows1250)).unwrap();
-        assert_eq!(b.doc.rope().to_string(),"new");
+        assert_eq!(b.doc.rope().to_string(), "local old");
+        std::fs::write(&path, "new").unwrap();
+        b.discard_and_reload(Some(TextEncoding::Windows1250))
+            .unwrap();
+        assert_eq!(b.doc.rope().to_string(), "new");
         assert!(!b.doc.is_dirty());
         std::fs::remove_file(path).unwrap();
     }
 
     #[test]
     fn cached_index_matches_rebuild_for_prose_and_structural_edits() {
-        let mut b=EditorBuffer::new(1,Document::from_str_preserving("hello\n~~~rust\nbody\n~~~\n|a|b|\n|-|-|\n"));
-        let original=b.ensure_block_index().groups.as_ptr();
+        let mut b = EditorBuffer::new(
+            1,
+            Document::from_str_preserving("hello\n~~~rust\nbody\n~~~\n|a|b|\n|-|-|\n"),
+        );
+        let original = b.ensure_block_index().groups.as_ptr();
         b.insert_text("plain ");
-        assert_eq!(b.ensure_block_index().groups.as_ptr(),original);
-        for (row,text) in [(0,"$$"),(2,"$$"),(1,"~~~"),(4,"text"),(4,"|wide|cell|"),(6,"~~~"),(7,"more\ntext")] {
-            let from=line_byte_start(b.doc.rope(),row);
-            let len=read_line_string(b.doc.rope(),row).len();
-            b.doc.replace_range(from,from+len,text).unwrap();
-            let fresh=LiveBlockIndex::build(b.doc.rope(),b.doc.version());
-            assert_eq!(b.ensure_block_index().groups,fresh.groups);
+        assert_eq!(b.ensure_block_index().groups.as_ptr(), original);
+        for (row, text) in [
+            (0, "$$"),
+            (2, "$$"),
+            (1, "~~~"),
+            (4, "text"),
+            (4, "|wide|cell|"),
+            (6, "~~~"),
+            (7, "more\ntext"),
+        ] {
+            let from = line_byte_start(b.doc.rope(), row);
+            let len = read_line_string(b.doc.rope(), row).len();
+            b.doc.replace_range(from, from + len, text).unwrap();
+            let fresh = LiveBlockIndex::build(b.doc.rope(), b.doc.version());
+            assert_eq!(b.ensure_block_index().groups, fresh.groups);
         }
     }
 
     #[test]
     fn word_count_matches_full_scan_after_split_join_undo_and_skipped_edits() {
-        let mut b=EditorBuffer::new(1,Document::from_str_preserving("hello świat\r\nnext\r\n"));
-        assert_eq!(b.word_count(),3);
-        for (start,end,text) in [(5,6,""),(2,2,"\nnew "),(0,3,""),(0,0,"猫 ")] {
-            b.doc.replace_range(start,end,text).unwrap();
-            assert_eq!(b.word_count(),b.doc.rope().to_string().split_whitespace().count());
+        let mut b = EditorBuffer::new(1, Document::from_str_preserving("hello świat\r\nnext\r\n"));
+        assert_eq!(b.word_count(), 3);
+        for (start, end, text) in [(5, 6, ""), (2, 2, "\nnew "), (0, 3, ""), (0, 0, "猫 ")] {
+            b.doc.replace_range(start, end, text).unwrap();
+            assert_eq!(
+                b.word_count(),
+                b.doc.rope().to_string().split_whitespace().count()
+            );
         }
-        b.undo(); b.undo();
-        assert_eq!(b.word_count(),b.doc.rope().to_string().split_whitespace().count());
-        b.select_all(); b.backspace();
-        assert_eq!(b.word_count(),0);
+        b.undo();
+        b.undo();
+        assert_eq!(
+            b.word_count(),
+            b.doc.rope().to_string().split_whitespace().count()
+        );
+        b.select_all();
+        b.backspace();
+        assert_eq!(b.word_count(), 0);
     }
 
     #[test]
     fn replacement_refreshes_offsets_after_separator_conversion() {
-        for via_editor in [false,true] {
-            let mut b=EditorBuffer::new(1,Document::from_str_preserving("A\nBC"));
+        for via_editor in [false, true] {
+            let mut b = EditorBuffer::new(1, Document::from_str_preserving("A\nBC"));
             b.set_find_query("B".into());
-            b.replace_query="X".into();
-            if via_editor {b.set_line_ending(md_core::LineEnding::CrLf);}
-            else {b.doc.set_line_ending(md_core::LineEnding::CrLf);}
+            b.replace_query = "X".into();
+            if via_editor {
+                b.set_line_ending(md_core::LineEnding::CrLf);
+            } else {
+                b.doc.set_line_ending(md_core::LineEnding::CrLf);
+            }
             assert!(b.replace_current());
-            assert_eq!(b.doc.rope().to_string(),"A\r\nXC");
+            assert_eq!(b.doc.rope().to_string(), "A\r\nXC");
             b.toggle_regex();
             b.set_find_query(r"\n".into());
-            assert_eq!(b.replace_all(),0);
+            assert_eq!(b.replace_all(), 0);
         }
     }
 
     #[test]
     fn replace_all_exceeds_display_cap_in_one_undo_step() {
-        let src=format!("{}\r\na\na","a".repeat(9999));
-        for regex in [false,true] {
-            let mut b=EditorBuffer::new(1,Document::from_str_preserving(&src));
-            if regex { b.toggle_regex(); }
+        let src = format!("{}\r\na\na", "a".repeat(9999));
+        for regex in [false, true] {
+            let mut b = EditorBuffer::new(1, Document::from_str_preserving(&src));
+            if regex {
+                b.toggle_regex();
+            }
             b.set_find_query("a".into());
-            b.replace_query="xx".into();
-            assert_eq!(b.find_matches.len(),DISPLAY_MATCH_LIMIT);
-            let sel=b.doc.selection();
-            assert_eq!(b.replace_all(),10001);
-            assert_eq!(b.doc.rope().to_string(),src.replace('a',"xx"));
+            b.replace_query = "xx".into();
+            assert_eq!(b.find_matches.len(), search::DISPLAY_MATCH_LIMIT);
+            let sel = b.doc.selection();
+            assert_eq!(b.replace_all(), 10001);
+            assert_eq!(b.doc.rope().to_string(), src.replace('a', "xx"));
             b.undo();
-            assert_eq!(b.doc.rope().to_string(),src);
-            assert_eq!(b.doc.selection(),sel);
+            assert_eq!(b.doc.rope().to_string(), src);
+            assert_eq!(b.doc.selection(), sel);
             assert!(!b.doc.is_dirty());
             b.redo();
-            assert_eq!(b.doc.rope().to_string(),src.replace('a',"xx"));
+            assert_eq!(b.doc.rope().to_string(), src.replace('a', "xx"));
         }
     }
 
@@ -4122,7 +3819,10 @@ mod tests {
         assert_eq!(buf.find_matches.len(), 2);
         buf.replace_query = "qux".to_owned();
         assert!(buf.replace_current());
-        assert_eq!(buf.doc.rope().to_string(), "qux bar foo\nbaz item-12 item-34\n");
+        assert_eq!(
+            buf.doc.rope().to_string(),
+            "qux bar foo\nbaz item-12 item-34\n"
+        );
 
         buf.clear_find();
         buf.toggle_regex();
@@ -4163,7 +3863,10 @@ mod tests {
 
     #[test]
     fn toggling_view_mode_clamps_scroll_instead_of_showing_blank_space() {
-        let text = (0..30).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
+        let text = (0..30)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
         let mut buf = EditorBuffer::new(1, Document::from_str_preserving(&text));
         {
             let mut cache = buf.layout.borrow_mut();
@@ -4183,7 +3886,10 @@ mod tests {
 
     #[test]
     fn toggling_wrap_or_lines_in_live_preserves_scroll_position_with_tall_image() {
-        let text = (0..30).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
+        let text = (0..30)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
         let mut buf = EditorBuffer::new(1, Document::from_str_preserving(&text));
         {
             let mut cache = buf.layout.borrow_mut();
@@ -4341,16 +4047,38 @@ mod tests {
 
     #[test]
     fn images_only_render_in_inactive_live_preview_lines() {
-        assert!(should_render_images(ViewMode::Live, false, &LineKind::Normal));
-        assert!(!should_render_images(ViewMode::Live, true, &LineKind::Normal));
-        assert!(!should_render_images(ViewMode::Raw, false, &LineKind::Normal));
-        assert!(!should_render_images(ViewMode::Raw, true, &LineKind::Normal));
-        assert!(!should_render_images(ViewMode::Live, false, &LineKind::HorizontalRule));
+        assert!(should_render_images(
+            ViewMode::Live,
+            false,
+            &LineKind::Normal
+        ));
+        assert!(!should_render_images(
+            ViewMode::Live,
+            true,
+            &LineKind::Normal
+        ));
+        assert!(!should_render_images(
+            ViewMode::Raw,
+            false,
+            &LineKind::Normal
+        ));
+        assert!(!should_render_images(
+            ViewMode::Raw,
+            true,
+            &LineKind::Normal
+        ));
+        assert!(!should_render_images(
+            ViewMode::Live,
+            false,
+            &LineKind::HorizontalRule
+        ));
     }
 
     #[test]
     fn toggle_checkbox_at_preserves_selection_and_respects_read_only() {
         let mut buf = EditorBuffer::new(1, Document::from_str_preserving("- [ ] Task\nOther line"));
+        buf.set_find_query("[ ]".into());
+        assert_eq!(buf.find_matches.len(), 1);
         buf.move_doc_end(false);
         let sel_before = buf.doc.selection();
         let initial_key = HeightCacheKey {
@@ -4375,10 +4103,14 @@ mod tests {
         }
 
         assert!(buf.toggle_checkbox_at(point(px(20.0), px(18.0))));
+        assert!(buf.find_matches.is_empty());
         assert_eq!(buf.doc.rope().to_string(), "- [x] Task\nOther line");
         assert_eq!(buf.doc.selection(), sel_before);
         assert!(buf.live_line_unselected);
-        assert_eq!(buf.layout.borrow().height_key.line_count, buf.doc.line_count());
+        assert_eq!(
+            buf.layout.borrow().height_key.line_count,
+            buf.doc.line_count()
+        );
         assert_eq!(buf.layout.borrow().height_overrides.get(&0), Some(&48.0));
 
         buf.read_only = true;

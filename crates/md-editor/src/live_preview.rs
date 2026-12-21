@@ -60,10 +60,7 @@ pub struct LiveLineMap {
 impl LiveLineMap {
     pub fn display_to_doc_offset(&self, display_byte: usize) -> usize {
         let clamped = display_byte.min(self.display_text.len());
-        self.display_to_doc
-            .get(clamped)
-            .copied()
-            .unwrap_or(clamped)
+        self.display_to_doc.get(clamped).copied().unwrap_or(clamped)
     }
 
     pub fn doc_to_display_offset(&self, doc_byte: usize) -> usize {
@@ -94,10 +91,23 @@ pub struct BlockGroup {
 #[derive(Debug, Clone, PartialEq)]
 pub enum LineKind {
     Normal,
-    Heading { level: u8, content_start: usize },
-    Blockquote { depth: usize, content_start: usize },
-    BulletList { indent_px: f32, content_start: usize },
-    OrderedList { number: String, indent_px: f32, content_start: usize },
+    Heading {
+        level: u8,
+        content_start: usize,
+    },
+    Blockquote {
+        depth: usize,
+        content_start: usize,
+    },
+    BulletList {
+        indent_px: f32,
+        content_start: usize,
+    },
+    OrderedList {
+        number: String,
+        indent_px: f32,
+        content_start: usize,
+    },
     TaskItem {
         checked: bool,
         indent_px: f32,
@@ -106,11 +116,21 @@ pub enum LineKind {
         content_start: usize,
     },
     HorizontalRule,
-    CodeOpen { language: Option<String> },
+    CodeOpen {
+        language: Option<String>,
+    },
     CodeClose,
-    CodeBody { language: Option<String> },
-    MermaidLine { group_idx: usize, is_first: bool },
-    MathLine { group_idx: usize, is_first: bool },
+    CodeBody {
+        language: Option<String>,
+    },
+    MermaidLine {
+        group_idx: usize,
+        is_first: bool,
+    },
+    MathLine {
+        group_idx: usize,
+        is_first: bool,
+    },
     TableRow {
         group_idx: usize,
         cells: Vec<String>,
@@ -435,7 +455,12 @@ pub fn project_inline_line(raw: &str, content_start: usize) -> LiveLineMap {
                 let code_end = search_from + rel_end;
                 let ds = display_text.len();
                 for (off, ch) in slice[search_from..code_end].char_indices() {
-                    push_char(&mut display_text, &mut display_to_doc, ch, start + search_from + off);
+                    push_char(
+                        &mut display_text,
+                        &mut display_to_doc,
+                        ch,
+                        start + search_from + off,
+                    );
                 }
                 let de = display_text.len();
                 if ds < de {
@@ -504,7 +529,12 @@ pub fn project_inline_line(raw: &str, content_start: usize) -> LiveLineMap {
             {
                 let ds = display_text.len();
                 for (off, ch) in slice[label_start..label_end].char_indices() {
-                    push_char(&mut display_text, &mut display_to_doc, ch, start + label_start + off);
+                    push_char(
+                        &mut display_text,
+                        &mut display_to_doc,
+                        ch,
+                        start + label_start + off,
+                    );
                 }
                 let de = display_text.len();
                 if ds < de {
@@ -558,7 +588,12 @@ pub fn project_inline_line(raw: &str, content_start: usize) -> LiveLineMap {
             let inner_end = inner_start + rel_end;
             let ds = display_text.len();
             for (off, ch) in slice[inner_start..inner_end].char_indices() {
-                push_char(&mut display_text, &mut display_to_doc, ch, start + inner_start + off);
+                push_char(
+                    &mut display_text,
+                    &mut display_to_doc,
+                    ch,
+                    start + inner_start + off,
+                );
             }
             let de = display_text.len();
             if ds < de {
@@ -583,7 +618,12 @@ pub fn project_inline_line(raw: &str, content_start: usize) -> LiveLineMap {
             let inner_end = inner_start + rel_end;
             let ds = display_text.len();
             for (off, ch) in slice[inner_start..inner_end].char_indices() {
-                push_char(&mut display_text, &mut display_to_doc, ch, start + inner_start + off);
+                push_char(
+                    &mut display_text,
+                    &mut display_to_doc,
+                    ch,
+                    start + inner_start + off,
+                );
             }
             let de = display_text.len();
             if ds < de {
@@ -611,7 +651,12 @@ pub fn project_inline_line(raw: &str, content_start: usize) -> LiveLineMap {
             let inner_end = inner_start + rel_end;
             let ds = display_text.len();
             for (off, ch) in slice[inner_start..inner_end].char_indices() {
-                push_char(&mut display_text, &mut display_to_doc, ch, start + inner_start + off);
+                push_char(
+                    &mut display_text,
+                    &mut display_to_doc,
+                    ch,
+                    start + inner_start + off,
+                );
             }
             let de = display_text.len();
             if ds < de {
@@ -657,7 +702,8 @@ pub fn is_table_separator(row: &str) -> bool {
     cells.len() >= 2
         && cells.iter().all(|c| {
             let s = c.trim();
-            !s.is_empty() && s.bytes().all(|b| b == b'-' || b == b':' || b == b' ')
+            !s.is_empty()
+                && s.bytes().all(|b| b == b'-' || b == b':' || b == b' ')
                 && s.contains('-')
         })
 }
@@ -730,14 +776,14 @@ pub fn is_unc_or_network_path(raw: &str) -> bool {
 /// Rejects arbitrary OS protocol handlers (`ms-office:`, `ms-msdt:`, `file://`, `javascript:`, etc.).
 pub fn is_safe_external_url(url: &str) -> bool {
     let trimmed = url.trim();
-    if trimmed.is_empty()
-        || trimmed.chars().any(char::is_control)
-        || trimmed.contains('\\')
-    {
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) || trimmed.contains('\\') {
         return false;
     }
     let lower = trimmed.to_ascii_lowercase();
-    if let Some(rest) = lower.strip_prefix("http://").or_else(|| lower.strip_prefix("https://")) {
+    if let Some(rest) = lower
+        .strip_prefix("http://")
+        .or_else(|| lower.strip_prefix("https://"))
+    {
         let host = rest.split(['/', '?', '#']).next().unwrap_or("");
         return !host.is_empty();
     }
@@ -883,15 +929,34 @@ mod tests {
         let raw = "Cześć **zażółć** i [link](https://example.com) oraz `kod` oraz $E=mc^2$.";
         let map = project_inline_line(raw, 0);
         assert_eq!(map.display_text, "Cześć zażółć i link oraz kod oraz E=mc².");
-        assert!(map.spans.iter().any(|s| s.bold && &map.display_text[s.range.clone()] == "zażółć"));
-        assert!(map.spans.iter().any(|s| s.role == LiveStyleRole::Link && &map.display_text[s.range.clone()] == "link"));
-        assert!(map.spans.iter().any(|s| s.role == LiveStyleRole::Code && &map.display_text[s.range.clone()] == "kod"));
-        assert!(map.spans.iter().any(|s| s.role == LiveStyleRole::Math && &map.display_text[s.range.clone()] == "E=mc²"));
+        assert!(
+            map.spans
+                .iter()
+                .any(|s| s.bold && &map.display_text[s.range.clone()] == "zażółć")
+        );
+        assert!(
+            map.spans
+                .iter()
+                .any(|s| s.role == LiveStyleRole::Link
+                    && &map.display_text[s.range.clone()] == "link")
+        );
+        assert!(
+            map.spans
+                .iter()
+                .any(|s| s.role == LiveStyleRole::Code
+                    && &map.display_text[s.range.clone()] == "kod")
+        );
+        assert!(map.spans.iter().any(
+            |s| s.role == LiveStyleRole::Math && &map.display_text[s.range.clone()] == "E=mc²"
+        ));
 
         // Verify clicking start of `zażółć` maps back past `**`.
         let bold_display_start = map.display_text.find("zażółć").unwrap();
         let raw_bold_start = raw.find("zażółć").unwrap();
-        assert_eq!(map.display_to_doc_offset(bold_display_start), raw_bold_start);
+        assert_eq!(
+            map.display_to_doc_offset(bold_display_start),
+            raw_bold_start
+        );
     }
 
     #[test]
@@ -899,7 +964,10 @@ mod tests {
         let idx = LiveBlockIndex::default();
         assert_eq!(
             classify_line(0, "## Nagłówek", &idx),
-            LineKind::Heading { level: 2, content_start: 3 }
+            LineKind::Heading {
+                level: 2,
+                content_start: 3
+            }
         );
         assert!(matches!(
             classify_line(1, "- [x] Done", &idx),
@@ -927,7 +995,9 @@ $$
         let rope = crop::Rope::from(sample);
         let idx = LiveBlockIndex::build(&rope, 1);
         assert_eq!(idx.groups.len(), 3);
-        assert!(matches!(&idx.groups[0].kind, BlockGroupKind::Table { col_widths } if col_widths == &[3, 4]));
+        assert!(
+            matches!(&idx.groups[0].kind, BlockGroupKind::Table { col_widths } if col_widths == &[3, 4])
+        );
         assert_eq!(idx.groups[1].kind, BlockGroupKind::Mermaid);
         assert_eq!(idx.groups[2].kind, BlockGroupKind::MathBlock);
     }
@@ -966,8 +1036,14 @@ $$
             extract_link_url(wiki, wiki.find("Rust").unwrap()).as_deref(),
             Some("https://en.wikipedia.org/wiki/Rust_(programming_language)")
         );
-        assert_eq!(find_link_url_at_offset(line, line.find("code").unwrap()), None);
-        assert_eq!(find_link_url_at_offset(line, line.find("img").unwrap()), None);
+        assert_eq!(
+            find_link_url_at_offset(line, line.find("code").unwrap()),
+            None
+        );
+        assert_eq!(
+            find_link_url_at_offset(line, line.find("img").unwrap()),
+            None
+        );
         assert!(!is_safe_url("javascript:alert(1)"));
         assert!(!is_safe_url("ms-office:cmd"));
         assert!(!is_safe_url("ms-msdt:/id"));
@@ -982,8 +1058,14 @@ $$
         assert!(!is_safe_local_path("file://evil/share/pic.png"));
         assert!(!is_safe_local_path(r"\\evil\share\pic.png"));
         assert!(!is_safe_local_path("data:image/png;base64,abc"));
-        assert!(is_allowed_markdown_link_path(std::path::Path::new("notes.md")));
-        assert!(!is_allowed_markdown_link_path(std::path::Path::new("calc.exe")));
-        assert!(!is_allowed_markdown_link_path(std::path::Path::new("run.bat")));
+        assert!(is_allowed_markdown_link_path(std::path::Path::new(
+            "notes.md"
+        )));
+        assert!(!is_allowed_markdown_link_path(std::path::Path::new(
+            "calc.exe"
+        )));
+        assert!(!is_allowed_markdown_link_path(std::path::Path::new(
+            "run.bat"
+        )));
     }
 }

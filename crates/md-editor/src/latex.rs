@@ -123,7 +123,11 @@ pub fn render_math_svg(expr: &str, is_dark: bool) -> String {
     let mut content_svg = String::new();
     let mut max_w = 180.0f32;
     let mut y = 26.0f32;
-    let font_family = if cfg!(windows) { "Cambria Math, Consolas, sans-serif" } else { "serif" };
+    let font_family = if cfg!(windows) {
+        "Cambria Math, Consolas, sans-serif"
+    } else {
+        "serif"
+    };
 
     for line in &lines {
         let (svg_part, w, h) = layout_math_line(line, 24.0, y, fg, accent, font_family);
@@ -180,7 +184,8 @@ fn layout_math_line(
             let num = latex_to_unicode(&read_group(&chars, &mut i));
             skip_ws(&chars, &mut i);
             let den = latex_to_unicode(&read_group(&chars, &mut i));
-            let frac_w = (num.chars().count().max(den.chars().count()) as f32 * 9.5 + 14.0).max(28.0);
+            let frac_w =
+                (num.chars().count().max(den.chars().count()) as f32 * 9.5 + 14.0).max(28.0);
             let mid = x + frac_w * 0.5;
             svg.push_str(&format!(
                 r#"<text x="{mid:.1}" y="{:.1}" text-anchor="middle" font-family="{font}" font-size="15" fill="{fg}">{}</text>"#,

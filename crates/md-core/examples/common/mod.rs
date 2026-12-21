@@ -32,4 +32,3 @@ pub fn build_fixture(lines: usize) -> String {
 
     out
 }
-

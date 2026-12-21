@@ -121,7 +121,11 @@ pub struct PendingBackup {
 
 impl PendingBackup {
     pub fn new(state: SessionState, snapshots: Vec<(usize, md_core::Rope)>) -> Self {
-        Self { state, snapshots, generation: SESSION_GEN.fetch_add(1, Ordering::AcqRel) + 1 }
+        Self {
+            state,
+            snapshots,
+            generation: SESSION_GEN.fetch_add(1, Ordering::AcqRel) + 1,
+        }
     }
 
     pub fn flush(self) -> Result<(), String> {
@@ -129,11 +133,14 @@ impl PendingBackup {
         if self.generation < SESSION_GEN.load(Ordering::Acquire) {
             return Err("Superseded session".into());
         }
-        self.commit(&config_dir(), md_core::write_atomic).map_err(|e|e.to_string())
+        self.commit(&config_dir(), md_core::write_atomic)
+            .map_err(|e| e.to_string())
     }
 
-    fn commit(mut self, root: &Path,
-        write: impl Fn(&Path, &[u8]) -> Result<(),md_core::CoreError>
+    fn commit(
+        mut self,
+        root: &Path,
+        write: impl Fn(&Path, &[u8]) -> Result<(), md_core::CoreError>,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let manifest = root.join("session.json");
         let previous: Option<SessionState> = match fs::read(&manifest) {
@@ -143,12 +150,18 @@ impl PendingBackup {
         };
         fs::create_dir_all(root)?;
         let dir = root.join("backups");
-        if !self.snapshots.is_empty() { fs::create_dir_all(&dir)?; }
+        if !self.snapshots.is_empty() {
+            fs::create_dir_all(&dir)?;
+        }
         let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
         let mut staged = Vec::new();
-        let result = (|| -> Result<(),Box<dyn std::error::Error>> {
+        let result = (|| -> Result<(), Box<dyn std::error::Error>> {
             for (index, rope) in self.snapshots {
-                let file = dir.join(format!("draft-{stamp}-{}-{}-{index}.bak",std::process::id(),self.generation));
+                let file = dir.join(format!(
+                    "draft-{stamp}-{}-{}-{index}.bak",
+                    std::process::id(),
+                    self.generation
+                ));
                 write(&file, rope.to_string().as_bytes())?;
                 staged.push(file.clone());
                 self.state.tabs[index].backup_file = Some(file);
@@ -157,15 +170,21 @@ impl PendingBackup {
             Ok(())
         })();
         if result.is_err() {
-            for file in staged { let _ = fs::remove_file(file); }
+            for file in staged {
+                let _ = fs::remove_file(file);
+            }
             return result;
         }
         // Only retire drafts owned by the previous committed session.
         if let Some(old) = previous {
             for file in old.tabs.into_iter().filter_map(|tab| tab.backup_file) {
                 if file.parent() == Some(dir.as_path())
-                    && file.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("draft-") && n.ends_with(".bak"))
-                    && !staged.contains(&file) {
+                    && file
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("draft-") && n.ends_with(".bak"))
+                    && !staged.contains(&file)
+                {
                     let _ = fs::remove_file(file);
                 }
             }
@@ -178,28 +197,110 @@ impl PendingBackup {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    #[test]
+    fn locked_windows_manifest_keeps_the_last_recoverable_draft() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "mdfast-lock-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let manifest = dir.join("session.json");
+        let state = SessionState {
+            tabs: vec![SessionTab {
+                path: None,
+                backup_file: None,
+                disk_fingerprint: None,
+                dirty: true,
+                line_ending: "CRLF".into(),
+                encoding: "UTF-8".into(),
+                has_bom: false,
+                scroll_y: 0.0,
+            }],
+            ..SessionState::default()
+        };
+        let save = |text: &str| {
+            PendingBackup::new(state.clone(), vec![(0, md_core::Rope::from(text))])
+                .commit(&dir, md_core::write_atomic)
+        };
+        save("before").unwrap();
+        let json = fs::read(&manifest).unwrap();
+        let original: SessionState = serde_json::from_slice(&json).unwrap();
+        let draft = original.tabs[0].backup_file.as_ref().unwrap();
+        // Allow reads but deny the replacement rename, as in the original audit.
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&manifest)
+            .unwrap();
+        assert!(save("after").is_err());
+        drop(lock);
+        assert_eq!(fs::read(&manifest).unwrap(), json);
+        assert_eq!(fs::read(draft).unwrap(), b"before");
+        save("after").unwrap();
+        assert!(!draft.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn failed_writes_preserve_previous_manifest_and_draft_until_retry() {
-        let dir=std::env::temp_dir().join(format!("mdfast-recovery-{}-{}",std::process::id(),SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        let dir = std::env::temp_dir().join(format!(
+            "mdfast-recovery-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
         let snapshot = |text: &str| {
-            let tab=SessionTab { disk_fingerprint:None,path:None,backup_file:None,dirty:true,line_ending:"LF".into(),encoding:"UTF-8".into(),has_bom:false,scroll_y:0. };
-            PendingBackup::new(SessionState{tabs:vec![tab],..SessionState::default()},vec![(0,md_core::Rope::from(text))])
+            let tab = SessionTab {
+                disk_fingerprint: None,
+                path: None,
+                backup_file: None,
+                dirty: true,
+                line_ending: "LF".into(),
+                encoding: "UTF-8".into(),
+                has_bom: false,
+                scroll_y: 0.,
+            };
+            PendingBackup::new(
+                SessionState {
+                    tabs: vec![tab],
+                    ..SessionState::default()
+                },
+                vec![(0, md_core::Rope::from(text))],
+            )
         };
-        let manifest=dir.join("session.json");
-        let draft=||serde_json::from_slice::<SessionState>(&fs::read(&manifest).unwrap()).unwrap().tabs[0].backup_file.clone().unwrap();
-        snapshot("saved").commit(&dir,md_core::write_atomic).unwrap();
-        let original=draft();
-        for fail_manifest in [false,true] {
-            let res=snapshot("edited").commit(&dir,|path,data| {
-                if (path == manifest) == fail_manifest { return Err(std::io::Error::other("simulated failure").into()); }
-                md_core::write_atomic(path,data)
+        let manifest = dir.join("session.json");
+        let draft = || {
+            serde_json::from_slice::<SessionState>(&fs::read(&manifest).unwrap())
+                .unwrap()
+                .tabs[0]
+                .backup_file
+                .clone()
+                .unwrap()
+        };
+        snapshot("saved")
+            .commit(&dir, md_core::write_atomic)
+            .unwrap();
+        let original = draft();
+        for fail_manifest in [false, true] {
+            let res = snapshot("edited").commit(&dir, |path, data| {
+                if (path == manifest) == fail_manifest {
+                    return Err(std::io::Error::other("simulated failure").into());
+                }
+                md_core::write_atomic(path, data)
             });
             assert!(res.is_err());
-            assert_eq!(draft(),original);
-            assert_eq!(fs::read_to_string(&original).unwrap(),"saved");
-            assert_eq!(fs::read_dir(dir.join("backups")).unwrap().count(),1);
+            assert_eq!(draft(), original);
+            assert_eq!(fs::read_to_string(&original).unwrap(), "saved");
+            assert_eq!(fs::read_dir(dir.join("backups")).unwrap().count(), 1);
         }
-        snapshot("").commit(&dir,md_core::write_atomic).unwrap();
+        snapshot("").commit(&dir, md_core::write_atomic).unwrap();
         assert!(!original.exists());
         assert_eq!(fs::read(draft()).unwrap(), b"");
         fs::remove_dir_all(dir).unwrap();
@@ -210,7 +311,7 @@ mod tests {
         let state = SessionState {
             active_tab: 1,
             tabs: vec![SessionTab {
-                disk_fingerprint:Some(42),
+                disk_fingerprint: Some(42),
                 path: Some(PathBuf::from("polish.md")),
                 backup_file: Some(PathBuf::from("draft-1.bak")),
                 dirty: true,

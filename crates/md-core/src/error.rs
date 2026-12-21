@@ -10,16 +10,24 @@ pub enum CoreError {
     UnsavedChanges,
     Io(io::Error),
     InvalidUtf8(std::str::Utf8Error),
-    EncodingUnmappable { encoding: TextEncoding },
-    InvalidRange { start: usize, end: usize, len: usize },
-    InvalidCharBoundary { offset: usize },
+    EncodingUnmappable {
+        encoding: TextEncoding,
+    },
+    InvalidRange {
+        start: usize,
+        end: usize,
+        len: usize,
+    },
+    InvalidCharBoundary {
+        offset: usize,
+    },
 }
 
 impl fmt::Display for CoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::ExternalChange => write!(f,"File changed on disk. Reload or save a copy."),
-            Self::UnsavedChanges => write!(f,"Save or discard changes before reloading"),
+            Self::ExternalChange => write!(f, "File changed on disk. Reload or save a copy."),
+            Self::UnsavedChanges => write!(f, "Save or discard changes before reloading"),
             Self::Io(err) => write!(f, "I/O error: {err}"),
             Self::InvalidUtf8(err) => write!(f, "Invalid UTF-8 sequence: {err}"),
             Self::EncodingUnmappable { encoding } => {
@@ -30,7 +38,10 @@ impl fmt::Display for CoreError {
                 )
             }
             Self::InvalidRange { start, end, len } => {
-                write!(f, "Byte range {start}..{end} out of bounds for length {len}")
+                write!(
+                    f,
+                    "Byte range {start}..{end} out of bounds for length {len}"
+                )
             }
             Self::InvalidCharBoundary { offset } => {
                 write!(f, "Byte offset {offset} is not on a UTF-8 char boundary")

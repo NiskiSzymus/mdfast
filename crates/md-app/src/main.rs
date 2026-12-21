@@ -12,8 +12,8 @@ use gpui_kit::{
     App, AppContext, ClipboardItem, Context, ExternalPaths, FocusHandle, Focusable,
     InteractiveElement, IntoElement, KeyBinding, KeyDownEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, ParentElement, PathPromptOptions, Render, ScrollDelta,
-    ScrollEvent, SharedString, Styled, TaskExt, Window, WindowAppearance, WindowBounds, WindowOptions, actions, div,
-    prelude::FluentBuilder, px, size,
+    ScrollEvent, SharedString, Styled, TaskExt, Window, WindowAppearance, WindowBounds,
+    WindowOptions, actions, div, prelude::FluentBuilder, px, size,
 };
 use md_core::{Document, LineEnding, TextEncoding};
 use md_editor::{
@@ -22,13 +22,17 @@ use md_editor::{
 };
 use md_ipc::{ForwardResult, IpcRequest, IpcServer, default_endpoint_name, try_forward};
 
-use crate::session::{PendingBackup,SessionState,SessionTab,load_session};
+use crate::session::{PendingBackup, SessionState, SessionTab, load_session};
 use crate::watcher::FileWatcher;
 
 const POLL_ACTIVE_INTERVAL: Duration = Duration::from_millis(16);
 const POLL_IDLE_INTERVAL: Duration = Duration::from_millis(150);
-fn poll_interval(active:bool, loading_fonts:bool) -> Duration {
-    if active || loading_fonts { POLL_ACTIVE_INTERVAL } else { POLL_IDLE_INTERVAL }
+fn poll_interval(active: bool, loading_fonts: bool) -> Duration {
+    if active || loading_fonts {
+        POLL_ACTIVE_INTERVAL
+    } else {
+        POLL_IDLE_INTERVAL
+    }
 }
 
 const BACKUP_INTERVAL: Duration = Duration::from_secs(3);
@@ -183,16 +187,40 @@ impl PaletteCommand {
         (Self::ReopenWin1250, "Encoding: Reopen as Windows-1250", ""),
         (Self::ReopenIso88592, "Encoding: Reopen as ISO-8859-2", ""),
         (Self::ToggleLineEnding, "Line Ending: Toggle CRLF / LF", ""),
-        (Self::ToggleMode, "View: Toggle Live Preview / Raw", "Ctrl+E"),
-        (Self::ToggleRemoteImages, "Images: Toggle Remote Auto-Load / Click-to-Load", ""),
-        (Self::ToggleOutline, "View: Toggle Heading Outline", "Ctrl+Shift+O"),
-        (Self::ToggleFolderTree, "View: Toggle Folder Sidebar", "Ctrl+Shift+E"),
+        (
+            Self::ToggleMode,
+            "View: Toggle Live Preview / Raw",
+            "Ctrl+E",
+        ),
+        (
+            Self::ToggleRemoteImages,
+            "Images: Toggle Remote Auto-Load / Click-to-Load",
+            "",
+        ),
+        (
+            Self::ToggleOutline,
+            "View: Toggle Heading Outline",
+            "Ctrl+Shift+O",
+        ),
+        (
+            Self::ToggleFolderTree,
+            "View: Toggle Folder Sidebar",
+            "Ctrl+Shift+E",
+        ),
         (Self::ToggleWrap, "View: Toggle Soft Wrap", "Alt+Z"),
-        (Self::ToggleLineNumbers, "View: Toggle Line Numbers", "Alt+L"),
+        (
+            Self::ToggleLineNumbers,
+            "View: Toggle Line Numbers",
+            "Alt+L",
+        ),
         (Self::ZoomIn, "View: Zoom In", "Ctrl++"),
         (Self::ZoomOut, "View: Zoom Out", "Ctrl+-"),
         (Self::ZoomReset, "View: Reset Zoom", "Ctrl+0"),
-        (Self::CycleTheme, "View: Cycle Theme (Auto / Light / Dark)", ""),
+        (
+            Self::CycleTheme,
+            "View: Cycle Theme (Auto / Light / Dark)",
+            "",
+        ),
         (Self::GoToLine, "Edit: Go to Line...", "Ctrl+G"),
         (Self::ToggleFind, "Edit: Find", "Ctrl+F"),
         (Self::ToggleReplace, "Edit: Find and Replace", "Ctrl+H"),
@@ -231,21 +259,26 @@ fn parse_args() -> StartupArgs {
     }
 }
 
-type SessionSignature = Vec<(u64,u64,bool,usize,Option<PathBuf>)>;
-type BackupResult = Result<SessionSignature,String>;
+type SessionSignature = Vec<(u64, u64, bool, usize, Option<PathBuf>)>;
+type BackupResult = Result<SessionSignature, String>;
 
-fn open_tab_for(tabs:&[EditorBuffer], path:&Path)->Option<usize> {
-    tabs.iter().position(|tab|tab.doc.path().is_some_and(|p|paths_match(p,path)))
+fn open_tab_for(tabs: &[EditorBuffer], path: &Path) -> Option<usize> {
+    tabs.iter()
+        .position(|tab| tab.doc.path().is_some_and(|p| paths_match(p, path)))
 }
 
-#[derive(Debug,PartialEq)]
-enum DraftTarget { New, Replace(usize), Detached }
+#[derive(Debug, PartialEq)]
+enum DraftTarget {
+    New,
+    Replace(usize),
+    Detached,
+}
 
-fn draft_target(tabs:&[EditorBuffer], path:Option<&Path>)->DraftTarget {
-    match path.and_then(|p|open_tab_for(tabs,p)) {
-        Some(i) if tabs[i].doc.is_dirty()=>DraftTarget::Detached,
-        Some(i)=>DraftTarget::Replace(i),
-        None=>DraftTarget::New,
+fn draft_target(tabs: &[EditorBuffer], path: Option<&Path>) -> DraftTarget {
+    match path.and_then(|p| open_tab_for(tabs, p)) {
+        Some(i) if tabs[i].doc.is_dirty() => DraftTarget::Detached,
+        Some(i) => DraftTarget::Replace(i),
+        None => DraftTarget::New,
     }
 }
 
@@ -259,8 +292,11 @@ struct FolderEntry {
     is_dir: bool,
 }
 
-#[derive(Clone,Copy)]
-enum PendingAction { Close, Reload(Option<TextEncoding>) }
+#[derive(Clone, Copy)]
+enum PendingAction {
+    Close,
+    Reload(Option<TextEncoding>),
+}
 
 struct WorkspaceView {
     tabs: Vec<EditorBuffer>,
@@ -301,7 +337,7 @@ struct WorkspaceView {
     palette_scroll: usize,
     tab_scroll: usize,
     status_message: Option<String>,
-    pending_action: Option<(u64,PendingAction)>,
+    pending_action: Option<(u64, PendingAction)>,
     dragging_selection: bool,
     scrollbar_drag_offset: Option<f32>,
     hovering_scrollbar: bool,
@@ -461,7 +497,8 @@ impl WorkspaceView {
                                     .doc
                                     .path()
                                     .is_some_and(|p| paths_match(p, &canonical_changed));
-                                if matches && !tab.external_change_pending && tab.doc.disk_changed() {
+                                if matches && !tab.external_change_pending && tab.doc.disk_changed()
+                                {
                                     tab.external_change_pending = true;
                                     changed = true;
                                 }
@@ -512,12 +549,20 @@ impl WorkspaceView {
                                 Err(mpsc::TryRecvError::Empty) => (),
                                 result => {
                                     view.pending_write = None;
-                                    view.finish_backup(result.unwrap_or_else(|_| Err("Session writer stopped".into())));
+                                    view.finish_backup(
+                                        result.unwrap_or_else(|_| {
+                                            Err("Session writer stopped".into())
+                                        }),
+                                    );
                                     changed = true;
                                 }
                             }
                         }
-                        if view.persist_session && !view.pending_session_restore && view.pending_write.is_none() && view.last_backup_at.elapsed() >= BACKUP_INTERVAL {
+                        if view.persist_session
+                            && !view.pending_session_restore
+                            && view.pending_write.is_none()
+                            && view.last_backup_at.elapsed() >= BACKUP_INTERVAL
+                        {
                             view.last_backup_at = Instant::now();
                             async_backup = view.take_pending_backup_if_changed();
                         }
@@ -541,14 +586,14 @@ impl WorkspaceView {
                 if !keep_going {
                     break;
                 }
-                if let Some((backup,sig,tx)) = async_backup {
+                if let Some((backup, sig, tx)) = async_backup {
                     cx.background_executor()
                         .spawn(async move {
-                            let _ = tx.send(backup.flush().map(|_|sig));
+                            let _ = tx.send(backup.flush().map(|_| sig));
                         })
                         .detach();
                 }
-                next_delay = poll_interval(stay_active,DiagramCache::is_font_db_loading());
+                next_delay = poll_interval(stay_active, DiagramCache::is_font_db_loading());
             }
         })
         .detach();
@@ -702,7 +747,11 @@ impl WorkspaceView {
     }
 
     fn open_help_tab(&mut self) {
-        if let Some(existing) = self.tabs.iter().position(|t|t.read_only && t.title_override.as_deref()==Some(HELP_TITLE)) {
+        if let Some(existing) = self
+            .tabs
+            .iter()
+            .position(|t| t.read_only && t.title_override.as_deref() == Some(HELP_TITLE))
+        {
             self.active_tab = existing;
             self.status_message = None;
             return;
@@ -731,7 +780,7 @@ impl WorkspaceView {
 
     fn open_path(&mut self, path: &Path) {
         let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        if let Some(existing) = open_tab_for(&self.tabs,&canonical) {
+        if let Some(existing) = open_tab_for(&self.tabs, &canonical) {
             self.active_tab = existing;
             self.status_message = None;
             return;
@@ -781,7 +830,11 @@ impl WorkspaceView {
                 }
             }
         }
-        entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+        entries.sort_by(|a, b| {
+            b.is_dir
+                .cmp(&a.is_dir)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
         self.folder_root = Some(dir);
         self.folder_entries = entries;
         self.folder_scroll = 0;
@@ -820,7 +873,7 @@ impl WorkspaceView {
             return false;
         };
         let keep_empty_only = !self.is_single_untouched_empty();
-        let cli_active=self.active_tab;
+        let cli_active = self.active_tab;
         let mut restored_any = false;
         for tab in state.tabs {
             if let Some(backup) = tab.backup_file.as_ref().filter(|p| p.exists())
@@ -830,11 +883,14 @@ impl WorkspaceView {
                     .path
                     .as_ref()
                     .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone()));
-                let destination=draft_target(&self.tabs,path.as_deref());
-                let path=if destination==DraftTarget::Detached {
-                    self.status_message=Some("Conflicting draft restored as an untitled copy.".into());
+                let destination = draft_target(&self.tabs, path.as_deref());
+                let path = if destination == DraftTarget::Detached {
+                    self.status_message =
+                        Some("Conflicting draft restored as an untitled copy.".into());
                     None
-                } else { path };
+                } else {
+                    path
+                };
                 let restored_encoding = match tab.encoding.as_str() {
                     "Windows-1250" => TextEncoding::Windows1250,
                     "ISO-8859-2" => TextEncoding::Iso88592,
@@ -860,10 +916,10 @@ impl WorkspaceView {
                     self.watcher.watch_file(p);
                 }
                 let mut buf = self.make_buffer(doc);
-                buf.external_change_pending=buf.doc.disk_changed();
+                buf.external_change_pending = buf.doc.disk_changed();
                 buf.scroll_y = tab.scroll_y;
-                if let DraftTarget::Replace(index)=destination {
-                    self.tabs[index]=buf;
+                if let DraftTarget::Replace(index) = destination {
+                    self.tabs[index] = buf;
                 } else if !keep_empty_only && self.is_single_untouched_empty() && !restored_any {
                     self.tabs[0] = buf;
                 } else {
@@ -872,14 +928,16 @@ impl WorkspaceView {
                 restored_any = true;
             } else if let Some(path) = tab.path.as_ref().filter(|p| p.exists()) {
                 let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.clone());
-                if open_tab_for(&self.tabs,&canonical).is_none() {
+                if open_tab_for(&self.tabs, &canonical).is_none() {
                     self.open_path(&canonical);
                     self.active_tab_mut().scroll_y = tab.scroll_y;
                     restored_any = true;
                 }
             }
         }
-        if keep_empty_only { self.active_tab=cli_active; } else if restored_any && state.active_tab < self.tabs.len() {
+        if keep_empty_only {
+            self.active_tab = cli_active;
+        } else if restored_any && state.active_tab < self.tabs.len() {
             self.active_tab = state.active_tab;
         }
         restored_any
@@ -888,19 +946,29 @@ impl WorkspaceView {
     fn session_signature(&self) -> SessionSignature {
         self.tabs
             .iter()
-            .map(|t| (t.id, t.doc.version(), t.doc.is_dirty(), self.active_tab, t.doc.path().map(Path::to_owned)))
+            .map(|t| {
+                (
+                    t.id,
+                    t.doc.version(),
+                    t.doc.is_dirty(),
+                    self.active_tab,
+                    t.doc.path().map(Path::to_owned),
+                )
+            })
             .collect()
     }
 
-    fn take_pending_backup_if_changed(&mut self) -> Option<(PendingBackup,SessionSignature,mpsc::Sender<BackupResult>)> {
+    fn take_pending_backup_if_changed(
+        &mut self,
+    ) -> Option<(PendingBackup, SessionSignature, mpsc::Sender<BackupResult>)> {
         let sig = self.session_signature();
         if sig == self.last_session_sig {
             return None;
         }
         let backup = self.build_pending_backup();
-        let (tx,rx) = mpsc::channel();
-        self.pending_write=Some(rx);
-        Some((backup,sig,tx))
+        let (tx, rx) = mpsc::channel();
+        self.pending_write = Some(rx);
+        Some((backup, sig, tx))
     }
 
     fn build_pending_backup(&self) -> PendingBackup {
@@ -920,7 +988,7 @@ impl WorkspaceView {
             saved_tabs.push(SessionTab {
                 path: tab.doc.path().map(Path::to_path_buf),
                 backup_file: None,
-                disk_fingerprint:tab.doc.disk_fingerprint(),
+                disk_fingerprint: tab.doc.disk_fingerprint(),
                 dirty: tab.doc.is_dirty(),
                 line_ending: tab.doc.line_ending().label().to_owned(),
                 encoding: tab.doc.encoding().label().to_owned(),
@@ -928,7 +996,8 @@ impl WorkspaceView {
                 scroll_y: tab.scroll_y,
             });
         }
-        PendingBackup::new(SessionState {
+        PendingBackup::new(
+            SessionState {
                 active_tab: saved_active_tab,
                 tabs: saved_tabs,
                 remote_images_auto: self.remote_image_policy.is_auto(),
@@ -942,29 +1011,42 @@ impl WorkspaceView {
                 }
                 .to_owned(),
                 recent_files: self.recent_files.clone(),
-            }, snapshots)
+            },
+            snapshots,
+        )
     }
 
-    fn finish_backup(&mut self,result:BackupResult) -> bool {
+    fn finish_backup(&mut self, result: BackupResult) -> bool {
         match result {
-            Ok(sig) => { self.last_session_sig=sig; true }
+            Ok(sig) => {
+                self.last_session_sig = sig;
+                true
+            }
             Err(err) => {
                 self.last_session_sig.clear();
-                self.status_message=Some(format!("Session save failed: {err}. Retry or use Save As."));
+                self.status_message =
+                    Some(format!("Session save failed: {err}. Retry or use Save As."));
                 false
             }
         }
     }
 
     fn persist_session_state(&mut self) -> bool {
-        if self.pending_session_restore {return false;}
-        self.pending_write=None;
-        let result=self.build_pending_backup().flush().map(|_|self.session_signature());
+        if self.pending_session_restore {
+            return false;
+        }
+        self.pending_write = None;
+        let result = self
+            .build_pending_backup()
+            .flush()
+            .map(|_| self.session_signature());
         self.finish_backup(result)
     }
 
     fn can_exit(&mut self) -> bool {
-        !self.persist_session || self.persist_session_state() || !self.tabs.iter().any(needs_recovery)
+        !self.persist_session
+            || self.persist_session_state()
+            || !self.tabs.iter().any(needs_recovery)
     }
 
     fn request_active_highlight(&mut self) {
@@ -986,29 +1068,33 @@ impl WorkspaceView {
         }
     }
 
-    fn request_reload(&mut self, encoding:Option<TextEncoding>) {
+    fn request_reload(&mut self, encoding: Option<TextEncoding>) {
         let tab = self.active_tab();
         if tab.read_only {
-            self.status_message=Some("Read-only tab.".to_owned());
+            self.status_message = Some("Read-only tab.".to_owned());
         } else if tab.doc.path().is_some() && needs_recovery(tab) {
-            self.pending_action=Some((tab.id,PendingAction::Reload(encoding)));
+            self.pending_action = Some((tab.id, PendingAction::Reload(encoding)));
         } else {
-            self.complete_action(self.active_tab,PendingAction::Reload(encoding),false);
+            self.complete_action(self.active_tab, PendingAction::Reload(encoding), false);
         }
     }
 
-    fn complete_action(&mut self,idx:usize,action:PendingAction,discard:bool) {
-        self.pending_action=None;
+    fn complete_action(&mut self, idx: usize, action: PendingAction, discard: bool) {
+        self.pending_action = None;
         match action {
             PendingAction::Close => self.force_close_tab_at(idx),
             PendingAction::Reload(encoding) => {
-                let tab=&mut self.tabs[idx];
-                let result = if discard {tab.discard_and_reload(encoding)}
-                    else if let Some(enc)=encoding {tab.reload_with_encoding(enc)}
-                    else {tab.reload_from_disk()};
-                self.status_message=Some(match result {
-                    Ok(())=>format!("Document encoding: {}",tab.doc.encoding().label()),
-                    Err(err)=>format!("Reload failed: {err}"),
+                let tab = &mut self.tabs[idx];
+                let result = if discard {
+                    tab.discard_and_reload(encoding)
+                } else if let Some(enc) = encoding {
+                    tab.reload_with_encoding(enc)
+                } else {
+                    tab.reload_from_disk()
+                };
+                self.status_message = Some(match result {
+                    Ok(()) => format!("Document encoding: {}", tab.doc.encoding().label()),
+                    Err(err) => format!("Reload failed: {err}"),
                 });
                 self.request_active_highlight();
             }
@@ -1021,7 +1107,7 @@ impl WorkspaceView {
         }
         if needs_recovery(&self.tabs[idx]) {
             self.active_tab = idx;
-            self.pending_action = Some((self.tabs[idx].id,PendingAction::Close));
+            self.pending_action = Some((self.tabs[idx].id, PendingAction::Close));
             return;
         }
         self.force_close_tab_at(idx);
@@ -1032,7 +1118,7 @@ impl WorkspaceView {
             return;
         }
         let closed_id = self.tabs[idx].id;
-        if self.pending_action.is_some_and(|(id,_)|id==closed_id) {
+        if self.pending_action.is_some_and(|(id, _)| id == closed_id) {
             self.pending_action = None;
         }
         self.tabs.remove(idx);
@@ -1070,29 +1156,41 @@ impl WorkspaceView {
             if let Ok(Ok(Some(path))) = rx.await {
                 cx.update(|cx| {
                     let _ = this.update(cx, |view, cx| {
-                        let destination=fs::canonicalize(&path).unwrap_or_else(|_|path.clone());
-                        if view.tabs.iter().any(|t|t.id!=tab_id && t.doc.path().is_some_and(|p|paths_match(p,&destination))) {
-                            view.status_message=Some("The destination is already open in another tab.".into());
+                        let destination = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                        if view.tabs.iter().any(|t| {
+                            t.id != tab_id
+                                && t.doc.path().is_some_and(|p| paths_match(p, &destination))
+                        }) {
+                            view.status_message =
+                                Some("The destination is already open in another tab.".into());
                             cx.notify();
                             return;
                         }
                         if let Some(text) = &read_only_copy {
                             match md_core::write_atomic(&path, text.as_bytes()) {
                                 Ok(()) => {
-                                    view.status_message = Some(format!("Saved copy to {}", path.display()));
+                                    view.status_message =
+                                        Some(format!("Saved copy to {}", path.display()));
                                 }
                                 Err(err) => {
                                     view.status_message = Some(format!("Save failed: {err}"));
                                 }
                             }
                         } else if let Some(tab) = view.tabs.iter_mut().find(|t| t.id == tab_id) {
-                            let target=tab.doc.path().filter(|p|paths_match(p,&destination)).map(Path::to_owned).unwrap_or(destination);
+                            let target = tab
+                                .doc
+                                .path()
+                                .filter(|p| paths_match(p, &destination))
+                                .map(Path::to_owned)
+                                .unwrap_or(destination);
                             match tab.save_to(&target) {
                                 Ok(()) => {
-                                    let canonical = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                                    let canonical =
+                                        fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
                                     view.watcher.watch_file(&canonical);
                                     view.record_recent_file(&canonical);
-                                    view.status_message = Some(format!("Saved {}", canonical.display()));
+                                    view.status_message =
+                                        Some(format!("Saved {}", canonical.display()));
                                 }
                                 Err(err) => {
                                     view.status_message = Some(format!("Save failed: {err}"));
@@ -1330,13 +1428,20 @@ impl WorkspaceView {
                 }
             }
             PaletteCommand::Quit => {
-                if self.can_exit() {cx.quit();}
+                if self.can_exit() {
+                    cx.quit();
+                }
             }
         }
         cx.notify();
     }
 
-    fn handle_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn handle_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let ks = &event.keystroke;
         let ctrl = ks.modifiers.control;
         let alt = ks.modifiers.alt;
@@ -1436,7 +1541,8 @@ impl WorkspaceView {
                 }
                 "up" if !ctrl => {
                     if !items.is_empty() {
-                        self.palette_selected = (self.palette_selected + items.len() - 1) % items.len();
+                        self.palette_selected =
+                            (self.palette_selected + items.len() - 1) % items.len();
                         self.ensure_palette_selection_visible(items.len());
                     }
                     cx.notify();
@@ -1484,7 +1590,8 @@ impl WorkspaceView {
                 }
                 "backspace" => {
                     if ctrl {
-                        self.palette_edit.delete_word_backward(&mut self.palette_query);
+                        self.palette_edit
+                            .delete_word_backward(&mut self.palette_query);
                     } else {
                         self.palette_edit.backspace(&mut self.palette_query);
                     }
@@ -1886,65 +1993,71 @@ impl Render for WorkspaceView {
                         .child("‹"),
                 )
             })
-            .children(self.tabs.iter().enumerate().skip(tab_scroll).map(|(idx, tab)| {
-                let is_active = idx == active_idx;
-                let title = tab.display_title();
-                let dirty = tab.doc.is_dirty();
-                let bg = if is_active {
-                    theme.tab_active_bg
-                } else {
-                    theme.chrome_bg
-                };
-                let fg = if is_active { theme.fg } else { theme.fg_muted };
+            .children(
+                self.tabs
+                    .iter()
+                    .enumerate()
+                    .skip(tab_scroll)
+                    .map(|(idx, tab)| {
+                        let is_active = idx == active_idx;
+                        let title = tab.display_title();
+                        let dirty = tab.doc.is_dirty();
+                        let bg = if is_active {
+                            theme.tab_active_bg
+                        } else {
+                            theme.chrome_bg
+                        };
+                        let fg = if is_active { theme.fg } else { theme.fg_muted };
 
-                div()
-                    .id(("tab", tab.id))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .h_full()
-                    .px(px(12.0))
-                    .bg(bg)
-                    .text_color(fg)
-                    .text_size(px(12.5))
-                    .border_r_1()
-                    .border_color(theme.border)
-                    .cursor_pointer()
-                    .hover(|s| s.bg(theme.tab_hover_bg))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |view, _, _, cx| {
-                            view.active_tab = idx;
-                            view.request_active_highlight();
-                            cx.notify();
-                        }),
-                    )
-                    .on_mouse_down(
-                        MouseButton::Middle,
-                        cx.listener(move |view, _, _, cx| {
-                            view.close_tab_at(idx);
-                            cx.notify();
-                        }),
-                    )
-                    .child(if dirty { format!("• {title}") } else { title })
-                    .child(
                         div()
-                            .id(("tab-close", tab.id))
-                            .px(px(3.0))
-                            .text_color(theme.fg_muted)
-                            .hover(|s| s.text_color(theme.fg))
+                            .id(("tab", tab.id))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .h_full()
+                            .px(px(12.0))
+                            .bg(bg)
+                            .text_color(fg)
+                            .text_size(px(12.5))
+                            .border_r_1()
+                            .border_color(theme.border)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.tab_hover_bg))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |view, _, _, cx| {
-                                    cx.stop_propagation();
+                                    view.active_tab = idx;
+                                    view.request_active_highlight();
+                                    cx.notify();
+                                }),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Middle,
+                                cx.listener(move |view, _, _, cx| {
                                     view.close_tab_at(idx);
                                     cx.notify();
                                 }),
                             )
-                            .child("×"),
-                    )
-            }))
+                            .child(if dirty { format!("• {title}") } else { title })
+                            .child(
+                                div()
+                                    .id(("tab-close", tab.id))
+                                    .px(px(3.0))
+                                    .text_color(theme.fg_muted)
+                                    .hover(|s| s.text_color(theme.fg))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |view, _, _, cx| {
+                                            cx.stop_propagation();
+                                            view.close_tab_at(idx);
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child("×"),
+                            )
+                    }),
+            )
             .child(
                 div()
                     .id("new-tab-btn")
@@ -1968,8 +2081,11 @@ impl Render for WorkspaceView {
                     .child("+"),
             );
 
-        let confirmation_banner = self.pending_action.and_then(|(tab_id,action)| {
-            let verb=match action {PendingAction::Close=>"closing",PendingAction::Reload(_)=>"reloading"};
+        let confirmation_banner = self.pending_action.and_then(|(tab_id, action)| {
+            let verb = match action {
+                PendingAction::Close => "closing",
+                PendingAction::Reload(_) => "reloading",
+            };
             let idx = self.tabs.iter().position(|t| t.id == tab_id)?;
             let title = self.tabs[idx].display_title();
             Some(
@@ -2002,7 +2118,7 @@ impl Render for WorkspaceView {
                                             let has_path = view.active_tab().doc.path().is_some();
                                             view.save_active(cx);
                                             if has_path && !view.active_tab().doc.is_dirty() {
-                                                view.complete_action(idx,action,false);
+                                                view.complete_action(idx, action, false);
                                             } else {
                                                 view.pending_action = None;
                                             }
@@ -2019,8 +2135,8 @@ impl Render for WorkspaceView {
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |view, _, _, cx| {
-                                            view.active_tab=idx;
-                                            view.complete_action(idx,action,true);
+                                            view.active_tab = idx;
+                                            view.complete_action(idx, action, true);
                                             cx.notify();
                                         }),
                                     )
@@ -2067,7 +2183,10 @@ impl Render for WorkspaceView {
                                 .id("ext-copy")
                                 .cursor_pointer()
                                 .text_color(theme.accent)
-                                .on_mouse_down(MouseButton::Left,cx.listener(|view,_,_,cx|view.save_active_as(cx)))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|view, _, _, cx| view.save_active_as(cx)),
+                                )
                                 .child("Save As…"),
                         )
                         .child(
@@ -2166,13 +2285,16 @@ impl Render for WorkspaceView {
                                         cx.notify();
                                     }),
                                 )
-                                .child(if self.find_input_focused && self.find_field == FindField::Find {
-                                    SharedString::from(self.find_edit.display(&query))
-                                } else if query.is_empty() {
-                                    SharedString::from(" ")
-                                } else {
-                                    SharedString::from(query)
-                                }),
+                                .child(
+                                    if self.find_input_focused && self.find_field == FindField::Find
+                                    {
+                                        SharedString::from(self.find_edit.display(&query))
+                                    } else if query.is_empty() {
+                                        SharedString::from(" ")
+                                    } else {
+                                        SharedString::from(query)
+                                    },
+                                ),
                         )
                         .child(
                             div()
@@ -2181,7 +2303,11 @@ impl Render for WorkspaceView {
                                 .py(px(2.0))
                                 .border_1()
                                 .border_color(if case_on { theme.accent } else { theme.border })
-                                .text_color(if case_on { theme.accent } else { theme.fg_muted })
+                                .text_color(if case_on {
+                                    theme.accent
+                                } else {
+                                    theme.fg_muted
+                                })
                                 .cursor_pointer()
                                 .on_mouse_down(
                                     MouseButton::Left,
@@ -2199,7 +2325,11 @@ impl Render for WorkspaceView {
                                 .py(px(2.0))
                                 .border_1()
                                 .border_color(if regex_on { theme.accent } else { theme.border })
-                                .text_color(if regex_on { theme.accent } else { theme.fg_muted })
+                                .text_color(if regex_on {
+                                    theme.accent
+                                } else {
+                                    theme.fg_muted
+                                })
                                 .cursor_pointer()
                                 .on_mouse_down(
                                     MouseButton::Left,
@@ -2219,7 +2349,12 @@ impl Render for WorkspaceView {
                             .flex_row()
                             .items_center()
                             .gap(px(8.0))
-                            .child(div().w(px(52.0)).text_color(theme.fg_muted).child("Replace:"))
+                            .child(
+                                div()
+                                    .w(px(52.0))
+                                    .text_color(theme.fg_muted)
+                                    .child("Replace:"),
+                            )
                             .child(
                                 div()
                                     .id("replace-input")
@@ -2239,13 +2374,19 @@ impl Render for WorkspaceView {
                                             cx.notify();
                                         }),
                                     )
-                                    .child(if self.find_input_focused && self.find_field == FindField::Replace {
-                                        SharedString::from(self.replace_edit.display(&replace_q))
-                                    } else if replace_q.is_empty() {
-                                        SharedString::from(" ")
-                                    } else {
-                                        SharedString::from(replace_q)
-                                    }),
+                                    .child(
+                                        if self.find_input_focused
+                                            && self.find_field == FindField::Replace
+                                        {
+                                            SharedString::from(
+                                                self.replace_edit.display(&replace_q),
+                                            )
+                                        } else if replace_q.is_empty() {
+                                            SharedString::from(" ")
+                                        } else {
+                                            SharedString::from(replace_q)
+                                        },
+                                    ),
                             )
                             .child(
                                 div()
@@ -2314,7 +2455,8 @@ impl Render for WorkspaceView {
                     let step = scroll_step_vertical(event);
                     if step != 0 {
                         let max_scroll = total_headings.saturating_sub(1);
-                        view.outline_scroll = clamp_scroll_step(view.outline_scroll, step, max_scroll);
+                        view.outline_scroll =
+                            clamp_scroll_step(view.outline_scroll, step, max_scroll);
                         cx.notify();
                     }
                 }))
@@ -2330,34 +2472,33 @@ impl Render for WorkspaceView {
                         .border_b_1()
                         .border_color(theme.border)
                         .child("OUTLINE")
-                        .when(scroll > 0, |el| el.child(format!("{}/{total_headings}", scroll + 1))),
+                        .when(scroll > 0, |el| {
+                            el.child(format!("{}/{total_headings}", scroll + 1))
+                        }),
                 )
-                .children(
-                    headings
-                        .into_iter()
-                        .enumerate()
-                        .skip(scroll)
-                        .map(|(i, (lvl, text, line))| {
-                    let pad_left = 10.0 + (lvl.saturating_sub(1) as f32) * 12.0;
-                    div()
-                        .id(("outline-item", i))
-                        .pl(px(pad_left))
-                        .pr(px(8.0))
-                        .py(px(4.0))
-                        .text_size(px(12.0))
-                        .text_color(if lvl <= 2 { theme.fg } else { theme.fg_muted })
-                        .cursor_pointer()
-                        .hover(|s| s.bg(theme.tab_hover_bg).text_color(theme.accent))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |view, _, _, cx| {
-                                view.active_tab_mut().jump_to_line(line);
-                                view.request_active_highlight();
-                                cx.notify();
-                            }),
-                        )
-                        .child(text)
-                }))
+                .children(headings.into_iter().enumerate().skip(scroll).map(
+                    |(i, (lvl, text, line))| {
+                        let pad_left = 10.0 + (lvl.saturating_sub(1) as f32) * 12.0;
+                        div()
+                            .id(("outline-item", i))
+                            .pl(px(pad_left))
+                            .pr(px(8.0))
+                            .py(px(4.0))
+                            .text_size(px(12.0))
+                            .text_color(if lvl <= 2 { theme.fg } else { theme.fg_muted })
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.tab_hover_bg).text_color(theme.accent))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |view, _, _, cx| {
+                                    view.active_tab_mut().jump_to_line(line);
+                                    view.request_active_highlight();
+                                    cx.notify();
+                                }),
+                            )
+                            .child(text)
+                    },
+                ))
         });
 
         let folder_sidebar = self.folder_open.then(|| {
@@ -2389,7 +2530,8 @@ impl Render for WorkspaceView {
                     let step = scroll_step_vertical(event);
                     if step != 0 {
                         let max_scroll = total_entries.saturating_sub(1);
-                        view.folder_scroll = clamp_scroll_step(view.folder_scroll, step, max_scroll);
+                        view.folder_scroll =
+                            clamp_scroll_step(view.folder_scroll, step, max_scroll);
                         cx.notify();
                     }
                 }))
@@ -2432,35 +2574,32 @@ impl Render for WorkspaceView {
                             },
                         ),
                 )
-                .children(
-                    entries
-                        .into_iter()
-                        .enumerate()
-                        .skip(scroll)
-                        .map(|(i, (path, name, is_dir))| {
-                    let display = if is_dir { format!("▸ {name}") } else { name };
-                    div()
-                        .id(("folder-entry", i))
-                        .px(px(10.0))
-                        .py(px(3.5))
-                        .text_size(px(12.0))
-                        .text_color(if is_dir { theme.fg_muted } else { theme.fg })
-                        .cursor_pointer()
-                        .hover(|s| s.bg(theme.tab_hover_bg))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |view, _, _, cx| {
-                                if is_dir {
-                                    view.set_folder_root(path.clone());
-                                } else {
-                                    view.open_path(&path);
-                                    view.request_active_highlight();
-                                }
-                                cx.notify();
-                            }),
-                        )
-                        .child(display)
-                }))
+                .children(entries.into_iter().enumerate().skip(scroll).map(
+                    |(i, (path, name, is_dir))| {
+                        let display = if is_dir { format!("▸ {name}") } else { name };
+                        div()
+                            .id(("folder-entry", i))
+                            .px(px(10.0))
+                            .py(px(3.5))
+                            .text_size(px(12.0))
+                            .text_color(if is_dir { theme.fg_muted } else { theme.fg })
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.tab_hover_bg))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |view, _, _, cx| {
+                                    if is_dir {
+                                        view.set_folder_root(path.clone());
+                                    } else {
+                                        view.open_path(&path);
+                                        view.request_active_highlight();
+                                    }
+                                    cx.notify();
+                                }),
+                            )
+                            .child(display)
+                    },
+                ))
         });
 
         let goto_overlay = self.goto_open.then(|| {
@@ -2477,7 +2616,11 @@ impl Render for WorkspaceView {
                 .border_b_1()
                 .border_color(theme.accent)
                 .text_size(px(12.5))
-                .child(div().text_color(theme.fg_muted).child(format!("Go to line (1-{total_lines}):")))
+                .child(
+                    div()
+                        .text_color(theme.fg_muted)
+                        .child(format!("Go to line (1-{total_lines}):")),
+                )
                 .child(
                     div()
                         .min_w(px(100.0))
@@ -2551,7 +2694,11 @@ impl Render for WorkspaceView {
                         .px(px(14.0))
                         .py(px(5.0))
                         .text_size(px(12.5))
-                        .bg(if is_sel { theme.tab_hover_bg } else { theme.chrome_bg })
+                        .bg(if is_sel {
+                            theme.tab_hover_bg
+                        } else {
+                            theme.chrome_bg
+                        })
                         .text_color(if is_sel { theme.accent } else { theme.fg })
                         .cursor_pointer()
                         .hover(|s| s.bg(theme.tab_hover_bg))
@@ -2588,7 +2735,8 @@ impl Render for WorkspaceView {
                 .on_scroll(cx.listener(move |view, event: &ScrollEvent, _, cx| {
                     let step = scroll_step_vertical(event);
                     if step != 0 {
-                        view.palette_scroll = clamp_scroll_step(view.palette_scroll, step, max_scroll);
+                        view.palette_scroll =
+                            clamp_scroll_step(view.palette_scroll, step, max_scroll);
                         cx.notify();
                     }
                 }))
@@ -2624,32 +2772,33 @@ impl Render for WorkspaceView {
                         .skip(scroll)
                         .take(PALETTE_VISIBLE_ROWS)
                         .map(|(i, (cmd, label, shortcut))| {
-                    let is_sel = i == selected;
-                    div()
-                        .id(("cmd", i))
-                        .flex()
-                        .flex_row()
-                        .justify_between()
-                        .px(px(14.0))
-                        .py(px(5.0))
-                        .text_size(px(12.5))
-                        .bg(if is_sel {
-                            theme.tab_hover_bg
-                        } else {
-                            theme.chrome_bg
-                        })
-                        .text_color(if is_sel { theme.accent } else { theme.fg })
-                        .cursor_pointer()
-                        .hover(|s| s.bg(theme.tab_hover_bg))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |view, _, _, cx| {
-                                view.execute_palette_command(cmd, cx);
-                            }),
-                        )
-                        .child(label)
-                        .child(div().text_color(theme.fg_muted).child(shortcut))
-                }))
+                            let is_sel = i == selected;
+                            div()
+                                .id(("cmd", i))
+                                .flex()
+                                .flex_row()
+                                .justify_between()
+                                .px(px(14.0))
+                                .py(px(5.0))
+                                .text_size(px(12.5))
+                                .bg(if is_sel {
+                                    theme.tab_hover_bg
+                                } else {
+                                    theme.chrome_bg
+                                })
+                                .text_color(if is_sel { theme.accent } else { theme.fg })
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme.tab_hover_bg))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |view, _, _, cx| {
+                                        view.execute_palette_command(cmd, cx);
+                                    }),
+                                )
+                                .child(label)
+                                .child(div().text_color(theme.fg_muted).child(shortcut))
+                        }),
+                )
         });
 
         let (ln, col) = self.active_tab().cursor_line_col();
@@ -3067,7 +3216,11 @@ impl Render for WorkspaceView {
                 }
             }))
             .on_action(cx.listener(|view, _: &Quit, _, cx| {
-                if view.can_exit() {cx.quit();} else {cx.notify();}
+                if view.can_exit() {
+                    cx.quit();
+                } else {
+                    cx.notify();
+                }
             }))
             .on_key_down(cx.listener(Self::handle_key_down))
             .on_drop(cx.listener(|view, paths: &ExternalPaths, _, cx| {
@@ -3111,7 +3264,9 @@ impl Render for WorkspaceView {
                                 cx.listener(|view, event: &MouseDownEvent, window, cx| {
                                     window.focus(&view.focus_handle, cx);
                                     view.find_input_focused = false;
-                                    if let Some(grab) = view.active_tab_mut().scrollbar_press(event.position) {
+                                    if let Some(grab) =
+                                        view.active_tab_mut().scrollbar_press(event.position)
+                                    {
                                         view.scrollbar_drag_offset = Some(grab);
                                         view.dragging_selection = false;
                                         view.request_active_highlight();
@@ -3120,7 +3275,8 @@ impl Render for WorkspaceView {
                                     }
                                     if event.modifiers.control
                                         && !event.modifiers.shift
-                                        && let Some(url) = view.active_tab().link_at_point(event.position)
+                                        && let Some(url) =
+                                            view.active_tab().link_at_point(event.position)
                                     {
                                         view.open_link(&url, cx);
                                         view.dragging_selection = false;
@@ -3202,7 +3358,9 @@ impl Render for WorkspaceView {
 
 fn paths_match(a: &Path, b: &Path) -> bool {
     if cfg!(windows) {
-        a.to_string_lossy().trim_start_matches(r"\\?\").eq_ignore_ascii_case(b.to_string_lossy().trim_start_matches(r"\\?\"))
+        a.to_string_lossy()
+            .trim_start_matches(r"\\?\")
+            .eq_ignore_ascii_case(b.to_string_lossy().trim_start_matches(r"\\?\"))
     } else {
         a == b
     }
@@ -3220,11 +3378,7 @@ fn scroll_step_vertical(event: &ScrollEvent) -> isize {
             }
         }
     };
-    if raw == 0 {
-        0
-    } else {
-        raw.clamp(-5, 5)
-    }
+    if raw == 0 { 0 } else { raw.clamp(-5, 5) }
 }
 
 fn scroll_step_horizontal(event: &ScrollEvent) -> isize {
@@ -3232,7 +3386,11 @@ fn scroll_step_horizontal(event: &ScrollEvent) -> isize {
         ScrollDelta::Lines(p) => (-p.x, -p.y),
         ScrollDelta::Pixels(p) => (-f32::from(p.x) / 40.0, -f32::from(p.y) / 40.0),
     };
-    let val = if primary.abs() > 0.01 { primary } else { fallback };
+    let val = if primary.abs() > 0.01 {
+        primary
+    } else {
+        fallback
+    };
     if val.abs() < 0.1 {
         0
     } else {
@@ -3438,7 +3596,10 @@ fn main() {
     let endpoint = default_endpoint_name();
 
     if !args.exit_after_frame1
-        && matches!(try_forward(&endpoint, &args.files), ForwardResult::Forwarded)
+        && matches!(
+            try_forward(&endpoint, &args.files),
+            ForwardResult::Forwarded
+        )
     {
         return;
     }
@@ -3455,22 +3616,35 @@ fn main() {
 
     gpui_kit::application().run(move |cx| {
         if startup_stats {
-            println!("  t+app_run      : {:.2} ms", startup_origin.elapsed().as_secs_f64() * 1_000.0);
+            println!(
+                "  t+app_run      : {:.2} ms",
+                startup_origin.elapsed().as_secs_f64() * 1_000.0
+            );
         }
         gpui_kit::init(cx);
         bind_keys(cx);
         if startup_stats {
-            println!("  t+kit_init     : {:.2} ms", startup_origin.elapsed().as_secs_f64() * 1_000.0);
+            println!(
+                "  t+kit_init     : {:.2} ms",
+                startup_origin.elapsed().as_secs_f64() * 1_000.0
+            );
         }
 
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::centered(None, size(px(1140.0), px(740.0)), cx)),
+            window_bounds: Some(WindowBounds::centered(
+                None,
+                size(px(1140.0), px(740.0)),
+                cx,
+            )),
             ..WindowOptions::default()
         };
 
         gpui_kit::open_window(options, cx, move |window, cx| {
             if startup_stats {
-                println!("  t+window_cb    : {:.2} ms", startup_origin.elapsed().as_secs_f64() * 1_000.0);
+                println!(
+                    "  t+window_cb    : {:.2} ms",
+                    startup_origin.elapsed().as_secs_f64() * 1_000.0
+                );
             }
             window.set_window_title("mdfast");
             let view = cx.new(|cx| {
@@ -3489,7 +3663,9 @@ fn main() {
             window.on_window_should_close(cx, move |_window, cx| {
                 view_for_close.update(cx, |v, cx| {
                     let close = v.can_exit();
-                    if !close {cx.notify();}
+                    if !close {
+                        cx.notify();
+                    }
                     close
                 })
             });
@@ -3540,37 +3716,49 @@ mod line_edit_tests {
     #[test]
     fn paths_match_handles_case_on_windows() {
         use std::path::Path;
-        assert!(super::paths_match(Path::new("notes.md"), Path::new("notes.md")));
+        assert!(super::paths_match(
+            Path::new("notes.md"),
+            Path::new("notes.md")
+        ));
         if cfg!(windows) {
-            assert!(super::paths_match(Path::new(r"C:\Notes.md"), Path::new(r"c:\notes.md")));
+            assert!(super::paths_match(
+                Path::new(r"C:\Notes.md"),
+                Path::new(r"c:\notes.md")
+            ));
         }
     }
 }
 
 #[test]
 fn cleared_file_needs_both_close_confirmation_and_recovery() {
-    let mut tab = EditorBuffer::new(1, Document::from_bytes(b"old",Some("a.md".into())));
+    let mut tab = EditorBuffer::new(1, Document::from_bytes(b"old", Some("a.md".into())));
     assert!(!needs_recovery(&tab));
     tab.select_all();
     tab.backspace();
-    assert_eq!(tab.doc.byte_len(),0);
+    assert_eq!(tab.doc.byte_len(), 0);
     assert!(needs_recovery(&tab));
 }
 
 #[test]
 fn cli_file_and_recovered_draft_share_one_writable_path() {
-    let path=Path::new("notes.md");
-    let mut tabs=vec![EditorBuffer::new(1,Document::from_bytes(b"disk",Some(path.into())))];
-    assert_eq!(draft_target(&tabs,Some(path)),DraftTarget::Replace(0));
+    let path = Path::new("notes.md");
+    let mut tabs = vec![EditorBuffer::new(
+        1,
+        Document::from_bytes(b"disk", Some(path.into())),
+    )];
+    assert_eq!(draft_target(&tabs, Some(path)), DraftTarget::Replace(0));
     tabs[0].insert_text("local");
-    assert_eq!(draft_target(&tabs,Some(path)),DraftTarget::Detached);
-    assert_eq!(draft_target(&tabs,None),DraftTarget::New);
-    assert_eq!(draft_target(&tabs,Some(Path::new("other.md"))),DraftTarget::New);
+    assert_eq!(draft_target(&tabs, Some(path)), DraftTarget::Detached);
+    assert_eq!(draft_target(&tabs, None), DraftTarget::New);
+    assert_eq!(
+        draft_target(&tabs, Some(Path::new("other.md"))),
+        DraftTarget::New
+    );
 }
 
 #[test]
 fn unused_lazy_fonts_allow_idle_polling() {
-    assert_eq!(poll_interval(false,false),POLL_IDLE_INTERVAL);
-    assert_eq!(poll_interval(false,true),POLL_ACTIVE_INTERVAL);
-    assert_eq!(poll_interval(true,false),POLL_ACTIVE_INTERVAL);
+    assert_eq!(poll_interval(false, false), POLL_IDLE_INTERVAL);
+    assert_eq!(poll_interval(false, true), POLL_ACTIVE_INTERVAL);
+    assert_eq!(poll_interval(true, false), POLL_ACTIVE_INTERVAL);
 }

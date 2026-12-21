@@ -41,7 +41,12 @@ fn main() {
 
     // Edit inside a paragraph body (representative of normal typing, not breaking a heading marker).
     let mut edit_line = doc.line_count() / 2;
-    while !doc.rope().line(edit_line).to_string().starts_with("Paragraph ") {
+    while !doc
+        .rope()
+        .line(edit_line)
+        .to_string()
+        .starts_with("Paragraph ")
+    {
         edit_line += 1;
     }
     let edit_offset = doc.rope().byte_of_line(edit_line) + 12;
@@ -68,11 +73,22 @@ fn main() {
         start_byte: edit_offset,
         old_end_byte: edit_offset,
         new_end_byte: edit_offset + 1,
-        start_position: tree_sitter::Point { row: pt.row, column: pt.column },
-        old_end_position: tree_sitter::Point { row: pt.row, column: pt.column },
-        new_end_position: tree_sitter::Point { row: pt.row, column: pt.column + 1 },
+        start_position: tree_sitter::Point {
+            row: pt.row,
+            column: pt.column,
+        },
+        old_end_position: tree_sitter::Point {
+            row: pt.row,
+            column: pt.column,
+        },
+        new_end_position: tree_sitter::Point {
+            row: pt.row,
+            column: pt.column + 1,
+        },
     });
-    let _flat_tree2 = flat_parser.parse(flat_buf.as_bytes(), Some(&flat_tree)).unwrap();
+    let _flat_tree2 = flat_parser
+        .parse(flat_buf.as_bytes(), Some(&flat_tree))
+        .unwrap();
     let flat_inc_elapsed = t_flat_edit.elapsed();
 
     // Check inline parse count & single-line inline cost.
@@ -116,14 +132,40 @@ fn main() {
 
     println!("=== mdfast Phase 0 Benchmark ({TARGET_LINES} lines, {byte_size} bytes) ===");
     println!("Lines in rope      : {}", doc.line_count());
-    println!("Line ending / enc  : {} / {}", doc.line_ending().label(), doc.encoding().label());
-    println!("Headings / fences  : {} / {}", features.headings.len(), features.code_blocks.len());
-    println!("Load into rope     : {:.3} ms", load_elapsed.as_secs_f64() * 1_000.0);
-    println!("Prefix parse (64KB): {:.3} ms", prefix_elapsed.as_secs_f64() * 1_000.0);
-    println!("Full block (rope)  : {:.3} ms", full_elapsed.as_secs_f64() * 1_000.0);
-    println!("Full block (flat)  : {:.3} ms", flat_full_elapsed.as_secs_f64() * 1_000.0);
-    println!("Inc block (flat)   : {:.3} ms", flat_inc_elapsed.as_secs_f64() * 1_000.0);
-    println!("Extract features   : {:.3} ms", features_elapsed.as_secs_f64() * 1_000.0);
+    println!(
+        "Line ending / enc  : {} / {}",
+        doc.line_ending().label(),
+        doc.encoding().label()
+    );
+    println!(
+        "Headings / fences  : {} / {}",
+        features.headings.len(),
+        features.code_blocks.len()
+    );
+    println!(
+        "Load into rope     : {:.3} ms",
+        load_elapsed.as_secs_f64() * 1_000.0
+    );
+    println!(
+        "Prefix parse (64KB): {:.3} ms",
+        prefix_elapsed.as_secs_f64() * 1_000.0
+    );
+    println!(
+        "Full block (rope)  : {:.3} ms",
+        full_elapsed.as_secs_f64() * 1_000.0
+    );
+    println!(
+        "Full block (flat)  : {:.3} ms",
+        flat_full_elapsed.as_secs_f64() * 1_000.0
+    );
+    println!(
+        "Inc block (flat)   : {:.3} ms",
+        flat_inc_elapsed.as_secs_f64() * 1_000.0
+    );
+    println!(
+        "Extract features   : {:.3} ms",
+        features_elapsed.as_secs_f64() * 1_000.0
+    );
     println!(
         "Rope edit only p50 : {:.3} us (p95={:.3} us)",
         percentile(&rope_edit_timings, 0.50).as_secs_f64() * 1_000_000.0,
@@ -140,6 +182,12 @@ fn main() {
         single_inline_elapsed.as_secs_f64() * 1_000.0,
         percentile(&inline_timings, 0.50).as_secs_f64() * 1_000.0,
     );
-    println!("Undo + block parse : {:.3} ms", undo_elapsed.as_secs_f64() * 1_000.0);
-    println!("O(1) snapshot clone: {:.3} us", snap_elapsed.as_secs_f64() * 1_000_000.0);
+    println!(
+        "Undo + block parse : {:.3} ms",
+        undo_elapsed.as_secs_f64() * 1_000.0
+    );
+    println!(
+        "O(1) snapshot clone: {:.3} us",
+        snap_elapsed.as_secs_f64() * 1_000_000.0
+    );
 }

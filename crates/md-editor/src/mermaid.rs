@@ -110,7 +110,11 @@ fn render_flowchart(source: &str, horizontal: bool, is_dark: bool) -> Option<Str
                     dashed,
                 });
             }
-        } else if !line.contains(' ') || line.contains('[') || line.contains('(') || line.contains('{') {
+        } else if !line.contains(' ')
+            || line.contains('[')
+            || line.contains('(')
+            || line.contains('{')
+        {
             let _ = upsert_node(&mut nodes, &mut ids, line);
         }
     }
@@ -150,11 +154,15 @@ fn render_flowchart(source: &str, horizontal: bool, is_dark: bool) -> Option<Str
     let (svg_w, svg_h) = if horizontal {
         (
             pad * 2.0 + (max_layer + 1) as f32 * box_w + max_layer as f32 * gap_main,
-            pad * 2.0 + max_per_layer as f32 * box_h + (max_per_layer.saturating_sub(1)) as f32 * gap_cross,
+            pad * 2.0
+                + max_per_layer as f32 * box_h
+                + (max_per_layer.saturating_sub(1)) as f32 * gap_cross,
         )
     } else {
         (
-            pad * 2.0 + max_per_layer as f32 * box_w + (max_per_layer.saturating_sub(1)) as f32 * gap_cross,
+            pad * 2.0
+                + max_per_layer as f32 * box_w
+                + (max_per_layer.saturating_sub(1)) as f32 * gap_cross,
             pad * 2.0 + (max_layer + 1) as f32 * box_h + max_layer as f32 * gap_main,
         )
     };
@@ -177,7 +185,11 @@ fn render_flowchart(source: &str, horizontal: bool, is_dark: bool) -> Option<Str
         .collect();
 
     let mut body = String::new();
-    let font = if cfg!(windows) { "Segoe UI, Consolas, sans-serif" } else { "sans-serif" };
+    let font = if cfg!(windows) {
+        "Segoe UI, Consolas, sans-serif"
+    } else {
+        "sans-serif"
+    };
 
     // Edges
     for edge in &edges {
@@ -188,7 +200,11 @@ fn render_flowchart(source: &str, horizontal: bool, is_dark: bool) -> Option<Str
         } else {
             (x1, y1 + box_h * 0.5, x2, y2 - box_h * 0.5)
         };
-        let dash = if edge.dashed { r#" stroke-dasharray="5,4""# } else { "" };
+        let dash = if edge.dashed {
+            r#" stroke-dasharray="5,4""#
+        } else {
+            ""
+        };
         body.push_str(&format!(
             r#"<line x1="{sx:.1}" y1="{sy:.1}" x2="{ex:.1}" y2="{ey:.1}" stroke="{}" stroke-width="1.6"{dash} marker-end="url(#arrow)"/>"#,
             p.edge
@@ -276,7 +292,12 @@ fn split_flow_edges(line: &str) -> Vec<(&str, &str, Option<String>, bool)> {
 
 fn find_earliest_flow_op(s: &str) -> Option<(usize, &'static str, bool)> {
     let mut best: Option<(usize, &'static str, bool)> = None;
-    for (op, dashed) in [("-.->", true), ("==>", false), ("-->", false), ("->", false)] {
+    for (op, dashed) in [
+        ("-.->", true),
+        ("==>", false),
+        ("-->", false),
+        ("->", false),
+    ] {
         if let Some(pos) = s.find(op)
             && best.is_none_or(|(bp, _, _)| pos < bp)
         {
@@ -392,7 +413,11 @@ fn render_sequence(source: &str, is_dark: bool) -> Option<String> {
     let msg_h = 38.0f32;
     let svg_w = pad * 2.0 + participants.len() as f32 * col_w;
     let svg_h = pad * 2.0 + header_h + 24.0 + messages.len().max(1) as f32 * msg_h;
-    let font = if cfg!(windows) { "Segoe UI, Consolas, sans-serif" } else { "sans-serif" };
+    let font = if cfg!(windows) {
+        "Segoe UI, Consolas, sans-serif"
+    } else {
+        "sans-serif"
+    };
 
     let mut body = String::new();
     for (i, name) in participants.iter().enumerate() {
@@ -420,7 +445,11 @@ fn render_sequence(source: &str, is_dark: bool) -> Option<String> {
         let y = pad + header_h + 28.0 + mi as f32 * msg_h;
         let x1 = pad + *from as f32 * col_w + col_w * 0.5;
         let x2 = pad + *to as f32 * col_w + col_w * 0.5;
-        let dash = if *dashed { r#" stroke-dasharray="5,4""# } else { "" };
+        let dash = if *dashed {
+            r#" stroke-dasharray="5,4""#
+        } else {
+            ""
+        };
         body.push_str(&format!(
             r#"<line x1="{x1:.1}" y1="{y:.1}" x2="{x2:.1}" y2="{y:.1}" stroke="{}" stroke-width="1.5"{dash} marker-end="url(#arrow)"/>"#,
             p.edge,
