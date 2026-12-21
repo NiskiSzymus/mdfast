@@ -331,3 +331,24 @@ fn metadata_only_edits_and_recovered_drafts_have_distinct_save_points() {
     draft.undo();
     assert!(draft.is_dirty());
 }
+
+#[test]
+fn external_writes_immediately_after_save_and_during_recovery_are_detected() {
+    let path=std::env::temp_dir().join(format!("mdfast-conflict-{}.md",std::process::id()));
+    let mut doc=Document::from_str_preserving("one");
+    doc.save_to(&path).unwrap();
+    assert!(!doc.disk_changed());
+    let mut draft=Document::from_backup_bytes(b"draft",Some(path.clone()),TextEncoding::Utf8,false,LineEnding::Lf,true);
+    draft.restore_disk_fingerprint(doc.disk_fingerprint());
+    assert!(!draft.disk_changed());
+    doc.replace_range(0,3,"two").unwrap();
+    fs::write(&path,"ext").unwrap();
+    for buffer in [&mut doc,&mut draft] {
+        assert!(buffer.disk_changed());
+        assert!(matches!(buffer.save_to(&path),Err(CoreError::ExternalChange)));
+        assert!(buffer.is_dirty());
+    }
+    assert_eq!(fs::read_to_string(&path).unwrap(),"ext");
+    fs::remove_file(&path).unwrap();
+    assert!(doc.disk_changed());
+}

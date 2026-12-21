@@ -3,7 +3,6 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::Instant;
 
 use gpui_kit::{
     App, Bounds, Corners, Element, ElementId, Font, FontStyle, FontWeight, GlobalElementId,
@@ -217,7 +216,6 @@ pub struct EditorBuffer {
     pub active_match: Option<usize>,
     find_version: u64,
     pub external_change_pending: bool,
-    pub last_saved_at: Option<Instant>,
     pub highlight: Option<HighlightResult>,
     highlight_requested_version: Option<u64>,
     highlight_requested_range: Range<usize>,
@@ -257,7 +255,6 @@ impl EditorBuffer {
             active_match: None,
             find_version: 0,
             external_change_pending: false,
-            last_saved_at: None,
             highlight: None,
             highlight_requested_version: None,
             highlight_requested_range: 0..0,
@@ -361,8 +358,9 @@ impl EditorBuffer {
     pub fn save_to(&mut self, target: impl AsRef<Path>) -> Result<(), CoreError> {
         let res = self.doc.save_to(target);
         if res.is_ok() {
-            self.last_saved_at = Some(Instant::now());
             self.external_change_pending = false;
+        } else if matches!(res,Err(CoreError::ExternalChange)) {
+            self.external_change_pending=true;
         }
         res
     }

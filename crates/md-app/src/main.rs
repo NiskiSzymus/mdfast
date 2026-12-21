@@ -442,10 +442,7 @@ impl WorkspaceView {
                                     .doc
                                     .path()
                                     .is_some_and(|p| paths_match(p, &canonical_changed));
-                                let own_save = tab
-                                    .last_saved_at
-                                    .is_some_and(|t| t.elapsed() < Duration::from_secs(2));
-                                if matches && !own_save && !tab.external_change_pending {
+                                if matches && !tab.external_change_pending && tab.doc.disk_changed() {
                                     tab.external_change_pending = true;
                                     changed = true;
                                 }
@@ -833,7 +830,7 @@ impl WorkspaceView {
                 } else {
                     LineEnding::os_default()
                 };
-                let doc = Document::from_backup_bytes(
+                let mut doc = Document::from_backup_bytes(
                     &raw,
                     path.clone(),
                     restored_encoding,
@@ -841,10 +838,12 @@ impl WorkspaceView {
                     restored_eol,
                     tab.dirty,
                 );
+                doc.restore_disk_fingerprint(tab.disk_fingerprint);
                 if let Some(p) = &path {
                     self.watcher.watch_file(p);
                 }
                 let mut buf = self.make_buffer(doc);
+                buf.external_change_pending=buf.doc.disk_changed();
                 buf.scroll_y = tab.scroll_y;
                 if !keep_empty_only && self.is_single_untouched_empty() && !restored_any {
                     self.tabs[0] = buf;
@@ -902,6 +901,7 @@ impl WorkspaceView {
             saved_tabs.push(SessionTab {
                 path: tab.doc.path().map(Path::to_path_buf),
                 backup_file: None,
+                disk_fingerprint:tab.doc.disk_fingerprint(),
                 dirty: tab.doc.is_dirty(),
                 line_ending: tab.doc.line_ending().label().to_owned(),
                 encoding: tab.doc.encoding().label().to_owned(),
@@ -1051,6 +1051,12 @@ impl WorkspaceView {
             if let Ok(Ok(Some(path))) = rx.await {
                 cx.update(|cx| {
                     let _ = this.update(cx, |view, cx| {
+                        let destination=fs::canonicalize(&path).unwrap_or_else(|_|path.clone());
+                        if view.tabs.iter().any(|t|t.id!=tab_id && t.doc.path().is_some_and(|p|paths_match(p,&destination))) {
+                            view.status_message=Some("The destination is already open in another tab.".into());
+                            cx.notify();
+                            return;
+                        }
                         if let Some(text) = &read_only_copy {
                             match md_core::write_atomic(&path, text.as_bytes()) {
                                 Ok(()) => {
@@ -1061,7 +1067,8 @@ impl WorkspaceView {
                                 }
                             }
                         } else if let Some(tab) = view.tabs.iter_mut().find(|t| t.id == tab_id) {
-                            match tab.save_to(&path) {
+                            let target=tab.doc.path().filter(|p|paths_match(p,&destination)).map(Path::to_owned).unwrap_or(destination);
+                            match tab.save_to(&target) {
                                 Ok(()) => {
                                     let canonical = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
                                     view.watcher.watch_file(&canonical);
@@ -2036,6 +2043,14 @@ impl Render for WorkspaceView {
                         .flex()
                         .flex_row()
                         .gap(px(12.0))
+                        .child(
+                            div()
+                                .id("ext-copy")
+                                .cursor_pointer()
+                                .text_color(theme.accent)
+                                .on_mouse_down(MouseButton::Left,cx.listener(|view,_,_,cx|view.save_active_as(cx)))
+                                .child("Save As…"),
+                        )
                         .child(
                             div()
                                 .id("ext-reload")
@@ -3168,7 +3183,7 @@ impl Render for WorkspaceView {
 
 fn paths_match(a: &Path, b: &Path) -> bool {
     if cfg!(windows) {
-        a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
+        a.to_string_lossy().trim_start_matches(r"\\?\").eq_ignore_ascii_case(b.to_string_lossy().trim_start_matches(r"\\?\"))
     } else {
         a == b
     }

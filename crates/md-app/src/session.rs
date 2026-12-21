@@ -67,6 +67,8 @@ fn default_view_mode() -> String {
 pub struct SessionTab {
     pub path: Option<PathBuf>,
     pub backup_file: Option<PathBuf>,
+    #[serde(default)]
+    pub disk_fingerprint: Option<u64>,
     pub dirty: bool,
     pub line_ending: String,
     #[serde(default = "default_encoding_label")]
@@ -180,7 +182,7 @@ mod tests {
     fn failed_writes_preserve_previous_manifest_and_draft_until_retry() {
         let dir=std::env::temp_dir().join(format!("mdfast-recovery-{}-{}",std::process::id(),SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
         let snapshot = |text: &str| {
-            let tab=SessionTab { path:None,backup_file:None,dirty:true,line_ending:"LF".into(),encoding:"UTF-8".into(),has_bom:false,scroll_y:0. };
+            let tab=SessionTab { disk_fingerprint:None,path:None,backup_file:None,dirty:true,line_ending:"LF".into(),encoding:"UTF-8".into(),has_bom:false,scroll_y:0. };
             PendingBackup::new(SessionState{tabs:vec![tab],..SessionState::default()},vec![(0,md_core::Rope::from(text))])
         };
         let manifest=dir.join("session.json");
@@ -208,6 +210,7 @@ mod tests {
         let state = SessionState {
             active_tab: 1,
             tabs: vec![SessionTab {
+                disk_fingerprint:Some(42),
                 path: Some(PathBuf::from("polish.md")),
                 backup_file: Some(PathBuf::from("draft-1.bak")),
                 dirty: true,
