@@ -1093,6 +1093,7 @@ impl EditorBuffer {
         });
         self.live_line_unselected = true;
         self.block_index_valid = false;
+        self.refresh_find_if_active();
         true
     }
 
@@ -4351,6 +4352,8 @@ mod tests {
     #[test]
     fn toggle_checkbox_at_preserves_selection_and_respects_read_only() {
         let mut buf = EditorBuffer::new(1, Document::from_str_preserving("- [ ] Task\nOther line"));
+        buf.set_find_query("[ ]".into());
+        assert_eq!(buf.find_matches.len(),1);
         buf.move_doc_end(false);
         let sel_before = buf.doc.selection();
         let initial_key = HeightCacheKey {
@@ -4375,6 +4378,7 @@ mod tests {
         }
 
         assert!(buf.toggle_checkbox_at(point(px(20.0), px(18.0))));
+        assert!(buf.find_matches.is_empty());
         assert_eq!(buf.doc.rope().to_string(), "- [x] Task\nOther line");
         assert_eq!(buf.doc.selection(), sel_before);
         assert!(buf.live_line_unselected);
