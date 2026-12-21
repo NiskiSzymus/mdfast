@@ -1,5 +1,6 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::hash::{DefaultHasher,Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -46,6 +47,12 @@ pub fn editor_line_count(rope: &Rope) -> usize {
     rope.line_of_byte(rope.byte_len()) + 1
 }
 
+fn fingerprint(bytes:&[u8])->u64 {
+    let mut hasher=DefaultHasher::new();
+    hasher.write(bytes);
+    hasher.finish()
+}
+
 /// Headless document model owning the rope buffer, encoding/EOL metadata, selection, and history.
 pub struct Document {
     rope: Rope,
@@ -55,6 +62,7 @@ pub struct Document {
     selection: Selection,
     history: History,
     path: Option<PathBuf>,
+    disk_fingerprint:Option<u64>,
     version: u64,
 }
 
@@ -75,6 +83,7 @@ impl Document {
             selection: Selection::default(),
             history: History::default(),
             path: None,
+            disk_fingerprint:None,
             version: 0,
         }
     }
@@ -89,6 +98,7 @@ impl Document {
             selection: Selection::default(),
             history: History::default(),
             path: None,
+            disk_fingerprint:None,
             version: 0,
         }
     }
@@ -103,6 +113,7 @@ impl Document {
             has_bom: decoded.has_bom,
             selection: Selection::default(),
             history: History::default(),
+            disk_fingerprint:path.as_ref().map(|_|fingerprint(bytes)),
             path,
             version: 0,
         }
@@ -127,6 +138,7 @@ impl Document {
             has_bom: has_bom && encoding == TextEncoding::Utf8,
             selection: Selection::default(),
             history: History::restored(dirty),
+            disk_fingerprint:None,
             path,
             version: 0,
         }
@@ -146,6 +158,7 @@ impl Document {
             has_bom: decoded.has_bom,
             selection: Selection::default(),
             history: History::default(),
+            disk_fingerprint:path.as_ref().map(|_|fingerprint(bytes)),
             path,
             version: 0,
         })
@@ -168,11 +181,28 @@ impl Document {
         Self::from_bytes_with_encoding(&bytes, encoding, Some(path))
     }
 
+    pub fn disk_fingerprint(&self)->Option<u64>{self.disk_fingerprint}
+
+    pub fn restore_disk_fingerprint(&mut self, baseline:Option<u64>){
+        self.disk_fingerprint=baseline;
+    }
+
+    /// Missing files and old drafts without a baseline need an explicit Save As.
+    pub fn disk_changed(&self) -> bool {
+        self.path().is_some_and(|path| {
+            let Some(expected)=self.disk_fingerprint else {return true;};
+            !fs::read(path).is_ok_and(|bytes|fingerprint(&bytes)==expected)
+        })
+    }
+
     /// Atomically writes the document to `target` using a sibling temp file, `sync_all`, and rename.
     pub fn save_to(&mut self, target: impl AsRef<Path>) -> Result<(), CoreError> {
         let target = target.as_ref();
         let encoded = encode_with(&self.rope.to_string(), self.encoding, self.has_bom)?;
-        write_atomic(target, &encoded)?;
+        let same_target=self.path().is_some_and(|p|p==target ||
+            fs::canonicalize(p).is_ok_and(|src|fs::canonicalize(target).is_ok_and(|dst|src==dst)));
+        write_checked(target,&encoded,||same_target && self.disk_changed())?;
+        self.disk_fingerprint=Some(fingerprint(&encoded));
         self.path = Some(target.to_path_buf());
         self.history.mark_saved();
         Ok(())
@@ -486,6 +516,10 @@ impl Document {
 
 /// Writes bytes to a uniquely named sibling temp file, flushes to disk, and renames atomically.
 pub fn write_atomic(target: &Path, bytes: &[u8]) -> Result<(), CoreError> {
+    write_checked(target,bytes,||false)
+}
+
+fn write_checked(target:&Path,bytes:&[u8],conflict:impl FnOnce()->bool)->Result<(),CoreError> {
     let parent = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -495,7 +529,7 @@ pub fn write_atomic(target: &Path, bytes: &[u8]) -> Result<(), CoreError> {
     let temp_name = format!(".mdfast-{}-{nanos}-{seq}.tmp", std::process::id());
     let temp_path = parent.join(temp_name);
 
-    let write_result = (|| -> Result<(), std::io::Error> {
+    let write_result = (|| -> Result<(), CoreError> {
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -503,13 +537,14 @@ pub fn write_atomic(target: &Path, bytes: &[u8]) -> Result<(), CoreError> {
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
+        if conflict() {return Err(CoreError::ExternalChange);}
         fs::rename(&temp_path, target)?;
         Ok(())
     })();
 
     if let Err(err) = write_result {
         let _ = fs::remove_file(&temp_path);
-        return Err(CoreError::Io(err));
+        return Err(err);
     }
 
     Ok(())

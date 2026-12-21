@@ -230,6 +230,21 @@ fn parse_args() -> StartupArgs {
 type SessionSignature = Vec<(u64,u64,bool,usize,Option<PathBuf>)>;
 type BackupResult = Result<SessionSignature,String>;
 
+fn open_tab_for(tabs:&[EditorBuffer], path:&Path)->Option<usize> {
+    tabs.iter().position(|tab|tab.doc.path().is_some_and(|p|paths_match(p,path)))
+}
+
+#[derive(Debug,PartialEq)]
+enum DraftTarget { New, Replace(usize), Detached }
+
+fn draft_target(tabs:&[EditorBuffer], path:Option<&Path>)->DraftTarget {
+    match path.and_then(|p|open_tab_for(tabs,p)) {
+        Some(i) if tabs[i].doc.is_dirty()=>DraftTarget::Detached,
+        Some(i)=>DraftTarget::Replace(i),
+        None=>DraftTarget::New,
+    }
+}
+
 fn needs_recovery(tab: &EditorBuffer) -> bool {
     !tab.read_only && tab.doc.is_dirty()
 }
@@ -239,6 +254,9 @@ struct FolderEntry {
     name: String,
     is_dir: bool,
 }
+
+#[derive(Clone,Copy)]
+enum PendingAction { Close, Reload(Option<TextEncoding>) }
 
 struct WorkspaceView {
     tabs: Vec<EditorBuffer>,
@@ -279,7 +297,7 @@ struct WorkspaceView {
     palette_scroll: usize,
     tab_scroll: usize,
     status_message: Option<String>,
-    pending_close_tab: Option<u64>,
+    pending_action: Option<(u64,PendingAction)>,
     dragging_selection: bool,
     scrollbar_drag_offset: Option<f32>,
     hovering_scrollbar: bool,
@@ -360,7 +378,7 @@ impl WorkspaceView {
             palette_scroll: 0,
             tab_scroll: 0,
             status_message: None,
-            pending_close_tab: None,
+            pending_action: None,
             dragging_selection: false,
             scrollbar_drag_offset: None,
             hovering_scrollbar: false,
@@ -439,10 +457,7 @@ impl WorkspaceView {
                                     .doc
                                     .path()
                                     .is_some_and(|p| paths_match(p, &canonical_changed));
-                                let own_save = tab
-                                    .last_saved_at
-                                    .is_some_and(|t| t.elapsed() < Duration::from_secs(2));
-                                if matches && !own_save && !tab.external_change_pending {
+                                if matches && !tab.external_change_pending && tab.doc.disk_changed() {
                                     tab.external_change_pending = true;
                                     changed = true;
                                 }
@@ -683,11 +698,7 @@ impl WorkspaceView {
     }
 
     fn open_help_tab(&mut self) {
-        if let Some(existing) = self
-            .tabs
-            .iter()
-            .position(|t| t.read_only && t.title_override.as_deref() == Some(HELP_TITLE))
-        {
+        if let Some(existing) = self.tabs.iter().position(|t|t.read_only && t.title_override.as_deref()==Some(HELP_TITLE)) {
             self.active_tab = existing;
             self.status_message = None;
             return;
@@ -716,11 +727,7 @@ impl WorkspaceView {
 
     fn open_path(&mut self, path: &Path) {
         let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        if let Some(existing) = self
-            .tabs
-            .iter()
-            .position(|t| t.doc.path().is_some_and(|p| p == canonical))
-        {
+        if let Some(existing) = open_tab_for(&self.tabs,&canonical) {
             self.active_tab = existing;
             self.status_message = None;
             return;
@@ -809,6 +816,7 @@ impl WorkspaceView {
             return false;
         };
         let keep_empty_only = !self.is_single_untouched_empty();
+        let cli_active=self.active_tab;
         let mut restored_any = false;
         for tab in state.tabs {
             if let Some(backup) = tab.backup_file.as_ref().filter(|p| p.exists())
@@ -818,6 +826,11 @@ impl WorkspaceView {
                     .path
                     .as_ref()
                     .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone()));
+                let destination=draft_target(&self.tabs,path.as_deref());
+                let path=if destination==DraftTarget::Detached {
+                    self.status_message=Some("Conflicting draft restored as an untitled copy.".into());
+                    None
+                } else { path };
                 let restored_encoding = match tab.encoding.as_str() {
                     "Windows-1250" => TextEncoding::Windows1250,
                     "ISO-8859-2" => TextEncoding::Iso88592,
@@ -830,7 +843,7 @@ impl WorkspaceView {
                 } else {
                     LineEnding::os_default()
                 };
-                let doc = Document::from_backup_bytes(
+                let mut doc = Document::from_backup_bytes(
                     &raw,
                     path.clone(),
                     restored_encoding,
@@ -838,12 +851,16 @@ impl WorkspaceView {
                     restored_eol,
                     tab.dirty,
                 );
+                doc.restore_disk_fingerprint(tab.disk_fingerprint);
                 if let Some(p) = &path {
                     self.watcher.watch_file(p);
                 }
                 let mut buf = self.make_buffer(doc);
+                buf.external_change_pending=buf.doc.disk_changed();
                 buf.scroll_y = tab.scroll_y;
-                if !keep_empty_only && self.is_single_untouched_empty() && !restored_any {
+                if let DraftTarget::Replace(index)=destination {
+                    self.tabs[index]=buf;
+                } else if !keep_empty_only && self.is_single_untouched_empty() && !restored_any {
                     self.tabs[0] = buf;
                 } else {
                     self.tabs.push(buf);
@@ -851,14 +868,14 @@ impl WorkspaceView {
                 restored_any = true;
             } else if let Some(path) = tab.path.as_ref().filter(|p| p.exists()) {
                 let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.clone());
-                if !self.tabs.iter().any(|t| t.doc.path() == Some(canonical.as_path())) {
+                if open_tab_for(&self.tabs,&canonical).is_none() {
                     self.open_path(&canonical);
                     self.active_tab_mut().scroll_y = tab.scroll_y;
                     restored_any = true;
                 }
             }
         }
-        if !keep_empty_only && restored_any && state.active_tab < self.tabs.len() {
+        if keep_empty_only { self.active_tab=cli_active; } else if restored_any && state.active_tab < self.tabs.len() {
             self.active_tab = state.active_tab;
         }
         restored_any
@@ -899,6 +916,7 @@ impl WorkspaceView {
             saved_tabs.push(SessionTab {
                 path: tab.doc.path().map(Path::to_path_buf),
                 backup_file: None,
+                disk_fingerprint:tab.doc.disk_fingerprint(),
                 dirty: tab.doc.is_dirty(),
                 line_ending: tab.doc.line_ending().label().to_owned(),
                 encoding: tab.doc.encoding().label().to_owned(),
@@ -964,13 +982,42 @@ impl WorkspaceView {
         }
     }
 
+    fn request_reload(&mut self, encoding:Option<TextEncoding>) {
+        let tab = self.active_tab();
+        if tab.read_only {
+            self.status_message=Some("Read-only tab.".to_owned());
+        } else if tab.doc.path().is_some() && needs_recovery(tab) {
+            self.pending_action=Some((tab.id,PendingAction::Reload(encoding)));
+        } else {
+            self.complete_action(self.active_tab,PendingAction::Reload(encoding),false);
+        }
+    }
+
+    fn complete_action(&mut self,idx:usize,action:PendingAction,discard:bool) {
+        self.pending_action=None;
+        match action {
+            PendingAction::Close => self.force_close_tab_at(idx),
+            PendingAction::Reload(encoding) => {
+                let tab=&mut self.tabs[idx];
+                let result = if discard {tab.discard_and_reload(encoding)}
+                    else if let Some(enc)=encoding {tab.reload_with_encoding(enc)}
+                    else {tab.reload_from_disk()};
+                self.status_message=Some(match result {
+                    Ok(())=>format!("Document encoding: {}",tab.doc.encoding().label()),
+                    Err(err)=>format!("Reload failed: {err}"),
+                });
+                self.request_active_highlight();
+            }
+        }
+    }
+
     fn close_tab_at(&mut self, idx: usize) {
         if idx >= self.tabs.len() {
             return;
         }
         if needs_recovery(&self.tabs[idx]) {
             self.active_tab = idx;
-            self.pending_close_tab = Some(self.tabs[idx].id);
+            self.pending_action = Some((self.tabs[idx].id,PendingAction::Close));
             return;
         }
         self.force_close_tab_at(idx);
@@ -981,8 +1028,8 @@ impl WorkspaceView {
             return;
         }
         let closed_id = self.tabs[idx].id;
-        if self.pending_close_tab == Some(closed_id) {
-            self.pending_close_tab = None;
+        if self.pending_action.is_some_and(|(id,_)|id==closed_id) {
+            self.pending_action = None;
         }
         self.tabs.remove(idx);
         if self.tabs.is_empty() {
@@ -1019,6 +1066,12 @@ impl WorkspaceView {
             if let Ok(Ok(Some(path))) = rx.await {
                 cx.update(|cx| {
                     let _ = this.update(cx, |view, cx| {
+                        let destination=fs::canonicalize(&path).unwrap_or_else(|_|path.clone());
+                        if view.tabs.iter().any(|t|t.id!=tab_id && t.doc.path().is_some_and(|p|paths_match(p,&destination))) {
+                            view.status_message=Some("The destination is already open in another tab.".into());
+                            cx.notify();
+                            return;
+                        }
                         if let Some(text) = &read_only_copy {
                             match md_core::write_atomic(&path, text.as_bytes()) {
                                 Ok(()) => {
@@ -1029,7 +1082,8 @@ impl WorkspaceView {
                                 }
                             }
                         } else if let Some(tab) = view.tabs.iter_mut().find(|t| t.id == tab_id) {
-                            match tab.save_to(&path) {
+                            let target=tab.doc.path().filter(|p|paths_match(p,&destination)).map(Path::to_owned).unwrap_or(destination);
+                            match tab.save_to(&target) {
                                 Ok(()) => {
                                     let canonical = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
                                     view.watcher.watch_file(&canonical);
@@ -1254,46 +1308,9 @@ impl WorkspaceView {
                     self.persist_session_state();
                 }
             }
-            PaletteCommand::ReopenUtf8 => {
-                if self.active_tab().read_only {
-                    self.status_message = Some("Read-only tab.".to_owned());
-                } else {
-                    let res = self.active_tab_mut().reload_with_encoding(TextEncoding::Utf8);
-                    self.status_message = Some(match res {
-                        Ok(()) => "Reloaded as UTF-8".to_owned(),
-                        Err(e) => format!("Reload failed: {e}"),
-                    });
-                    self.request_active_highlight();
-                }
-            }
-            PaletteCommand::ReopenWin1250 => {
-                if self.active_tab().read_only {
-                    self.status_message = Some("Read-only tab.".to_owned());
-                } else {
-                    let res = self
-                        .active_tab_mut()
-                        .reload_with_encoding(TextEncoding::Windows1250);
-                    self.status_message = Some(match res {
-                        Ok(()) => "Reloaded as Windows-1250".to_owned(),
-                        Err(e) => format!("Reload failed: {e}"),
-                    });
-                    self.request_active_highlight();
-                }
-            }
-            PaletteCommand::ReopenIso88592 => {
-                if self.active_tab().read_only {
-                    self.status_message = Some("Read-only tab.".to_owned());
-                } else {
-                    let res = self
-                        .active_tab_mut()
-                        .reload_with_encoding(TextEncoding::Iso88592);
-                    self.status_message = Some(match res {
-                        Ok(()) => "Reloaded as ISO-8859-2".to_owned(),
-                        Err(e) => format!("Reload failed: {e}"),
-                    });
-                    self.request_active_highlight();
-                }
-            }
+            PaletteCommand::ReopenUtf8 => self.request_reload(Some(TextEncoding::Utf8)),
+            PaletteCommand::ReopenWin1250 => self.request_reload(Some(TextEncoding::Windows1250)),
+            PaletteCommand::ReopenIso88592 => self.request_reload(Some(TextEncoding::Iso88592)),
             PaletteCommand::ToggleLineEnding => {
                 if self.active_tab().read_only {
                     self.status_message = Some("Read-only tab.".to_owned());
@@ -1947,7 +1964,8 @@ impl Render for WorkspaceView {
                     .child("+"),
             );
 
-        let close_confirm_banner = self.pending_close_tab.and_then(|tab_id| {
+        let confirmation_banner = self.pending_action.and_then(|(tab_id,action)| {
+            let verb=match action {PendingAction::Close=>"closing",PendingAction::Reload(_)=>"reloading"};
             let idx = self.tabs.iter().position(|t| t.id == tab_id)?;
             let title = self.tabs[idx].display_title();
             Some(
@@ -1962,7 +1980,7 @@ impl Render for WorkspaceView {
                     .border_b_1()
                     .border_color(theme.match_active_bg)
                     .text_size(px(12.0))
-                    .child(format!("Unsaved changes in {title}. Save before closing?"))
+                    .child(format!("Unsaved changes in {title}. Save before {verb}?"))
                     .child(
                         div()
                             .flex()
@@ -1980,9 +1998,9 @@ impl Render for WorkspaceView {
                                             let has_path = view.active_tab().doc.path().is_some();
                                             view.save_active(cx);
                                             if has_path && !view.active_tab().doc.is_dirty() {
-                                                view.force_close_tab_at(idx);
+                                                view.complete_action(idx,action,false);
                                             } else {
-                                                view.pending_close_tab = None;
+                                                view.pending_action = None;
                                             }
                                             cx.notify();
                                         }),
@@ -1997,7 +2015,8 @@ impl Render for WorkspaceView {
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |view, _, _, cx| {
-                                            view.force_close_tab_at(idx);
+                                            view.active_tab=idx;
+                                            view.complete_action(idx,action,true);
                                             cx.notify();
                                         }),
                                     )
@@ -2011,7 +2030,7 @@ impl Render for WorkspaceView {
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|view, _, _, cx| {
-                                            view.pending_close_tab = None;
+                                            view.pending_action = None;
                                             cx.notify();
                                         }),
                                     )
@@ -2041,18 +2060,21 @@ impl Render for WorkspaceView {
                         .gap(px(12.0))
                         .child(
                             div()
+                                .id("ext-copy")
+                                .cursor_pointer()
+                                .text_color(theme.accent)
+                                .on_mouse_down(MouseButton::Left,cx.listener(|view,_,_,cx|view.save_active_as(cx)))
+                                .child("Save As…"),
+                        )
+                        .child(
+                            div()
                                 .id("ext-reload")
                                 .cursor_pointer()
                                 .text_color(theme.accent)
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|view, _, _, cx| {
-                                        let res = view.active_tab_mut().reload_from_disk();
-                                        view.status_message = Some(match res {
-                                            Ok(()) => "Reloaded from disk".to_owned(),
-                                            Err(e) => format!("Reload failed: {e}"),
-                                        });
-                                        view.request_active_highlight();
+                                        view.request_reload(None);
                                         cx.notify();
                                     }),
                                 )
@@ -3057,7 +3079,7 @@ impl Render for WorkspaceView {
                 cx.notify();
             }))
             .child(tab_bar)
-            .when_some(close_confirm_banner, |el, b| el.child(b))
+            .when_some(confirmation_banner, |el, b| el.child(b))
             .when_some(recent_overlay, |el, r| el.child(r))
             .when_some(goto_overlay, |el, g| el.child(g))
             .when_some(palette_overlay, |el, p| el.child(p))
@@ -3176,7 +3198,7 @@ impl Render for WorkspaceView {
 
 fn paths_match(a: &Path, b: &Path) -> bool {
     if cfg!(windows) {
-        a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
+        a.to_string_lossy().trim_start_matches(r"\\?\").eq_ignore_ascii_case(b.to_string_lossy().trim_start_matches(r"\\?\"))
     } else {
         a == b
     }
@@ -3529,4 +3551,15 @@ fn cleared_file_needs_both_close_confirmation_and_recovery() {
     tab.backspace();
     assert_eq!(tab.doc.byte_len(),0);
     assert!(needs_recovery(&tab));
+}
+
+#[test]
+fn cli_file_and_recovered_draft_share_one_writable_path() {
+    let path=Path::new("notes.md");
+    let mut tabs=vec![EditorBuffer::new(1,Document::from_bytes(b"disk",Some(path.into())))];
+    assert_eq!(draft_target(&tabs,Some(path)),DraftTarget::Replace(0));
+    tabs[0].insert_text("local");
+    assert_eq!(draft_target(&tabs,Some(path)),DraftTarget::Detached);
+    assert_eq!(draft_target(&tabs,None),DraftTarget::New);
+    assert_eq!(draft_target(&tabs,Some(Path::new("other.md"))),DraftTarget::New);
 }

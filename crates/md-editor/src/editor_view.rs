@@ -3,7 +3,6 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::Instant;
 
 use gpui_kit::{
     App, Bounds, Corners, Element, ElementId, Font, FontStyle, FontWeight, GlobalElementId,
@@ -217,7 +216,6 @@ pub struct EditorBuffer {
     pub active_match: Option<usize>,
     find_version: u64,
     pub external_change_pending: bool,
-    pub last_saved_at: Option<Instant>,
     pub highlight: Option<HighlightResult>,
     highlight_requested_version: Option<u64>,
     highlight_requested_range: Range<usize>,
@@ -257,7 +255,6 @@ impl EditorBuffer {
             active_match: None,
             find_version: 0,
             external_change_pending: false,
-            last_saved_at: None,
             highlight: None,
             highlight_requested_version: None,
             highlight_requested_range: 0..0,
@@ -361,46 +358,43 @@ impl EditorBuffer {
     pub fn save_to(&mut self, target: impl AsRef<Path>) -> Result<(), CoreError> {
         let res = self.doc.save_to(target);
         if res.is_ok() {
-            self.last_saved_at = Some(Instant::now());
             self.external_change_pending = false;
+        } else if matches!(res,Err(CoreError::ExternalChange)) {
+            self.external_change_pending=true;
         }
         res
     }
 
     pub fn reload_from_disk(&mut self) -> Result<(), CoreError> {
-        if self.read_only {
-            return Ok(());
-        }
-        let Some(path) = self.doc.path().map(Path::to_path_buf) else {
-            return Ok(());
-        };
-        let doc = Document::open(path)?;
-        self.doc = doc;
-        self.external_change_pending = false;
-        self.block_index_valid = false;
-        self.outline_version = None;
-        self.word_count_version = None;
-        self.highlight_requested_version = None;
-        self.layout.borrow_mut().height_overrides.clear();
-        self.refresh_find_if_active();
-        Ok(())
+        self.reload(None, false)
     }
 
     pub fn reload_with_encoding(&mut self, encoding: TextEncoding) -> Result<(), CoreError> {
-        if self.read_only {
-            return Ok(());
-        }
-        let Some(path) = self.doc.path().map(Path::to_path_buf) else {
-            self.doc.set_encoding(encoding);
+        self.reload(Some(encoding), false)
+    }
+
+    pub fn discard_and_reload(&mut self, encoding:Option<TextEncoding>) -> Result<(),CoreError> {
+        self.reload(encoding, true)
+    }
+
+    fn reload(&mut self,encoding:Option<TextEncoding>,discard:bool) -> Result<(),CoreError> {
+        if self.read_only {return Ok(());}
+        let Some(path)=self.doc.path() else {
+            if let Some(enc)=encoding {self.doc.set_encoding(enc);}
             return Ok(());
         };
-        let doc = Document::open_with_encoding(path, encoding)?;
-        self.doc = doc;
-        self.external_change_pending = false;
-        self.block_index_valid = false;
-        self.outline_version = None;
-        self.word_count_version = None;
-        self.highlight_requested_version = None;
+        if self.doc.is_dirty() && !discard {return Err(CoreError::UnsavedChanges);}
+        let doc=match encoding {
+            Some(enc)=>Document::open_with_encoding(path,enc)?,
+            None=>Document::open(path)?,
+        };
+        self.doc=doc;
+        self.external_change_pending=false;
+        self.block_index_valid=false;
+        self.outline_version=None;
+        self.word_count_version=None;
+        self.highlight=None;
+        self.highlight_requested_version=None;
         self.layout.borrow_mut().height_overrides.clear();
         self.refresh_find_if_active();
         Ok(())
@@ -4004,6 +3998,25 @@ mod tests {
         assert!(buf.max_scroll_y() >= 140.0);
         buf.scroll_by(100.0);
         assert_eq!(buf.scroll_y, 100.0);
+    }
+
+    #[test]
+    fn both_reload_paths_require_explicit_discard_and_preserve_edits_on_io_error() {
+        let path=std::env::temp_dir().join(format!("mdfast-reload-{}.md",std::process::id()));
+        std::fs::write(&path,"old").unwrap();
+        let mut b=EditorBuffer::new(1,Document::open(&path).unwrap());
+        b.insert_text("local ");
+        assert!(matches!(b.reload_from_disk(),Err(CoreError::UnsavedChanges)));
+        assert!(matches!(b.reload_with_encoding(TextEncoding::Windows1250),Err(CoreError::UnsavedChanges)));
+        assert!(b.doc.can_undo());
+        std::fs::remove_file(&path).unwrap();
+        assert!(b.discard_and_reload(None).is_err());
+        assert_eq!(b.doc.rope().to_string(),"local old");
+        std::fs::write(&path,"new").unwrap();
+        b.discard_and_reload(Some(TextEncoding::Windows1250)).unwrap();
+        assert_eq!(b.doc.rope().to_string(),"new");
+        assert!(!b.doc.is_dirty());
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

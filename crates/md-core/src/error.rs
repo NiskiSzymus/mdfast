@@ -6,6 +6,8 @@ use crate::encoding::TextEncoding;
 /// Errors returned by headless document operations.
 #[derive(Debug)]
 pub enum CoreError {
+    ExternalChange,
+    UnsavedChanges,
     Io(io::Error),
     InvalidUtf8(std::str::Utf8Error),
     EncodingUnmappable { encoding: TextEncoding },
@@ -16,6 +18,8 @@ pub enum CoreError {
 impl fmt::Display for CoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::ExternalChange => write!(f,"File changed on disk. Reload or save a copy."),
+            Self::UnsavedChanges => write!(f,"Save or discard changes before reloading"),
             Self::Io(err) => write!(f, "I/O error: {err}"),
             Self::InvalidUtf8(err) => write!(f, "Invalid UTF-8 sequence: {err}"),
             Self::EncodingUnmappable { encoding } => {
