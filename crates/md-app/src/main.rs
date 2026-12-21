@@ -27,6 +27,10 @@ use crate::watcher::FileWatcher;
 
 const POLL_ACTIVE_INTERVAL: Duration = Duration::from_millis(16);
 const POLL_IDLE_INTERVAL: Duration = Duration::from_millis(150);
+fn poll_interval(active:bool, loading_fonts:bool) -> Duration {
+    if active || loading_fonts { POLL_ACTIVE_INTERVAL } else { POLL_IDLE_INTERVAL }
+}
+
 const BACKUP_INTERVAL: Duration = Duration::from_secs(3);
 const HELP_MARKDOWN: &str = include_str!("help.md");
 const HELP_TITLE: &str = "Help.md";
@@ -518,11 +522,15 @@ impl WorkspaceView {
                             async_backup = view.take_pending_backup_if_changed();
                         }
 
-                        stay_active = changed
+                        // A viewport can change during paint after the input handler ran.
+                        // Only the active tab can have a new visible range to request.
+                        if view.active_tab().needs_highlight() {
+                            view.request_active_highlight();
+                            stay_active = true;
+                        }
+                        stay_active |= changed
                             || view.pending_session_restore
-                            || !view.saw_font_db_ready
-                            || view.image_cache.borrow().has_pending()
-                            || view.tabs.iter().any(|t| t.needs_highlight());
+                            || view.image_cache.borrow().has_pending();
 
                         if changed {
                             cx.notify();
@@ -540,11 +548,7 @@ impl WorkspaceView {
                         })
                         .detach();
                 }
-                next_delay = if stay_active {
-                    POLL_ACTIVE_INTERVAL
-                } else {
-                    POLL_IDLE_INTERVAL
-                };
+                next_delay = poll_interval(stay_active,DiagramCache::is_font_db_loading());
             }
         })
         .detach();
@@ -3562,4 +3566,11 @@ fn cli_file_and_recovered_draft_share_one_writable_path() {
     assert_eq!(draft_target(&tabs,Some(path)),DraftTarget::Detached);
     assert_eq!(draft_target(&tabs,None),DraftTarget::New);
     assert_eq!(draft_target(&tabs,Some(Path::new("other.md"))),DraftTarget::New);
+}
+
+#[test]
+fn unused_lazy_fonts_allow_idle_polling() {
+    assert_eq!(poll_interval(false,false),POLL_IDLE_INTERVAL);
+    assert_eq!(poll_interval(false,true),POLL_ACTIVE_INTERVAL);
+    assert_eq!(poll_interval(true,false),POLL_ACTIVE_INTERVAL);
 }
