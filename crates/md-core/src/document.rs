@@ -8,7 +8,7 @@ use crop::Rope;
 
 use crate::encoding::{LineEnding, TextEncoding, decode_auto, decode_with, encode_with, normalize_line_endings};
 use crate::error::CoreError;
-use crate::history::{History, Selection, TextEdit};
+use crate::history::{Format, History, Selection, TextEdit};
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -55,7 +55,6 @@ pub struct Document {
     selection: Selection,
     history: History,
     path: Option<PathBuf>,
-    dirty: bool,
     version: u64,
 }
 
@@ -76,7 +75,6 @@ impl Document {
             selection: Selection::default(),
             history: History::default(),
             path: None,
-            dirty: false,
             version: 0,
         }
     }
@@ -91,7 +89,6 @@ impl Document {
             selection: Selection::default(),
             history: History::default(),
             path: None,
-            dirty: false,
             version: 0,
         }
     }
@@ -107,7 +104,6 @@ impl Document {
             selection: Selection::default(),
             history: History::default(),
             path,
-            dirty: false,
             version: 0,
         }
     }
@@ -130,9 +126,8 @@ impl Document {
             encoding,
             has_bom: has_bom && encoding == TextEncoding::Utf8,
             selection: Selection::default(),
-            history: History::default(),
+            history: History::restored(dirty),
             path,
-            dirty,
             version: 0,
         }
     }
@@ -152,7 +147,6 @@ impl Document {
             selection: Selection::default(),
             history: History::default(),
             path,
-            dirty: false,
             version: 0,
         })
     }
@@ -180,8 +174,7 @@ impl Document {
         let encoded = encode_with(&self.rope.to_string(), self.encoding, self.has_bom)?;
         write_atomic(target, &encoded)?;
         self.path = Some(target.to_path_buf());
-        self.dirty = false;
-        self.history.break_coalescing();
+        self.history.mark_saved();
         Ok(())
     }
 
@@ -211,6 +204,15 @@ impl Document {
         self.line_ending
     }
 
+    fn format(&self) -> Format {
+        Format { eol:self.line_ending, encoding:self.encoding }
+    }
+
+    fn restore_format(&mut self, format: Format) {
+        self.line_ending = format.eol;
+        self.encoding = format.encoding;
+    }
+
     /// Converts all line breaks in the buffer to `line_ending` and locks it for future edits.
     /// Records an undoable replacement transaction when existing text changes.
     pub fn set_line_ending(&mut self, line_ending: LineEnding) {
@@ -220,13 +222,16 @@ impl Document {
         let current = self.rope.to_string();
         let converted = normalize_line_endings(&current, line_ending);
         let len = self.rope.byte_len();
+        let before=self.format();
         self.line_ending = line_ending;
-        if converted.as_ref() != current {
+        let text_changed = converted.as_ref() != current;
+        self.history.break_coalescing();
+        if text_changed {
             let _ = self.replace_range(0, len, converted.as_ref());
         } else {
-            self.dirty = true;
             self.version += 1;
         }
+        self.history.record_format(before,self.format(),self.selection,text_changed);
     }
 
     #[inline]
@@ -237,8 +242,9 @@ impl Document {
     #[inline]
     pub fn set_encoding(&mut self, encoding: TextEncoding) {
         if self.encoding != encoding {
+            let before = self.format();
             self.encoding = encoding;
-            self.dirty = true;
+            self.history.record_format(before,self.format(),self.selection,false);
             self.version += 1;
         }
     }
@@ -270,7 +276,7 @@ impl Document {
 
     #[inline]
     pub fn is_dirty(&self) -> bool {
-        self.dirty
+        self.history.dirty()
     }
 
     #[inline]
@@ -337,7 +343,6 @@ impl Document {
 
         let selection_after = Selection::collapsed(new_end_byte);
         self.selection = selection_after;
-        self.dirty = true;
         self.version += 1;
 
         self.history.record(
@@ -391,7 +396,7 @@ impl Document {
             });
         }
         self.selection = tx.selection_before;
-        self.dirty = true;
+        if let Some((before,_)) = tx.format { self.restore_format(before); }
         self.version += 1;
         changes
     }
@@ -420,7 +425,7 @@ impl Document {
             });
         }
         self.selection = tx.selection_after;
-        self.dirty = true;
+        if let Some((_,after)) = tx.format { self.restore_format(after); }
         self.version += 1;
         changes
     }

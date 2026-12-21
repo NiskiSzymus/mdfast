@@ -290,3 +290,44 @@ fn restored_mixed_separators_and_leading_text_survive_new_edits() {
     doc.replace_range(doc.byte_len(),doc.byte_len(),"\n").unwrap();
     assert_eq!(doc.rope().to_string(),format!("{source}\r\n"));
 }
+
+#[test]
+fn undo_redo_restore_format_and_saved_revision_across_branches() {
+    let mut doc=Document::from_str_preserving("A\nB");
+    doc.set_line_ending(LineEnding::CrLf);
+    doc.undo();
+    assert_eq!(doc.line_ending(),LineEnding::Lf);
+    assert!(!doc.is_dirty());
+    doc.redo();
+    assert_eq!(doc.line_ending(),LineEnding::CrLf);
+    let path=std::env::temp_dir().join(format!("mdfast-revisions-{}.md",std::process::id()));
+    doc.save_to(&path).unwrap();
+    doc.undo();
+    assert!(doc.is_dirty());
+    doc.redo();
+    assert!(!doc.is_dirty());
+    doc.undo();
+    doc.replace_range(3,3,"\n").unwrap();
+    assert!(doc.is_dirty());
+    assert_eq!(doc.rope().to_string(),"A\nB\n");
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn metadata_only_edits_and_recovered_drafts_have_distinct_save_points() {
+    let mut doc=Document::from_str_preserving("abc");
+    doc.set_line_ending(LineEnding::CrLf);
+    doc.set_encoding(TextEncoding::Windows1250);
+    doc.undo();
+    assert_eq!(doc.encoding(),TextEncoding::Utf8);
+    doc.undo();
+    assert_eq!(doc.line_ending(),LineEnding::Lf);
+    assert!(!doc.is_dirty());
+    doc.replace_range(0,0,"z").unwrap();
+    doc.undo();
+    assert!(!doc.is_dirty());
+    let mut draft=Document::from_backup_bytes(b"abc",None,TextEncoding::Utf8,false,LineEnding::Lf,true);
+    draft.replace_range(0,0,"z").unwrap();
+    draft.undo();
+    assert!(draft.is_dirty());
+}
