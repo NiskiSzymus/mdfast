@@ -41,6 +41,11 @@ pub fn byte_to_point(rope: &Rope, byte_offset: usize) -> BytePoint {
     }
 }
 
+/// Cursor rows include the empty row after a final separator and in an empty buffer.
+pub fn editor_line_count(rope: &Rope) -> usize {
+    rope.line_of_byte(rope.byte_len()) + 1
+}
+
 /// Headless document model owning the rope buffer, encoding/EOL metadata, selection, and history.
 pub struct Document {
     rope: Rope,
@@ -198,7 +203,7 @@ impl Document {
 
     #[inline]
     pub fn line_count(&self) -> usize {
-        self.rope.line_len()
+        editor_line_count(&self.rope)
     }
 
     #[inline]

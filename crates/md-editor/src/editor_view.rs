@@ -410,7 +410,7 @@ impl EditorBuffer {
             return &self.cached_outline;
         }
         self.cached_outline.clear();
-        let total = self.doc.line_count();
+        let total = self.doc.rope().line_len();
         let mut in_fence: Option<u8> = None;
         let mut buf = String::with_capacity(128);
         for line_idx in 0..total {
@@ -888,6 +888,10 @@ impl EditorBuffer {
         let total = self.doc.line_count().max(1);
         let target_line = (cur_line as isize + delta_lines).clamp(0, (total - 1) as isize) as usize;
         let target_start = self.doc.rope().byte_of_line(target_line);
+        if target_line == self.doc.rope().line_len() {
+            self.set_caret(target_start, extend);
+            return;
+        }
         let target_slice = self.doc.rope().line(target_line);
         let mut offset = target_start;
         for (idx, ch) in target_slice.chars().enumerate() {
@@ -910,7 +914,7 @@ impl EditorBuffer {
         let head = self.doc.selection().head.min(self.doc.byte_len());
         let line = self.doc.rope().line_of_byte(head);
         let start = self.doc.rope().byte_of_line(line);
-        let len = self.doc.rope().line(line).byte_len();
+        let len = if line < self.doc.rope().line_len() { self.doc.rope().line(line).byte_len() } else { 0 };
         self.set_caret(start + len, extend);
     }
 
@@ -1516,7 +1520,7 @@ impl Element for EditorCanvas {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let total_lines = self.rope.line_len().max(1);
+        let total_lines = md_core::document::editor_line_count(&self.rope);
         let base_lh = px(self.line_height);
         let base_fs = px(self.font_size);
         let mono_font = default_mono_font();
@@ -1606,9 +1610,6 @@ impl Element for EditorCanvas {
 
         let mut doc_line = render_start;
         while doc_line < total_lines {
-            if doc_line >= self.rope.line_len() && doc_line > 0 {
-                break;
-            }
             if cursor_y > max_y {
                 break;
             }
@@ -3870,6 +3871,25 @@ fn next_word_boundary(rope: &crop::Rope, offset: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cursor_rows_include_empty_and_final_lines() {
+        for (src, rows) in [("",1), ("\n",2), ("\r\n",2), ("x\n",2), ("x\r\n",2), ("x",1)] {
+            let mut b = EditorBuffer::new(1, Document::from_str_preserving(src));
+            assert_eq!(b.doc.line_count(), rows);
+            b.move_vertical(1, false);
+            b.move_line_end(false);
+            assert_eq!(b.doc.selection().head,src.len());
+            b.move_doc_end(false);
+            b.move_vertical(100, false);
+            b.move_line_end(false);
+            assert_eq!(b.doc.selection().head,src.len());
+            assert_eq!(b.cursor_line_col().0, rows);
+            b.move_vertical(-100, true);
+            assert_eq!(b.cursor_line_col().0, 1);
+            b.outline_headings();
+        }
+    }
 
     #[test]
     fn deletes_words_backward_and_forward_with_polish_utf8() {
