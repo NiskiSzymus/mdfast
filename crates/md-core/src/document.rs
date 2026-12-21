@@ -121,11 +121,11 @@ impl Document {
         line_ending: LineEnding,
         dirty: bool,
     ) -> Self {
-        let mut decoded = decode_auto(bytes);
-        let text = normalize_line_endings(&decoded.text, line_ending).into_owned();
-        decoded.text = text;
+        // Drafts contain the exact UTF-8 rope, without an encoding marker.
+        // A leading U+FEFF is therefore part of the text.
+        let text = String::from_utf8_lossy(bytes);
         Self {
-            rope: Rope::from(decoded.text.as_str()),
+            rope: Rope::from(text.as_ref()),
             line_ending,
             encoding,
             has_bom: has_bom && encoding == TextEncoding::Utf8,
