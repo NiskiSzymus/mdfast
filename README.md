@@ -9,6 +9,7 @@
 
   <p>
     <a href="https://github.com/NiskiSzymus/mdfast/actions/workflows/ci.yml"><img src="https://github.com/NiskiSzymus/mdfast/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI status"></a>
+    <a href="https://github.com/NiskiSzymus/mdfast/releases/latest"><img src="https://img.shields.io/github/v/release/NiskiSzymus/mdfast?label=latest%20release" alt="Latest release"></a>
     <img src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-blue.svg" alt="MIT or Apache-2.0 license">
     <img src="https://img.shields.io/badge/rust-2024%20edition-orange.svg?logo=rust" alt="Rust 2024 edition">
   </p>
@@ -28,6 +29,18 @@ mdfast is a standalone desktop editor for people who want Markdown files to stay
 - **Whole-word mouse selection:** double-click a word, then keep holding the left button and drag to extend the selection by whole words.
 
 ## Quick start
+
+### Download a release
+
+Get the latest packaged version from [GitHub Releases](https://github.com/NiskiSzymus/mdfast/releases/latest):
+
+| Platform | Download |
+| --- | --- |
+| Windows x64 | Installer (`.exe`) or portable archive (`.zip`) |
+| Linux x64 | `.tar.gz` archive |
+| macOS ARM64 | `.tar.gz` archive |
+
+The release page also includes SHA-256 checksums for the downloadable files.
 
 ### Build from source
 
