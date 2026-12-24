@@ -1,3 +1,5 @@
+#![cfg_attr(all(target_os = "windows", not(test)), windows_subsystem = "windows")]
+
 mod session;
 mod watcher;
 
@@ -256,6 +258,21 @@ fn parse_args() -> StartupArgs {
         files,
         startup_stats,
         exit_after_frame1,
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn attach_parent_console_for_diagnostics() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        #[link_name = "AttachConsole"]
+        fn attach_console(process_id: u32) -> i32;
+    }
+
+    // ATTACH_PARENT_PROCESS uses an existing console and never opens a new one.
+    // A GUI launch may have no parent console, so failure is harmless.
+    unsafe {
+        attach_console(u32::MAX);
     }
 }
 
@@ -3600,6 +3617,10 @@ fn bind_keys(cx: &mut App) {
 fn main() {
     let startup_origin = Instant::now();
     let args = parse_args();
+    #[cfg(target_os = "windows")]
+    if args.startup_stats {
+        attach_parent_console_for_diagnostics();
+    }
     let endpoint = default_endpoint_name();
 
     if !args.exit_after_frame1
