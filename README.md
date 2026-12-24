@@ -97,6 +97,12 @@ cargo test --workspace --locked
 
 The CI workflow builds and tests on Windows, Linux, and macOS. Tagged releases are built for Windows x64, Linux x64, and macOS ARM64 by the [release workflow](.github/workflows/release.yml).
 
+## Contributing
+
+See the [contribution guide](CONTRIBUTING.md) for setup and checks. Report vulnerabilities using the [security policy](SECURITY.md).
+
 ## License
 
-The workspace is dual-licensed under `MIT OR Apache-2.0`, as declared in the root `Cargo.toml`.
+The workspace is dual-licensed under `MIT OR Apache-2.0`, as declared in the root  `Cargo.toml`.
+
+See [MIT](LICENSE-MIT) and [Apache 2.0](LICENSE-APACHE) for the full license texts.
