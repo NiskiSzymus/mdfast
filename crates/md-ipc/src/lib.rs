@@ -301,7 +301,18 @@ mod tests {
             .receiver()
             .recv_timeout(Duration::from_secs(2))
             .unwrap();
-        assert_eq!(request, IpcRequest::OpenFiles(vec![dir.join("notes.md")]));
+        let IpcRequest::OpenFiles(paths) = request else {
+            panic!("expected a file open request");
+        };
+        assert_eq!(paths.len(), 1);
+        let path = &paths[0];
+        assert!(path.is_absolute());
+        assert_eq!(path.file_name(), Some(std::ffi::OsStr::new("notes.md")));
+        // macOS may resolve /var to /private/var in the child process.
+        assert_eq!(
+            std::fs::canonicalize(path.parent().unwrap()).unwrap(),
+            std::fs::canonicalize(dir).unwrap()
+        );
     }
 
     #[test]
