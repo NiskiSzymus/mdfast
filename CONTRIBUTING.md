@@ -45,6 +45,8 @@ Add regression tests for bug fixes. Changes to document handling should consider
 
 Create a branch for each focused change and use clear commit messages in English. Describe the behavior changed, the reason for the change, and the checks you ran in the pull request.
 
+All participants are expected to follow the [Code of Conduct](CODE_OF_CONDUCT.md).
+
 By submitting a contribution, you agree to license it under the project's `MIT OR Apache-2.0` terms. Make sure you have the right to contribute the material.
 
 For security issues, follow the [security policy](SECURITY.md).

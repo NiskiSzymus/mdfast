@@ -99,7 +99,7 @@ The CI workflow builds and tests on Windows, Linux, and macOS. Tagged releases a
 
 ## Contributing
 
-See the [contribution guide](CONTRIBUTING.md) for setup and checks. Report vulnerabilities using the [security policy](SECURITY.md).
+See the [contribution guide](CONTRIBUTING.md) and [Code of Conduct](CODE_OF_CONDUCT.md). Report vulnerabilities using the [security policy](SECURITY.md).
 
 ## License
 

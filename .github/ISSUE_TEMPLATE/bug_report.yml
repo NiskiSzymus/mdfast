@@ -1,0 +1,54 @@
+name: Bug report
+description: Report a reproducible problem in mdfast.
+title: "bug: "
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: >-
+        Before opening an issue, search existing issues for the same problem.
+        Do not include passwords, tokens, private documents, or other sensitive data.
+  - type: input
+    id: version
+    attributes:
+      label: mdfast version
+      description: Find the version in Help > About or on the release you downloaded.
+      placeholder: 0.4.0
+    validations:
+      required: true
+  - type: dropdown
+    id: operating-system
+    attributes:
+      label: Operating system
+      options:
+        - Windows
+        - Linux
+        - macOS
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the problem and what you expected to happen.
+      placeholder: Clear steps and a small example help us reproduce the problem.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open ...
+        2. Choose ...
+        3. Observe ...
+    validations:
+      required: true
+  - type: textarea
+    id: additional-context
+    attributes:
+      label: Additional context
+      description: Add screenshots or logs when useful. Remove personal or sensitive data first.
+    validations:
+      required: false
