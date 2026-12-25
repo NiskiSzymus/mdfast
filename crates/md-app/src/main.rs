@@ -847,11 +847,7 @@ impl WorkspaceView {
                 }
             }
         }
-        entries.sort_by(|a, b| {
-            b.is_dir
-                .cmp(&a.is_dir)
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-        });
+        entries.sort_by_cached_key(|entry| (!entry.is_dir, entry.name.to_lowercase()));
         self.folder_root = Some(dir);
         self.folder_entries = entries;
         self.folder_scroll = 0;
@@ -1937,7 +1933,7 @@ impl WorkspaceView {
 }
 
 impl Render for WorkspaceView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.startup_stats && !self.reported_frame1 {
             self.reported_frame1 = true;
             println!(
@@ -2448,15 +2444,15 @@ impl Render for WorkspaceView {
                 })
         });
 
+        // Both sidebars use 12 px text plus vertical padding. Bound the work
+        // by the whole window height, with room for a partially visible row.
+        let sidebar_rows = (f32::from(window.viewport_size().height) / 12.0).ceil() as usize + 1;
         let outline_sidebar = self.outline_open.then(|| {
-            let headings: Vec<(u8, String, usize)> = self
-                .active_tab_mut()
-                .outline_headings()
-                .iter()
-                .map(|h| (h.level, h.text.clone(), h.line))
-                .collect();
+            let offset = self.outline_scroll;
+            let headings = self.active_tab_mut().outline_headings();
             let total_headings = headings.len();
-            let scroll = self.outline_scroll.min(total_headings.saturating_sub(1));
+            let scroll = offset.min(total_headings.saturating_sub(1));
+            let headings = headings.iter().enumerate().skip(scroll).take(sidebar_rows);
 
             div()
                 .id("outline-sidebar")
@@ -2493,29 +2489,28 @@ impl Render for WorkspaceView {
                             el.child(format!("{}/{total_headings}", scroll + 1))
                         }),
                 )
-                .children(headings.into_iter().enumerate().skip(scroll).map(
-                    |(i, (lvl, text, line))| {
-                        let pad_left = 10.0 + (lvl.saturating_sub(1) as f32) * 12.0;
-                        div()
-                            .id(("outline-item", i))
-                            .pl(px(pad_left))
-                            .pr(px(8.0))
-                            .py(px(4.0))
-                            .text_size(px(12.0))
-                            .text_color(if lvl <= 2 { theme.fg } else { theme.fg_muted })
-                            .cursor_pointer()
-                            .hover(|s| s.bg(theme.tab_hover_bg).text_color(theme.accent))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |view, _, _, cx| {
-                                    view.active_tab_mut().jump_to_line(line);
-                                    view.request_active_highlight();
-                                    cx.notify();
-                                }),
-                            )
-                            .child(text)
-                    },
-                ))
+                .children(headings.map(|(i, heading)| {
+                    let (lvl, text, line) = (heading.level, heading.text.clone(), heading.line);
+                    let pad_left = 10.0 + (lvl.saturating_sub(1) as f32) * 12.0;
+                    div()
+                        .id(("outline-item", i))
+                        .pl(px(pad_left))
+                        .pr(px(8.0))
+                        .py(px(4.0))
+                        .text_size(px(12.0))
+                        .text_color(if lvl <= 2 { theme.fg } else { theme.fg_muted })
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.tab_hover_bg).text_color(theme.accent))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |view, _, _, cx| {
+                                view.active_tab_mut().jump_to_line(line);
+                                view.request_active_highlight();
+                                cx.notify();
+                            }),
+                        )
+                        .child(text)
+                }))
         });
 
         let folder_sidebar = self.folder_open.then(|| {
@@ -2525,13 +2520,14 @@ impl Render for WorkspaceView {
                 .and_then(|p| p.file_name())
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "FILES".to_owned());
-            let entries: Vec<(PathBuf, String, bool)> = self
+            let total_entries = self.folder_entries.len();
+            let scroll = self.folder_scroll.min(total_entries.saturating_sub(1));
+            let entries = self
                 .folder_entries
                 .iter()
-                .map(|e| (e.path.clone(), e.name.clone(), e.is_dir))
-                .collect();
-            let total_entries = entries.len();
-            let scroll = self.folder_scroll.min(total_entries.saturating_sub(1));
+                .enumerate()
+                .skip(scroll)
+                .take(sidebar_rows);
 
             div()
                 .id("folder-sidebar")
@@ -2591,32 +2587,32 @@ impl Render for WorkspaceView {
                             },
                         ),
                 )
-                .children(entries.into_iter().enumerate().skip(scroll).map(
-                    |(i, (path, name, is_dir))| {
-                        let display = if is_dir { format!("▸ {name}") } else { name };
-                        div()
-                            .id(("folder-entry", i))
-                            .px(px(10.0))
-                            .py(px(3.5))
-                            .text_size(px(12.0))
-                            .text_color(if is_dir { theme.fg_muted } else { theme.fg })
-                            .cursor_pointer()
-                            .hover(|s| s.bg(theme.tab_hover_bg))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |view, _, _, cx| {
-                                    if is_dir {
-                                        view.set_folder_root(path.clone());
-                                    } else {
-                                        view.open_path(&path);
-                                        view.request_active_highlight();
-                                    }
-                                    cx.notify();
-                                }),
-                            )
-                            .child(display)
-                    },
-                ))
+                .children(entries.map(|(i, entry)| {
+                    let (path, name, is_dir) =
+                        (entry.path.clone(), entry.name.clone(), entry.is_dir);
+                    let display = if is_dir { format!("▸ {name}") } else { name };
+                    div()
+                        .id(("folder-entry", i))
+                        .px(px(10.0))
+                        .py(px(3.5))
+                        .text_size(px(12.0))
+                        .text_color(if is_dir { theme.fg_muted } else { theme.fg })
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.tab_hover_bg))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |view, _, _, cx| {
+                                if is_dir {
+                                    view.set_folder_root(path.clone());
+                                } else {
+                                    view.open_path(&path);
+                                    view.request_active_highlight();
+                                }
+                                cx.notify();
+                            }),
+                        )
+                        .child(display)
+                }))
         });
 
         let goto_overlay = self.goto_open.then(|| {
