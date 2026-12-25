@@ -1,6 +1,7 @@
 #![cfg_attr(all(target_os = "windows", not(test)), windows_subsystem = "windows")]
 
 mod session;
+mod tab_strip;
 mod watcher;
 
 use std::cell::RefCell;
@@ -352,7 +353,7 @@ struct WorkspaceView {
     palette_edit: LineEditState,
     palette_selected: usize,
     palette_scroll: usize,
-    tab_scroll: usize,
+    tab_strip: tab_strip::TabStrip,
     status_message: Option<String>,
     pending_action: Option<(u64, PendingAction)>,
     selection_drag: Option<SelectionDrag>,
@@ -434,7 +435,7 @@ impl WorkspaceView {
             palette_edit: LineEditState::default(),
             palette_selected: 0,
             palette_scroll: 0,
-            tab_scroll: 0,
+            tab_strip: Default::default(),
             status_message: None,
             pending_action: None,
             selection_drag: None,
@@ -768,7 +769,6 @@ impl WorkspaceView {
         let buf = self.make_buffer(Document::new_empty());
         self.tabs.push(buf);
         self.active_tab = self.tabs.len() - 1;
-        self.ensure_tab_visible();
     }
 
     fn open_help_tab(&mut self) {
@@ -1920,14 +1920,6 @@ impl WorkspaceView {
         self.palette_scroll = self.palette_scroll.min(max_scroll);
     }
 
-    fn ensure_tab_visible(&mut self) {
-        if self.active_tab < self.tab_scroll {
-            self.tab_scroll = self.active_tab;
-        } else if self.tab_scroll >= self.tabs.len() {
-            self.tab_scroll = self.tabs.len().saturating_sub(1);
-        }
-    }
-
     fn handle_scroll(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) {
         let lh = self.active_tab().line_height;
         let delta_y = match event.delta {
@@ -1966,10 +1958,14 @@ impl Render for WorkspaceView {
         let active_idx = self.active_tab;
 
         let tab_count = self.tabs.len();
-        if self.tab_scroll >= tab_count {
-            self.tab_scroll = tab_count.saturating_sub(1);
-        }
-        let tab_scroll = self.tab_scroll;
+        let (capacity, tab_width) = self.tab_strip.layout(
+            f32::from(window.viewport_size().width),
+            tab_count,
+            active_idx,
+            self.tabs[active_idx].id,
+        );
+        let tab_scroll = self.tab_strip.first;
+        let max_scroll = tab_count.saturating_sub(capacity);
 
         let tab_bar = div()
             .id("tab-bar")
@@ -1982,11 +1978,11 @@ impl Render for WorkspaceView {
             .border_b_1()
             .border_color(theme.border)
             .overflow_x_hidden()
-            .on_scroll(cx.listener(|view, event: &ScrollEvent, _, cx| {
+            .on_scroll(cx.listener(move |view, event: &ScrollEvent, _, cx| {
                 let step = scroll_step_horizontal(event);
-                if step != 0 {
-                    let max_scroll = view.tabs.len().saturating_sub(1);
-                    view.tab_scroll = clamp_scroll_step(view.tab_scroll, step, max_scroll);
+                let next = clamp_scroll_step(view.tab_strip.first, step, max_scroll);
+                if next != view.tab_strip.first {
+                    view.tab_strip.first = next;
                     cx.notify();
                 }
             }))
@@ -2007,7 +2003,7 @@ impl Render for WorkspaceView {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|view, _, _, cx| {
-                                view.tab_scroll = view.tab_scroll.saturating_sub(1);
+                                view.tab_strip.first = view.tab_strip.first.saturating_sub(1);
                                 cx.notify();
                             }),
                         )
@@ -2019,6 +2015,7 @@ impl Render for WorkspaceView {
                     .iter()
                     .enumerate()
                     .skip(tab_scroll)
+                    .take(capacity)
                     .map(|(idx, tab)| {
                         let is_active = idx == active_idx;
                         let title = tab.display_title();
@@ -2032,6 +2029,9 @@ impl Render for WorkspaceView {
 
                         div()
                             .id(("tab", tab.id))
+                            .max_w(px(tab_width))
+                            .when(tab_count > capacity, |el| el.w(px(tab_width)))
+                            .flex_shrink_0()
                             .flex()
                             .flex_row()
                             .items_center()
@@ -2060,7 +2060,11 @@ impl Render for WorkspaceView {
                                     cx.notify();
                                 }),
                             )
-                            .child(if dirty { format!("• {title}") } else { title })
+                            .child(div().min_w(px(0.)).truncate().child(if dirty {
+                                format!("• {title}")
+                            } else {
+                                title
+                            }))
                             .child(
                                 div()
                                     .id(("tab-close", tab.id))
@@ -2079,6 +2083,28 @@ impl Render for WorkspaceView {
                             )
                     }),
             )
+            .when(tab_scroll < max_scroll, |el| {
+                el.child(
+                    div()
+                        .id("tab-scroll-right")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .h_full()
+                        .w(px(22.0))
+                        .text_color(theme.fg_muted)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.tab_hover_bg).text_color(theme.fg))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |view, _, _, cx| {
+                                view.tab_strip.first = (view.tab_strip.first + 1).min(max_scroll);
+                                cx.notify();
+                            }),
+                        )
+                        .child("›"),
+                )
+            })
             .child(
                 div()
                     .id("new-tab-btn")
@@ -3011,7 +3037,6 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(|view, _: &NextTab, _, cx| {
                 if !view.tabs.is_empty() {
                     view.active_tab = (view.active_tab + 1) % view.tabs.len();
-                    view.ensure_tab_visible();
                     view.request_active_highlight();
                     cx.notify();
                 }
@@ -3019,7 +3044,6 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(|view, _: &PrevTab, _, cx| {
                 if !view.tabs.is_empty() {
                     view.active_tab = (view.active_tab + view.tabs.len() - 1) % view.tabs.len();
-                    view.ensure_tab_visible();
                     view.request_active_highlight();
                     cx.notify();
                 }
