@@ -70,7 +70,11 @@ impl Shared {
         let mut panel = Panel {
             id: self.id.clone(),
             heading: format!("{} / {}", self.agent, self.title),
-            lines: vec![format!("{} · {}", self.project, self.kind)],
+            lines: vec![format!(
+                "{} · {}",
+                self.project,
+                self.kind.replace('_', " ")
+            )],
             ..Panel::default()
         };
         self.review.render(&mut panel);
@@ -179,7 +183,10 @@ impl Host {
             heading: "AI Integrations".into(),
             lines: vec![
                 "MDFast AI Bridge · Local".into(),
-                format!("{} shared documents", self.documents.len()),
+                match self.documents.len() {
+                    1 => "1 shared document".into(),
+                    count => format!("{count} shared documents"),
+                },
             ],
             ..Panel::default()
         };
