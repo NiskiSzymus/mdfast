@@ -3,7 +3,7 @@ use super::*;
 use gpui_kit::StatefulInteractiveElement;
 use md_bridge::{Effect, Event, HOST_ARG, MAX_DOCUMENT, MAX_LINE, Panel, Reply};
 use std::collections::BTreeMap;
-use std::io::{self, BufReader};
+use std::io::{self, BufReader, BufWriter};
 use std::process::{Command, Stdio};
 
 fn executable() -> io::Result<PathBuf> {
@@ -20,9 +20,18 @@ type Responder = Option<mpsc::Sender<String>>;
 struct Worker {
     tx: mpsc::SyncSender<(Event, Responder)>,
     rx: mpsc::Receiver<(Reply, Responder)>,
+    pending: usize,
 }
 
 impl Worker {
+    fn enqueue(&mut self, event: Event, respond: Responder) -> Result<(), String> {
+        self.tx
+            .try_send((event, respond))
+            .map_err(|_| "Bridge busy or disconnected".to_owned())?;
+        self.pending += 1;
+        Ok(())
+    }
+
     fn start() -> io::Result<Self> {
         let mut command = Command::new(executable()?);
         #[cfg(windows)]
@@ -35,7 +44,7 @@ impl Worker {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
-        let mut input = child.stdin.take().unwrap();
+        let mut input = BufWriter::with_capacity(64 * 1024, child.stdin.take().unwrap());
         let mut output = BufReader::new(child.stdout.take().unwrap());
         let (tx, requests) = mpsc::sync_channel::<(Event, Responder)>(24);
         let (results, rx) = mpsc::sync_channel(24);
@@ -59,7 +68,7 @@ impl Worker {
                 drop(input);
                 let _ = child.wait();
             })?;
-        Ok(Self { tx, rx })
+        Ok(Self { tx, rx, pending: 0 })
     }
 }
 
@@ -73,6 +82,12 @@ pub struct Bridge {
 }
 
 impl Bridge {
+    pub fn has_pending(&self) -> bool {
+        self.worker
+            .as_ref()
+            .is_some_and(|worker| worker.pending > 0)
+    }
+
     fn submit(&mut self, event: Event, respond: Responder) -> Result<(), String> {
         if self.worker.is_none() {
             if !installed() {
@@ -81,12 +96,7 @@ impl Bridge {
             self.worker = Some(Worker::start().map_err(|e| e.to_string())?);
             self.available = true;
         }
-        self.worker
-            .as_ref()
-            .unwrap()
-            .tx
-            .try_send((event, respond))
-            .map_err(|_| "Bridge busy or disconnected".to_owned())
+        self.worker.as_mut().unwrap().enqueue(event, respond)
     }
     pub fn workspace(&mut self, message: &mut Option<String>) {
         self.available = installed();
@@ -107,16 +117,13 @@ impl Bridge {
 
 impl WorkspaceView {
     pub fn poll_bridge(&mut self, cx: &mut Context<Self>) -> bool {
-        if let Some(worker) = &self.bridge.worker {
+        if let Some(worker) = &mut self.bridge.worker {
             for (id, (tab, version)) in &mut self.bridge.tabs {
                 let Some(t) = self.tabs.iter().find(|t| t.id == *tab) else {
                     continue;
                 };
                 if *version != t.doc.version()
-                    && worker
-                        .tx
-                        .try_send((Event::Changed(id.clone()), None))
-                        .is_ok()
+                    && worker.enqueue(Event::Changed(id.clone()), None).is_ok()
                 {
                     *version = t.doc.version();
                 }
@@ -135,7 +142,7 @@ impl WorkspaceView {
             }
         }
         let mut changed = false;
-        while let Some(worker) = &self.bridge.worker {
+        while let Some(worker) = &mut self.bridge.worker {
             let (reply, respond) = match worker.rx.try_recv() {
                 Ok(pair) => pair,
                 Err(mpsc::TryRecvError::Empty) => break,
@@ -146,7 +153,9 @@ impl WorkspaceView {
                     return true;
                 }
             };
+            worker.pending -= 1;
             let result = reply.result.unwrap_or_default();
+            changed |= reply.effect.is_some();
             if let Some(effect) = reply.effect
                 && let Err(message) = self.apply_effect(effect, cx)
             {
@@ -167,14 +176,15 @@ impl WorkspaceView {
                     self.bridge.comment = None;
                 }
                 self.bridge.panel = Some(panel);
+                changed = true;
             }
             if let Some(message) = reply.message {
                 self.status_message = Some(message);
+                changed = true;
             }
             if let Some(respond) = respond {
                 let _ = respond.send(result);
             }
-            changed = true;
         }
         changed
     }
@@ -357,12 +367,9 @@ impl WorkspaceView {
                 }
             }
             if let Some((_, version)) = self.bridge.tabs.get_mut(&id)
-                && let Some(worker) = &self.bridge.worker
+                && let Some(worker) = &mut self.bridge.worker
                 && *version != self.tabs[self.active_tab].doc.version()
-                && worker
-                    .tx
-                    .try_send((Event::Changed(id.clone()), None))
-                    .is_ok()
+                && worker.enqueue(Event::Changed(id.clone()), None).is_ok()
             {
                 *version = self.tabs[self.active_tab].doc.version();
             }

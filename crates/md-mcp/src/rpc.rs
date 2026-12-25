@@ -1,6 +1,11 @@
 use super::*;
 
-pub(super) fn tools() -> Vec<Value> {
+fn tools() -> &'static [Value] {
+    static TOOLS: std::sync::LazyLock<Vec<Value>> = std::sync::LazyLock::new(build_tools);
+    &TOOLS
+}
+
+fn build_tools() -> Vec<Value> {
     let mut tools = vec![];
     let mut add = |name: &str, description: &str, required: &[&str], properties: Value| {
         tools.push(json!({"name":format!("mdfast_{name}"),"description":description,
@@ -125,7 +130,7 @@ impl Client {
             "tools/list" => json!({"tools":tools()}),
             "tools/call" => {
                 let name = params["name"].as_str().unwrap_or_default();
-                let Some(tool) = tools().into_iter().find(|t| t["name"] == name) else {
+                let Some(tool) = tools().iter().find(|t| t["name"] == name) else {
                     return error(-32602, "Unknown tool");
                 };
                 let args = params
