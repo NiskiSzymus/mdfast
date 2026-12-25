@@ -2,7 +2,10 @@
 
 mod bridge;
 mod session;
+mod tab_strip;
 mod watcher;
+
+mod editor_layer;
 
 use std::cell::RefCell;
 use std::fs;
@@ -20,8 +23,8 @@ use gpui_kit::{
 };
 use md_core::{Document, LineEnding, TextEncoding};
 use md_editor::{
-    DiagramCache, EditorBuffer, EditorCanvas, EditorTheme, HighlightWorker, ImageCache,
-    RemoteImagePolicy, SelectionDrag, ViewMode, export_markdown_to_html,
+    DiagramCache, EditorBuffer, EditorTheme, HighlightWorker, ImageCache, RemoteImagePolicy,
+    SelectionDrag, ViewMode, export_markdown_to_html,
 };
 use md_ipc::{ForwardResult, IpcRequest, IpcServer, default_endpoint_name, try_forward};
 
@@ -356,7 +359,8 @@ struct WorkspaceView {
     palette_edit: LineEditState,
     palette_selected: usize,
     palette_scroll: usize,
-    tab_scroll: usize,
+    tab_strip: tab_strip::TabStrip,
+    cached_editor: Option<editor_layer::CachedEditor>,
     status_message: Option<String>,
     pending_action: Option<(u64, PendingAction)>,
     selection_drag: Option<SelectionDrag>,
@@ -366,6 +370,7 @@ struct WorkspaceView {
     last_session_sig: SessionSignature,
     pending_write: Option<mpsc::Receiver<BackupResult>>,
     image_cache: Rc<RefCell<ImageCache>>,
+    diagram_cache: Rc<RefCell<DiagramCache>>,
     remote_image_policy: RemoteImagePolicy,
     remote_image_policy_ready: bool,
     saw_font_db_ready: bool,
@@ -438,7 +443,8 @@ impl WorkspaceView {
             palette_edit: LineEditState::default(),
             palette_selected: 0,
             palette_scroll: 0,
-            tab_scroll: 0,
+            tab_strip: Default::default(),
+            cached_editor: None,
             status_message: None,
             pending_action: None,
             selection_drag: None,
@@ -448,6 +454,7 @@ impl WorkspaceView {
             last_session_sig: Vec::new(),
             pending_write: None,
             image_cache: Rc::new(RefCell::new(ImageCache::new())),
+            diagram_cache: Rc::new(RefCell::new(DiagramCache::new())),
             remote_image_policy: RemoteImagePolicy::ClickToLoad,
             remote_image_policy_ready: exit_after_frame1,
             saw_font_db_ready: DiagramCache::is_font_db_ready(),
@@ -506,9 +513,9 @@ impl WorkspaceView {
                         }
 
                         for res in view.highlighter.poll_latest() {
+                            let active = res.doc_id == view.active_tab().id;
                             if let Some(tab) = view.tabs.iter_mut().find(|t| t.id == res.doc_id) {
-                                tab.apply_highlight(res);
-                                changed = true;
+                                changed |= tab.apply_highlight(res) && active;
                             }
                         }
 
@@ -563,10 +570,17 @@ impl WorkspaceView {
                         }
                         if !view.saw_font_db_ready && DiagramCache::is_font_db_ready() {
                             view.saw_font_db_ready = true;
+                            view.cached_editor = None;
+                            changed = true;
+                        }
+
+                        if view.diagram_cache.borrow_mut().poll_ready() {
+                            view.cached_editor = None;
                             changed = true;
                         }
 
                         if view.image_cache.borrow_mut().poll_ready() {
+                            view.cached_editor = None;
                             changed = true;
                         }
 
@@ -602,6 +616,7 @@ impl WorkspaceView {
                         stay_active |= changed
                             || view.bridge.has_pending()
                             || view.pending_session_restore
+                            || view.diagram_cache.borrow().has_pending()
                             || view.image_cache.borrow().has_pending();
 
                         if changed {
@@ -642,6 +657,7 @@ impl WorkspaceView {
         self.next_doc_id += 1;
         let mut buf = EditorBuffer::new(id, doc);
         buf.set_image_cache(Rc::clone(&self.image_cache));
+        buf.set_diagram_cache(Rc::clone(&self.diagram_cache));
         buf.remote_image_policy = self.remote_image_policy;
         buf.remote_image_policy_ready = self.remote_image_policy_ready;
         buf.soft_wrap = self.pref_soft_wrap;
@@ -770,7 +786,6 @@ impl WorkspaceView {
         let buf = self.make_buffer(Document::new_empty());
         self.tabs.push(buf);
         self.active_tab = self.tabs.len() - 1;
-        self.ensure_tab_visible();
     }
 
     fn open_help_tab(&mut self) {
@@ -1940,23 +1955,18 @@ impl WorkspaceView {
         self.palette_scroll = self.palette_scroll.min(max_scroll);
     }
 
-    fn ensure_tab_visible(&mut self) {
-        if self.active_tab < self.tab_scroll {
-            self.tab_scroll = self.active_tab;
-        } else if self.tab_scroll >= self.tabs.len() {
-            self.tab_scroll = self.tabs.len().saturating_sub(1);
-        }
-    }
-
     fn handle_scroll(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) {
         let lh = self.active_tab().line_height;
         let delta_y = match event.delta {
             ScrollDelta::Lines(p) => -(p.y * lh * 3.0) as f64,
             ScrollDelta::Pixels(p) => -f32::from(p.y) as f64,
         };
+        let before = self.active_tab().scroll_y;
         self.active_tab_mut().scroll_by(delta_y);
-        self.request_active_highlight();
-        cx.notify();
+        if self.active_tab().scroll_y != before {
+            self.request_active_highlight();
+            cx.notify();
+        }
     }
 }
 
@@ -1986,10 +1996,14 @@ impl Render for WorkspaceView {
         let active_idx = self.active_tab;
 
         let tab_count = self.tabs.len();
-        if self.tab_scroll >= tab_count {
-            self.tab_scroll = tab_count.saturating_sub(1);
-        }
-        let tab_scroll = self.tab_scroll;
+        let (capacity, tab_width) = self.tab_strip.layout(
+            f32::from(window.viewport_size().width),
+            tab_count,
+            active_idx,
+            self.tabs[active_idx].id,
+        );
+        let tab_scroll = self.tab_strip.first;
+        let max_scroll = tab_count.saturating_sub(capacity);
 
         let tab_bar = div()
             .id("tab-bar")
@@ -2002,11 +2016,11 @@ impl Render for WorkspaceView {
             .border_b_1()
             .border_color(theme.border)
             .overflow_x_hidden()
-            .on_scroll(cx.listener(|view, event: &ScrollEvent, _, cx| {
+            .on_scroll(cx.listener(move |view, event: &ScrollEvent, _, cx| {
                 let step = scroll_step_horizontal(event);
-                if step != 0 {
-                    let max_scroll = view.tabs.len().saturating_sub(1);
-                    view.tab_scroll = clamp_scroll_step(view.tab_scroll, step, max_scroll);
+                let next = clamp_scroll_step(view.tab_strip.first, step, max_scroll);
+                if next != view.tab_strip.first {
+                    view.tab_strip.first = next;
                     cx.notify();
                 }
             }))
@@ -2027,7 +2041,7 @@ impl Render for WorkspaceView {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|view, _, _, cx| {
-                                view.tab_scroll = view.tab_scroll.saturating_sub(1);
+                                view.tab_strip.first = view.tab_strip.first.saturating_sub(1);
                                 cx.notify();
                             }),
                         )
@@ -2039,6 +2053,7 @@ impl Render for WorkspaceView {
                     .iter()
                     .enumerate()
                     .skip(tab_scroll)
+                    .take(capacity)
                     .map(|(idx, tab)| {
                         let is_active = idx == active_idx;
                         let title = tab.display_title();
@@ -2052,6 +2067,9 @@ impl Render for WorkspaceView {
 
                         div()
                             .id(("tab", tab.id))
+                            .max_w(px(tab_width))
+                            .when(tab_count > capacity, |el| el.w(px(tab_width)))
+                            .flex_shrink_0()
                             .flex()
                             .flex_row()
                             .items_center()
@@ -2080,7 +2098,11 @@ impl Render for WorkspaceView {
                                     cx.notify();
                                 }),
                             )
-                            .child(if dirty { format!("• {title}") } else { title })
+                            .child(div().min_w(px(0.)).truncate().child(if dirty {
+                                format!("• {title}")
+                            } else {
+                                title
+                            }))
                             .child(
                                 div()
                                     .id(("tab-close", tab.id))
@@ -2099,6 +2121,28 @@ impl Render for WorkspaceView {
                             )
                     }),
             )
+            .when(tab_scroll < max_scroll, |el| {
+                el.child(
+                    div()
+                        .id("tab-scroll-right")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .h_full()
+                        .w(px(22.0))
+                        .text_color(theme.fg_muted)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.tab_hover_bg).text_color(theme.fg))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |view, _, _, cx| {
+                                view.tab_strip.first = (view.tab_strip.first + 1).min(max_scroll);
+                                cx.notify();
+                            }),
+                        )
+                        .child("›"),
+                )
+            })
             .child(
                 div()
                     .id("new-tab-btn")
@@ -3010,7 +3054,7 @@ impl Render for WorkspaceView {
 
         let panel = self.bridge_panel(cx);
         let show_caret = is_focused && !self.active_tab().read_only;
-        let canvas = EditorCanvas::from_buffer(self.active_tab_mut(), theme, show_caret);
+        let canvas = self.editor_layer(show_caret, cx);
 
         div()
             .id("mdfast-root")
@@ -3046,7 +3090,6 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(|view, _: &NextTab, _, cx| {
                 if !view.tabs.is_empty() {
                     view.active_tab = (view.active_tab + 1) % view.tabs.len();
-                    view.ensure_tab_visible();
                     view.request_active_highlight();
                     cx.notify();
                 }
@@ -3054,7 +3097,6 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(|view, _: &PrevTab, _, cx| {
                 if !view.tabs.is_empty() {
                     view.active_tab = (view.active_tab + view.tabs.len() - 1) % view.tabs.len();
-                    view.ensure_tab_visible();
                     view.request_active_highlight();
                     cx.notify();
                 }
@@ -3373,18 +3415,32 @@ impl Render for WorkspaceView {
                                     view.scrollbar_drag_offset = None;
                                 }
                                 if let Some(grab) = view.scrollbar_drag_offset {
+                                    let before = view.active_tab().scroll_y;
                                     view.active_tab_mut().scrollbar_drag(event.position, grab);
-                                    view.hovering_scrollbar = true;
-                                    view.request_active_highlight();
-                                    cx.notify();
+                                    if before != view.active_tab().scroll_y
+                                        || !view.hovering_scrollbar
+                                    {
+                                        view.hovering_scrollbar = true;
+                                        view.request_active_highlight();
+                                        cx.notify();
+                                    }
                                 } else if let Some(drag) = view.selection_drag {
-                                    if view
-                                        .active_tab_mut()
-                                        .extend_selection_drag(drag, event.position)
+                                    let tab = view.active_tab_mut();
+                                    let before = (
+                                        tab.doc.selection(),
+                                        tab.scroll_y,
+                                        tab.live_line_unselected,
+                                    );
+                                    if !tab.extend_selection_drag(drag, event.position) {
+                                        view.selection_drag = None;
+                                    } else if before
+                                        != (
+                                            tab.doc.selection(),
+                                            tab.scroll_y,
+                                            tab.live_line_unselected,
+                                        )
                                     {
                                         cx.notify();
-                                    } else {
-                                        view.selection_drag = None;
                                     }
                                 } else {
                                     let over = view.active_tab().is_over_scrollbar(event.position);
