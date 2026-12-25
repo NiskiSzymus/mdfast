@@ -13,6 +13,7 @@ gpui-kit.workspace = true
 md-core.workspace = true
 md-editor.workspace = true
 md-ipc.workspace = true
+md-bridge.workspace = true
 notify.workspace = true
 serde.workspace = true
 serde_json.workspace = true

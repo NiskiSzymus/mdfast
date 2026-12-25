@@ -1,5 +1,6 @@
 #![cfg_attr(all(target_os = "windows", not(test)), windows_subsystem = "windows")]
 
+mod bridge;
 mod session;
 mod watcher;
 
@@ -143,6 +144,7 @@ enum FindField {
 
 #[derive(Clone, Copy)]
 enum PaletteCommand {
+    Integrations,
     NewTab,
     OpenFile,
     OpenFolder,
@@ -177,6 +179,7 @@ enum PaletteCommand {
 
 impl PaletteCommand {
     const ALL: &'static [(Self, &'static str, &'static str)] = &[
+        (Self::Integrations, "AI: Integrations and Workspace", ""),
         (Self::NewTab, "File: New Tab", "Ctrl+T"),
         (Self::OpenFile, "File: Open File...", "Ctrl+O"),
         (Self::OpenRecent, "File: Open Recent...", ""),
@@ -316,6 +319,7 @@ enum PendingAction {
 }
 
 struct WorkspaceView {
+    bridge: bridge::Bridge,
     tabs: Vec<EditorBuffer>,
     active_tab: usize,
     next_doc_id: u64,
@@ -397,6 +401,7 @@ impl WorkspaceView {
         let had_cli_files = !initial_files.is_empty();
 
         let mut view = Self {
+            bridge: bridge::Bridge::default(),
             tabs: Vec::new(),
             active_tab: 0,
             next_doc_id: 1,
@@ -552,6 +557,9 @@ impl WorkspaceView {
                             }
                         }
 
+                        if !view.pending_session_restore {
+                            changed |= view.poll_bridge(cx);
+                        }
                         if !view.saw_font_db_ready && DiagramCache::is_font_db_ready() {
                             view.saw_font_db_ready = true;
                             changed = true;
@@ -1131,6 +1139,7 @@ impl WorkspaceView {
             return;
         }
         let closed_id = self.tabs[idx].id;
+        self.bridge.close(closed_id);
         if self.pending_action.is_some_and(|(id, _)| id == closed_id) {
             self.pending_action = None;
         }
@@ -1329,6 +1338,9 @@ impl WorkspaceView {
         PaletteCommand::ALL
             .iter()
             .copied()
+            .filter(|(cmd, _, _)| {
+                !matches!(cmd, PaletteCommand::Integrations) || bridge::installed()
+            })
             .filter(|(_, label, _)| q.is_empty() || label.to_lowercase().contains(&q))
             .collect()
     }
@@ -1341,6 +1353,7 @@ impl WorkspaceView {
         self.palette_scroll = 0;
 
         match cmd {
+            PaletteCommand::Integrations => self.bridge.workspace(&mut self.status_message),
             PaletteCommand::NewTab => {
                 self.push_new_empty_tab();
                 self.request_active_highlight();
@@ -2966,6 +2979,7 @@ impl Render for WorkspaceView {
                     .when(self.active_tab().read_only, |el| el.child("Read-only")),
             );
 
+        let panel = self.bridge_panel(cx);
         let show_caret = is_focused && !self.active_tab().read_only;
         let canvas = EditorCanvas::from_buffer(self.active_tab_mut(), theme, show_caret);
 
@@ -3370,7 +3384,8 @@ impl Render for WorkspaceView {
                                 view.handle_scroll(event, cx);
                             }))
                             .child(canvas),
-                    ),
+                    )
+                    .when_some(panel, |el, panel| el.child(panel)),
             )
             .child(status_bar)
     }
