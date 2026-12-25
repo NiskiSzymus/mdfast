@@ -1,3 +1,4 @@
+mod config;
 mod host;
 mod rpc;
 
@@ -53,6 +54,9 @@ fn forward(call: &Call) -> Result<Value, String> {
 }
 
 fn main() -> io::Result<()> {
+    if std::env::args_os().nth(1).as_deref() == Some("--unregister-managed".as_ref()) {
+        return config::unregister();
+    }
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
     if std::env::args_os().nth(1).as_deref() == Some(HOST_ARG.as_ref()) {

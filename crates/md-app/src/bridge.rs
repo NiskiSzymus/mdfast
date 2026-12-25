@@ -68,6 +68,7 @@ pub struct Bridge {
     worker: Option<Worker>,
     panel: Option<Panel>,
     pub comment: Option<String>,
+    pub available: bool,
     tabs: BTreeMap<String, (u64, u64)>,
 }
 
@@ -78,6 +79,7 @@ impl Bridge {
                 return Err("Install the optional MDFast AI Bridge first.".into());
             }
             self.worker = Some(Worker::start().map_err(|e| e.to_string())?);
+            self.available = true;
         }
         self.worker
             .as_ref()
@@ -87,6 +89,7 @@ impl Bridge {
             .map_err(|_| "Bridge busy or disconnected".to_owned())
     }
     pub fn workspace(&mut self, message: &mut Option<String>) {
+        self.available = installed();
         *message = self.submit(Event::Workspace, None).err();
     }
     pub fn close(&mut self, tab: u64) {

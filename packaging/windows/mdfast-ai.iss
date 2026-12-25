@@ -25,6 +25,9 @@ UninstallDisplayIcon={app}\mdfast-mcp.exe
 [Files]
 Source: "{#BinDir}\mdfast-mcp.exe"; DestDir: "{app}"; Flags: ignoreversion
 
+[UninstallRun]
+Filename: "{app}\mdfast-mcp.exe"; Parameters: "--unregister-managed"; Flags: runhidden waituntilterminated skipifdoesntexist; RunOnceId: "RemoveManagedClients"
+
 [Code]
 function EditorDirectory(Param: String): String;
 begin
