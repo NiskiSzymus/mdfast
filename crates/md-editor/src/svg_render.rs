@@ -48,10 +48,20 @@ impl DiagramCache {
     }
 
     pub fn get_or_render(&mut self, key: u64, svg_source: &str, scale: f32) -> Option<CachedSvg> {
+        self.get_or_render_with(key, scale, || Some(svg_source))
+    }
+
+    pub(crate) fn get_or_render_with<S: AsRef<str>>(
+        &mut self,
+        key: u64,
+        scale: f32,
+        source: impl FnOnce() -> Option<S>,
+    ) -> Option<CachedSvg> {
         if let Some(cached) = self.entries.get(&key) {
             return Some(cached.clone());
         }
 
+        let svg_source = source()?;
         let font_db = get_or_load_font_db()?;
 
         if self.entries.len() >= MAX_CACHED_DIAGRAMS
@@ -61,7 +71,7 @@ impl DiagramCache {
         }
 
         let (px_w, px_h, logical_w, logical_h, bgra) =
-            rasterize_svg_bytes(svg_source.as_bytes(), font_db, scale, 2048)?;
+            rasterize_svg_bytes(svg_source.as_ref().as_bytes(), font_db, scale, 2048)?;
         let rgba_buf = RgbaImage::from_raw(px_w, px_h, bgra)?;
         let render_img = Arc::new(RenderImage::new([Frame::new(rgba_buf)]));
         let cached = CachedSvg {
