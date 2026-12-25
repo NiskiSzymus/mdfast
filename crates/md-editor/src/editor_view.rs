@@ -10,13 +10,13 @@ use gpui_kit::{
     Style, TextAlign, TextRun, UnderlineStyle, Window, fill, font, point, px, size,
 };
 use md_core::{CoreError, Document, DocumentChange, Selection, TextEncoding};
+mod line_cache;
 mod navigation;
 mod search;
 use navigation::{
     next_char_boundary, next_word_boundary, prev_char_boundary, prev_word_boundary, word_range_at,
 };
 
-use crate::code_highlight::highlight_code_line;
 use crate::highlight::{HighlightResult, LineSpan, TokenKind};
 use crate::image_cache::{
     ImageCache, ImageLookup, InlineSegment, RemoteImagePolicy, hash_image, parse_line_images,
@@ -96,6 +96,7 @@ struct ScrollbarMetrics {
 
 #[derive(Default)]
 struct LayoutCache {
+    lines: line_cache::LineCache,
     rows: Vec<PaintedRow>,
     checkboxes: Vec<CheckboxHit>,
     image_hits: Vec<ImageHit>,
@@ -2081,7 +2082,11 @@ impl Element for EditorCanvas {
                     let (scale, extra_after, rule) = heading_metrics(level);
                     let h_fs = px(self.font_size * scale);
                     let h_lh = px((self.line_height * scale * 0.92).max(self.line_height + 2.0));
-                    let live_map = project_inline_line(&line_text, content_start);
+                    let live_map =
+                        self.layout
+                            .borrow_mut()
+                            .lines
+                            .project(doc_line, &line_text, content_start);
 
                     if cursor_y >= min_y {
                         paint_gutter_number(
@@ -2152,7 +2157,7 @@ impl Element for EditorCanvas {
                             doc_line_start: line_start,
                             seg_byte_start: 0,
                             seg_byte_end: live_map.display_text.len(),
-                            live_map: Some(Rc::new(live_map)),
+                            live_map: Some(live_map),
                             shaped: Some(shaped),
                             jump_to_offset: None,
                         });
@@ -2164,7 +2169,11 @@ impl Element for EditorCanvas {
                     content_start,
                 } => {
                     let indent = depth as f32 * 14.0;
-                    let live_map = project_inline_line(&line_text, content_start);
+                    let live_map =
+                        self.layout
+                            .borrow_mut()
+                            .lines
+                            .project(doc_line, &line_text, content_start);
                     if cursor_y >= min_y {
                         paint_gutter_number(
                             window,
@@ -2222,7 +2231,7 @@ impl Element for EditorCanvas {
                             doc_line_start: line_start,
                             seg_byte_start: 0,
                             seg_byte_end: live_map.display_text.len(),
-                            live_map: Some(Rc::new(live_map)),
+                            live_map: Some(live_map),
                             shaped: Some(shaped),
                             jump_to_offset: None,
                         });
@@ -2233,7 +2242,11 @@ impl Element for EditorCanvas {
                     indent_px,
                     content_start,
                 } => {
-                    let live_map = project_inline_line(&line_text, content_start);
+                    let live_map =
+                        self.layout
+                            .borrow_mut()
+                            .lines
+                            .project(doc_line, &line_text, content_start);
                     if cursor_y >= min_y {
                         paint_gutter_number(
                             window,
@@ -2299,7 +2312,7 @@ impl Element for EditorCanvas {
                             doc_line_start: line_start,
                             seg_byte_start: 0,
                             seg_byte_end: live_map.display_text.len(),
-                            live_map: Some(Rc::new(live_map)),
+                            live_map: Some(live_map),
                             shaped: Some(shaped),
                             jump_to_offset: None,
                         });
@@ -2311,7 +2324,11 @@ impl Element for EditorCanvas {
                     indent_px,
                     content_start,
                 } => {
-                    let live_map = project_inline_line(&line_text, content_start);
+                    let live_map =
+                        self.layout
+                            .borrow_mut()
+                            .lines
+                            .project(doc_line, &line_text, content_start);
                     if cursor_y >= min_y {
                         paint_gutter_number(
                             window,
@@ -2391,7 +2408,7 @@ impl Element for EditorCanvas {
                             doc_line_start: line_start,
                             seg_byte_start: 0,
                             seg_byte_end: live_map.display_text.len(),
-                            live_map: Some(Rc::new(live_map)),
+                            live_map: Some(live_map),
                             shaped: Some(shaped),
                             jump_to_offset: None,
                         });
@@ -2404,7 +2421,11 @@ impl Element for EditorCanvas {
                     checkbox_range,
                     content_start,
                 } => {
-                    let live_map = project_inline_line(&line_text, content_start);
+                    let live_map =
+                        self.layout
+                            .borrow_mut()
+                            .lines
+                            .project(doc_line, &line_text, content_start);
                     if cursor_y >= min_y {
                         paint_gutter_number(
                             window,
@@ -2515,7 +2536,7 @@ impl Element for EditorCanvas {
                             doc_line_start: line_start,
                             seg_byte_start: 0,
                             seg_byte_end: live_map.display_text.len(),
-                            live_map: Some(Rc::new(live_map)),
+                            live_map: Some(live_map),
                             shaped: Some(shaped),
                             jump_to_offset: None,
                         });
@@ -2683,6 +2704,9 @@ impl Element for EditorCanvas {
 
                         let mut cx_off = text_origin_x + px(8.0);
                         for (ci, cw) in col_widths.iter().enumerate() {
+                            if cx_off >= bounds.origin.x + bounds.size.width {
+                                break;
+                            }
                             let cell_w = px((*cw as f32 * char_advance + 16.0).min(360.0));
                             let raw_cell = cells.get(ci).map(String::as_str).unwrap_or("");
                             let cell_map = project_inline_line(raw_cell, 0);
@@ -2744,9 +2768,17 @@ impl Element for EditorCanvas {
                     // Inactive normal paragraph line in Live mode: hide inline markers cleanly.
                     let use_live_inline = self.view_mode == ViewMode::Live && !line_is_active;
                     if use_live_inline {
-                        let live_map = Rc::new(project_inline_line(&line_text, 0));
-                        let wrapped = wrap_byte_ranges(&live_map.display_text, max_wrap_chars);
-                        for (row_idx, seg) in wrapped.into_iter().enumerate() {
+                        let live_map = self
+                            .layout
+                            .borrow_mut()
+                            .lines
+                            .project(doc_line, &line_text, 0);
+                        let wrapped = self.layout.borrow_mut().lines.wrap(
+                            doc_line,
+                            &live_map.display_text,
+                            max_wrap_chars,
+                        );
+                        for (row_idx, seg) in wrapped.iter().cloned().enumerate() {
                             if cursor_y > max_y {
                                 break;
                             }
@@ -2834,8 +2866,12 @@ impl Element for EditorCanvas {
                             })
                             .unwrap_or(&[]);
 
-                        let wrapped = wrap_byte_ranges(&line_text, max_wrap_chars);
-                        for (row_idx, seg) in wrapped.into_iter().enumerate() {
+                        let wrapped = self.layout.borrow_mut().lines.wrap(
+                            doc_line,
+                            &line_text,
+                            max_wrap_chars,
+                        );
+                        for (row_idx, seg) in wrapped.iter().cloned().enumerate() {
                             if cursor_y > max_y {
                                 break;
                             }
@@ -3126,7 +3162,11 @@ impl EditorCanvas {
             };
             window.paint_quad(fill(card_bounds, self.theme.code_bg));
 
-            let spans = highlight_code_line(language, line_text);
+            let spans = self
+                .layout
+                .borrow_mut()
+                .lines
+                .highlight(doc_line, line_text, language);
             let runs = build_code_runs(line_text, &spans, mono_font, self.theme);
             let code_find = self.raw_find_spans(line_start..line_start + line_text.len());
             let runs = apply_find_to_runs(runs, &code_find, self.theme);
@@ -3219,11 +3259,8 @@ fn paint_inline_code_bgs(
     bg: gpui_kit::Hsla,
 ) {
     let seg_end = seg_start + shaped.len();
-    for span in spans {
+    for span in visible_spans(spans, seg_start..seg_end) {
         if span.role != LiveStyleRole::Code {
-            continue;
-        }
-        if span.range.end <= seg_start || span.range.start >= seg_end {
             continue;
         }
         let s = span.range.start.max(seg_start) - seg_start;
@@ -3420,6 +3457,38 @@ fn wrap_byte_ranges(line: &str, max_chars: usize) -> Vec<Range<usize>> {
     ranges
 }
 
+// The inline parser and code lexer emit ordered, disjoint byte ranges.
+fn visible_spans(spans: &[LiveSpan], segment: Range<usize>) -> &[LiveSpan] {
+    let first = spans.partition_point(|s| s.range.end <= segment.start);
+    let rest = &spans[first..];
+    &rest[..rest.partition_point(|s| s.range.start < segment.end)]
+}
+
+fn styled_runs<'a, T: 'a>(
+    segment: Range<usize>,
+    spans: impl Iterator<Item = (&'a Range<usize>, &'a T)>,
+    make: impl Fn(usize, Option<&T>) -> TextRun,
+) -> Vec<TextRun> {
+    let mut runs = Vec::with_capacity(spans.size_hint().0 + 1);
+    let mut cursor = segment.start;
+    for (range, style) in spans {
+        let start = range.start.max(cursor);
+        let end = range.end.min(segment.end);
+        if start >= end {
+            continue;
+        }
+        if cursor < start {
+            runs.push(make(start - cursor, None));
+        }
+        runs.push(make(end - start, Some(style)));
+        cursor = end;
+    }
+    if cursor < segment.end {
+        runs.push(make(segment.end - cursor, None));
+    }
+    runs
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_live_runs(
     seg_text: &str,
@@ -3437,93 +3506,49 @@ fn build_live_runs(
     }
     let seg_end = seg_start + seg_text.len();
 
-    let mut points = vec![0usize, seg_text.len()];
-    for span in spans {
-        if span.range.end <= seg_start || span.range.start >= seg_end {
-            continue;
-        }
-        let s = span.range.start.max(seg_start) - seg_start;
-        let e = span.range.end.min(seg_end) - seg_start;
-        if seg_text.is_char_boundary(s) {
-            points.push(s);
-        }
-        if seg_text.is_char_boundary(e) {
-            points.push(e);
-        }
-    }
-    points.sort_unstable();
-    points.dedup();
-
-    let mut runs = Vec::with_capacity(points.len().saturating_sub(1));
-    for win in points.windows(2) {
-        let s = win[0];
-        let e = win[1];
-        if s >= e {
-            continue;
-        }
-        let mid = seg_start + s;
-        let mut color = base_color;
-        let mut bold = base_bold;
-        let mut italic = base_italic;
-        let mut strike = false;
-        let mut is_code = false;
-        let mut is_link = false;
-
-        for span in spans {
-            if mid >= span.range.start && mid < span.range.end {
-                bold |= span.bold;
-                italic |= span.italic;
-                strike |= span.strike;
-                match span.role {
-                    LiveStyleRole::Code => {
-                        is_code = true;
-                        color = theme.syn_code;
-                    }
-                    LiveStyleRole::Link => {
-                        is_link = true;
-                        color = theme.syn_link;
-                    }
-                    LiveStyleRole::Math => {
-                        color = theme.syn_math;
-                    }
-                    LiveStyleRole::Marker => {
-                        color = theme.syn_marker;
-                    }
-                    LiveStyleRole::Normal => {}
-                }
+    let spans = visible_spans(spans, seg_start..seg_end);
+    styled_runs(
+        seg_start..seg_end,
+        spans.iter().map(|s| (&s.range, s)),
+        |len, span| {
+            let role = span.map_or(LiveStyleRole::Normal, |s| s.role);
+            let color = match role {
+                LiveStyleRole::Code => theme.syn_code,
+                LiveStyleRole::Link => theme.syn_link,
+                LiveStyleRole::Math => theme.syn_math,
+                LiveStyleRole::Marker => theme.syn_marker,
+                LiveStyleRole::Normal => base_color,
+            };
+            let mut f = if role == LiveStyleRole::Code {
+                mono_font.clone()
+            } else {
+                base_font.clone()
+            };
+            if base_bold || span.is_some_and(|s| s.bold) {
+                f.weight = FontWeight::BOLD;
             }
-        }
-
-        let mut f = if is_code {
-            mono_font.clone()
-        } else {
-            base_font.clone()
-        };
-        if bold {
-            f.weight = FontWeight::BOLD;
-        }
-        if italic {
-            f.style = FontStyle::Italic;
-        }
-
-        runs.push(TextRun {
-            len: e - s,
-            font: f,
-            color,
-            background_color: None,
-            underline: is_link.then_some(UnderlineStyle {
-                thickness: px(1.0),
-                color: Some(theme.syn_link),
-                wavy: false,
-            }),
-            strikethrough: strike.then_some(StrikethroughStyle {
-                thickness: px(1.0),
-                color: Some(theme.fg_muted),
-            }),
-        });
-    }
-
-    runs
+            if base_italic || span.is_some_and(|s| s.italic) {
+                f.style = FontStyle::Italic;
+            }
+            TextRun {
+                len,
+                font: f,
+                color,
+                background_color: None,
+                underline: (role == LiveStyleRole::Link).then_some(UnderlineStyle {
+                    thickness: px(1.0),
+                    color: Some(theme.syn_link),
+                    wavy: false,
+                }),
+                strikethrough: span
+                    .is_some_and(|s| s.strike)
+                    .then_some(StrikethroughStyle {
+                        thickness: px(1.0),
+                        color: Some(theme.fg_muted),
+                    }),
+            }
+        },
+    )
 }
 
 /// Overlays vivid red background + crisp white foreground onto text runs intersecting Find matches.
@@ -3538,39 +3563,31 @@ fn apply_find_to_runs(
 
     let mut out = Vec::with_capacity(base_runs.len() + matches.len() * 2);
     let mut cursor = 0usize;
-
+    let mut matches = matches.iter().peekable();
     for run in base_runs {
-        let run_start = cursor;
-        let run_end = cursor + run.len;
-        cursor = run_end;
-
-        let mut split_pts = vec![run_start, run_end];
-        for (mr, _) in matches {
-            if mr.end > run_start && mr.start < run_end {
-                split_pts.push(mr.start.max(run_start));
-                split_pts.push(mr.end.min(run_end));
-            }
-        }
-        split_pts.sort_unstable();
-        split_pts.dedup();
-
-        for win in split_pts.windows(2) {
-            let s = win[0];
-            let e = win[1];
-            if s >= e {
-                continue;
-            }
+        let end = cursor + run.len;
+        while cursor < end {
             let mut piece = run.clone();
-            piece.len = e - s;
-            if let Some((_, is_active)) = matches.iter().find(|(mr, _)| s >= mr.start && s < mr.end)
-            {
-                piece.color = theme.match_fg;
-                piece.background_color = Some(if *is_active {
-                    theme.match_active_bg
+            if let Some((range, active)) = matches.peek() {
+                if range.end <= cursor {
+                    matches.next();
+                    continue;
+                }
+                if range.start <= cursor {
+                    piece.len = range.end.min(end) - cursor;
+                    piece.color = theme.match_fg;
+                    piece.background_color = Some(if *active {
+                        theme.match_active_bg
+                    } else {
+                        theme.match_bg
+                    });
                 } else {
-                    theme.match_bg
-                });
+                    piece.len = range.start.min(end) - cursor;
+                }
+            } else {
+                piece.len = end - cursor;
             }
+            cursor += piece.len;
             out.push(piece);
         }
     }
@@ -3587,41 +3604,18 @@ fn build_code_runs(
     if line.is_empty() {
         return Vec::new();
     }
-    let mut points = vec![0usize, line.len()];
-    for span in spans {
-        if line.is_char_boundary(span.range.start) {
-            points.push(span.range.start);
-        }
-        if line.is_char_boundary(span.range.end) {
-            points.push(span.range.end);
-        }
-    }
-    points.sort_unstable();
-    points.dedup();
-
-    let mut runs = Vec::with_capacity(points.len().saturating_sub(1));
-    for win in points.windows(2) {
-        let s = win[0];
-        let e = win[1];
-        if s >= e {
-            continue;
-        }
-        let mut color = theme.fg;
-        for span in spans {
-            if s >= span.range.start && s < span.range.end {
-                color = theme.code_token_color(span.kind);
-            }
-        }
-        runs.push(TextRun {
-            len: e - s,
+    styled_runs(
+        0..line.len(),
+        spans.iter().map(|s| (&s.range, s)),
+        |len, span| TextRun {
+            len,
             font: mono_font.clone(),
-            color,
+            color: span.map_or(theme.fg, |s| theme.code_token_color(s.kind)),
             background_color: None,
             underline: None,
             strikethrough: None,
-        });
-    }
-    runs
+        },
+    )
 }
 
 fn build_raw_text_runs(
@@ -3814,6 +3808,33 @@ mod tests {
             vec![(0..2, true)]
         );
         assert!(canvas.raw_find_spans(10..12).is_empty());
+    }
+
+    #[test]
+    fn styles_and_matches_clip_across_utf8_wraps() {
+        let theme = EditorTheme::dark();
+        let map = project_inline_line("abc **ałó** zz", 0);
+        let font = default_mono_font();
+        let runs = build_live_runs(
+            &map.display_text[5..10],
+            5,
+            &map.spans,
+            &font,
+            &font,
+            theme,
+            theme.fg,
+            false,
+            true,
+        );
+        assert_eq!(runs[0].len, 4);
+        assert_eq!(runs[0].font.weight, FontWeight::BOLD);
+        assert_eq!(runs[1].font.style, FontStyle::Italic);
+        let found = apply_find_to_runs(runs, &[(0..2, false), (2..5, true)], theme);
+        assert_eq!(
+            found.iter().map(|r| r.len).collect::<Vec<_>>(),
+            vec![2, 2, 1]
+        );
+        assert_eq!(found[2].background_color, Some(theme.match_active_bg));
     }
 
     #[test]
