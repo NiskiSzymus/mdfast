@@ -1473,6 +1473,9 @@ impl WorkspaceView {
         let alt = ks.modifiers.alt;
         let shift = ks.modifiers.shift;
 
+        if self.handle_review_key(event, cx) {
+            return;
+        }
         // Recent Files keyboard routing
         if self.recent_open && !alt {
             let count = self.recent_files.len();
@@ -1967,7 +1970,7 @@ impl Render for WorkspaceView {
         }
 
         let theme = self.theme;
-        let is_focused = !self.palette_open;
+        let is_focused = !self.palette_open && self.bridge.comment.is_none();
         let active_idx = self.active_tab;
 
         let tab_count = self.tabs.len();
@@ -3216,7 +3219,11 @@ impl Render for WorkspaceView {
                 if let Some(item) = cx.read_from_clipboard()
                     && let Some(text) = item.text()
                 {
-                    if view.palette_open {
+                    if let Some(comment) = &mut view.bridge.comment {
+                        if comment.len() + text.len() <= 2048 {
+                            comment.push_str(&text);
+                        }
+                    } else if view.palette_open {
                         view.palette_edit.insert(&mut view.palette_query, &text);
                         view.palette_selected = 0;
                         view.palette_scroll = 0;
