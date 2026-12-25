@@ -17,6 +17,8 @@ pub struct Host {
 struct Shared {
     id: String,
     #[serde(skip)]
+    archive_dirty: bool,
+    #[serde(skip)]
     session: String,
     agent: String,
     project: String,
@@ -91,7 +93,8 @@ impl Host {
         let mut reply = self.dispatch(event);
         if persist
             && let Some(panel) = &reply.panel
-            && let Some(doc) = self.documents.get(&panel.id)
+            && let Some(doc) = self.documents.get_mut(&panel.id)
+            && doc.archive_dirty
             && let Some(archive) = &mut self.archive
             && let Err(e) = archive.save(doc)
         {
@@ -124,6 +127,7 @@ impl Host {
             Event::Changed(id) => {
                 if let Some(doc) = self.documents.get_mut(&id) {
                     doc.review.changed();
+                    doc.archive_dirty = true;
                     return Reply {
                         refresh_only: true,
                         panel: Some(doc.panel()),
@@ -157,6 +161,8 @@ impl Host {
                     reply.effect = Some(Effect::Focus(action));
                     reply.panel = Some(doc.panel());
                 } else if let Some(doc) = self.documents.get_mut(&id) {
+                    // Even a rejected action may have captured a new private snapshot.
+                    doc.archive_dirty = true;
                     match doc.review.action(&id, &action, text, selection, comment) {
                         Ok(effect) => reply.effect = effect,
                         Err(message) => reply.message = Some(message),
@@ -241,6 +247,7 @@ impl Host {
                 let id = Uuid::new_v4().to_string();
                 let mut doc = Shared {
                     id: id.clone(),
+                    archive_dirty: true,
                     session: call.session,
                     agent: call.agent,
                     project: label(&args["project"], "Workspace"),
@@ -295,6 +302,7 @@ impl Host {
                                 | "mdfast_update_document"
                                 | "mdfast_resolve_comment"
                         ) {
+                            doc.archive_dirty = true;
                             reply.panel = Some(doc.panel());
                             reply.effect = Some(Effect::Focus(id.into()));
                         }
