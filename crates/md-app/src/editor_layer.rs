@@ -62,7 +62,7 @@ impl PaintKey {
     }
 }
 
-struct EditorLayer(WeakEntity<WorkspaceView>);
+struct EditorLayer(WeakEntity<WorkspaceView>, bool);
 
 impl Render for EditorLayer {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -70,8 +70,7 @@ impl Render for EditorLayer {
             .0
             .update(cx, |view, _| {
                 let theme = view.theme;
-                let caret = !view.palette_open && !view.active_tab().read_only;
-                EditorCanvas::from_buffer(view.active_tab_mut(), theme, caret)
+                EditorCanvas::from_buffer(view.active_tab_mut(), theme, self.1)
             })
             .ok();
         div().size_full().children(canvas)
@@ -84,20 +83,19 @@ pub(super) struct CachedEditor {
 }
 
 impl WorkspaceView {
-    pub(super) fn editor_layer(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let tab = self.active_tab();
-        let key = PaintKey::new(
-            tab,
-            self.theme.is_dark,
-            !self.palette_open && !tab.read_only,
-        );
+    pub(super) fn editor_layer(
+        &mut self,
+        caret: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let key = PaintKey::new(self.active_tab(), self.theme.is_dark, caret);
         let layer = if let Some(cached) = &self.cached_editor
             && cached.key == key
         {
             cached.layer.clone()
         } else {
             let parent = cx.weak_entity();
-            let layer = cx.new(|_| EditorLayer(parent));
+            let layer = cx.new(|_| EditorLayer(parent, caret));
             self.cached_editor = Some(CachedEditor {
                 key,
                 layer: layer.clone(),

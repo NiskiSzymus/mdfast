@@ -1,9 +1,10 @@
 #![cfg_attr(all(target_os = "windows", not(test)), windows_subsystem = "windows")]
 
-mod editor_layer;
 mod session;
 mod tab_strip;
 mod watcher;
+
+mod editor_layer;
 
 use std::cell::RefCell;
 use std::fs;
@@ -1963,6 +1964,7 @@ impl Render for WorkspaceView {
         }
 
         let theme = self.theme;
+        let is_focused = !self.palette_open;
         let active_idx = self.active_tab;
 
         let tab_count = self.tabs.len();
@@ -3008,7 +3010,8 @@ impl Render for WorkspaceView {
                     .when(self.active_tab().read_only, |el| el.child("Read-only")),
             );
 
-        let canvas = self.editor_layer(cx);
+        let show_caret = is_focused && !self.active_tab().read_only;
+        let canvas = self.editor_layer(show_caret, cx);
 
         div()
             .id("mdfast-root")
