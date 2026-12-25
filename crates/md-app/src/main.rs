@@ -497,6 +497,7 @@ impl WorkspaceView {
                         // Restore previous Notepad++-style session cleanly AFTER Frame 1.
                         if view.pending_session_restore && view.reported_frame1 {
                             view.pending_session_restore = false;
+                            view.bridge.available = bridge::installed();
                             let restored = view.restore_session_tabs();
                             if restored {
                                 view.request_active_highlight();
@@ -2880,6 +2881,23 @@ impl Render for WorkspaceView {
                     .flex()
                     .flex_row()
                     .gap(px(14.0))
+                    .when(self.bridge.available, |el| {
+                        el.child(
+                            div()
+                                .id("open-integrations")
+                                .cursor_pointer()
+                                .text_color(theme.accent)
+                                .hover(|style| style.text_color(theme.fg))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|view, _, _, cx| {
+                                        view.bridge.workspace(&mut view.status_message);
+                                        cx.notify();
+                                    }),
+                                )
+                                .child("AI Integrations"),
+                        )
+                    })
                     .child(
                         div()
                             .id("open-palette")

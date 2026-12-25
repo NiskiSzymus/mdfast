@@ -10,6 +10,7 @@ use std::path::PathBuf;
 pub struct Host {
     documents: BTreeMap<String, Shared>,
     archive: Option<archive::Archive>,
+    preferences: config::Preferences,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -79,7 +80,8 @@ impl Shared {
 impl Host {
     pub fn local() -> Self {
         Self {
-            archive: dirs::config_dir().map(|root| archive::Archive::new(root.join("mdfast/ai"))),
+            archive: config::data_root().map(archive::Archive::new),
+            preferences: config::Preferences::load(),
             ..Self::default()
         }
     }
@@ -138,6 +140,12 @@ impl Host {
                 comment,
             } => {
                 let mut reply = Reply::default();
+                if id.is_empty() && action.starts_with("config-") {
+                    return self.preferences.handle(&action).unwrap_or_else(|e| Reply {
+                        message: Some(format!("Configuration unchanged: {e}")),
+                        ..Reply::default()
+                    });
+                }
                 if action.starts_with("archive-") {
                     return self.archive_action(&action);
                 }
@@ -169,13 +177,22 @@ impl Host {
             ],
             ..Panel::default()
         };
+        panel
+            .buttons
+            .push(("config-open".into(), "Manage agents and automation".into()));
         if let Some(archive) = &self.archive {
             archive.buttons(&mut panel);
         }
         for doc in self.documents.values() {
             panel.buttons.push((
                 doc.id.clone(),
-                format!("{} / {} / {}", doc.project, doc.agent, doc.title),
+                format!(
+                    "{} / {} / {} · {}",
+                    doc.project,
+                    doc.agent,
+                    doc.title,
+                    doc.review.status()["status"].as_str().unwrap_or("open")
+                ),
             ));
         }
         panel
@@ -235,6 +252,9 @@ impl Host {
                 if path.is_none() {
                     doc.review.remember(content);
                 }
+                if self.preferences.review && doc.kind == "implementation_plan" {
+                    doc.review.call("mdfast_request_review", &json!({}))?;
+                }
                 reply.effect = Some(Effect::Open {
                     id: id.clone(),
                     path,
@@ -265,6 +285,9 @@ impl Host {
                         Ok(json!({"detached":true}))
                     }
                     tool => {
+                        if !self.preferences.review {
+                            return Err("Turn on reviews in MDFast > AI Integrations > Manage agents and automation.".into());
+                        }
                         let outcome = doc.review.call(tool, args)?;
                         if matches!(
                             tool,

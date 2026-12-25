@@ -118,7 +118,7 @@ impl Client {
                     .take(48)
                     .collect();
                 self.identity = Some((Uuid::new_v4().to_string(), agent));
-                json!({"protocolVersion":version,"capabilities":{"tools":{}},"serverInfo":{"name":"mdfast","version":env!("CARGO_PKG_VERSION")}})
+                json!({"protocolVersion":version,"capabilities":{"tools":{}},"serverInfo":{"name":"mdfast","version":env!("CARGO_PKG_VERSION")},"instructions":config::Preferences::load().instructions()})
             }
             "ping" => json!({}),
             _ if self.identity.is_none() => return error(-32002, "Initialize first"),
