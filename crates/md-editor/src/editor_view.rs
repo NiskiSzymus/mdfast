@@ -9,7 +9,7 @@ use gpui_kit::{
     InspectorElementId, LayoutId, Pixels, Point, ShapedLine, SharedString, StrikethroughStyle,
     Style, TextAlign, TextRun, UnderlineStyle, Window, fill, font, point, px, size,
 };
-use md_core::{CoreError, Document, Selection, TextEncoding};
+use md_core::{CoreError, Document, DocumentChange, Selection, TextEncoding};
 mod navigation;
 mod search;
 use navigation::{
@@ -57,7 +57,7 @@ struct PaintedRow {
     seg_byte_start: usize,
     seg_byte_end: usize,
     /// When set, `seg_byte_start`/`seg_byte_end` are display-space offsets inside this map.
-    live_map: Option<LiveLineMap>,
+    live_map: Option<Rc<LiveLineMap>>,
     shaped: Option<ShapedLine>,
     /// If clicking this painted block should jump directly to a raw document offset (e.g. SVG card).
     jump_to_offset: Option<usize>,
@@ -209,6 +209,19 @@ pub struct OutlineEntry {
     pub line: usize,
 }
 
+impl OutlineEntry {
+    fn parse(line: usize, text: &str) -> Option<Self> {
+        let trimmed = text.trim_start();
+        let level = trimmed.bytes().take_while(|&b| b == b'#').count();
+        let after = &trimmed[level..];
+        ((1..=6).contains(&level) && after.starts_with([' ', '\t'])).then(|| Self {
+            level: level as u8,
+            text: after.trim().to_owned(),
+            line,
+        })
+    }
+}
+
 /// Retained editor document state for a single open tab.
 pub struct EditorBuffer {
     pub id: u64,
@@ -236,16 +249,43 @@ pub struct EditorBuffer {
     highlight_requested_range: Range<usize>,
     word_count_source: Option<(u64, crop::Rope)>,
     cached_word_count: usize,
-    outline_version: Option<u64>,
+    outline_source: Option<(u64, crop::Rope)>,
     cached_outline: Vec<OutlineEntry>,
     block_index: LiveBlockIndex,
-    block_index_valid: bool,
-    indexed_lines: usize,
+    block_source: Option<crop::Rope>,
     diagrams: Rc<RefCell<DiagramCache>>,
     images: Rc<RefCell<ImageCache>>,
     pub remote_image_policy: RemoteImagePolicy,
     pub remote_image_policy_ready: bool,
     layout: Rc<RefCell<LayoutCache>>,
+}
+
+// Inspect both sides of a single edit, including the rows joined or split by Enter.
+// Fall back to the full scanner for larger pastes and missed revisions.
+fn plain_change(
+    doc: &Document,
+    version: u64,
+    old: &crop::Rope,
+    plain: impl Fn(&str) -> bool,
+) -> Option<DocumentChange> {
+    let change = doc.change_since(version)?;
+    let start = change.start_point.row;
+    let mut line = String::new();
+    for (rope, end) in [
+        (old, change.old_end_point.row),
+        (doc.rope(), change.new_end_point.row),
+    ] {
+        if end > start + 1 {
+            return None;
+        }
+        for row in start..=end {
+            read_rope_line_into(rope, row, &mut line);
+            if !plain(&line) {
+                return None;
+            }
+        }
+    }
+    Some(change)
 }
 
 impl EditorBuffer {
@@ -276,11 +316,10 @@ impl EditorBuffer {
             highlight_requested_range: 0..0,
             word_count_source: None,
             cached_word_count: 0,
-            outline_version: None,
+            outline_source: None,
             cached_outline: Vec::new(),
             block_index: LiveBlockIndex::default(),
-            block_index_valid: false,
-            indexed_lines: 0,
+            block_source: None,
             diagrams: Rc::new(RefCell::new(DiagramCache::new())),
             images: Rc::new(RefCell::new(ImageCache::new())),
             remote_image_policy: RemoteImagePolicy::Auto,
@@ -294,37 +333,45 @@ impl EditorBuffer {
     }
 
     pub fn ensure_block_index(&mut self) -> &LiveBlockIndex {
-        let ver = self.doc.version();
-        if !self.block_index_valid || self.block_index.version != ver {
-            // Plain edits outside indexed blocks cannot affect other rows.
-            // Rebuild for potential fences, math delimiters, tables, row
-            // count changes and missed revisions (including compound undo).
-            let rope = self.doc.rope();
-            let can_reuse = self.block_index_valid
-                && self.indexed_lines == rope.line_len()
-                && self
-                    .doc
-                    .change_since(self.block_index.version)
-                    .is_some_and(|change| {
-                        let row = change.start_point.row;
-                        if change.old_end_point.row != row
-                            || change.new_end_point.row != row
-                            || self.block_index.group_for_line(row).is_some()
-                        {
-                            return false;
-                        }
-                        let text = read_line_string(rope, row);
-                        let trimmed = text.trim_start();
-                        !text.contains('|') && !trimmed.starts_with(['~', '`', '$'])
-                    });
-            if can_reuse {
-                self.block_index.version = ver;
-            } else {
-                self.block_index = LiveBlockIndex::build(rope, ver);
-                self.indexed_lines = rope.line_len();
-            }
-            self.block_index_valid = true;
+        let version = self.doc.version();
+        if self.block_source.is_some() && self.block_index.version == version {
+            return &self.block_index;
         }
+        let change = self.block_source.as_ref().and_then(|old| {
+            let change = plain_change(&self.doc, self.block_index.version, old, |line| {
+                !line.contains('|') && !line.trim_start().starts_with(['~', '`', '$'])
+            })?;
+            // Editing inside a group (including an unclosed fence at EOF)
+            // can affect its structure even when the new text looks plain.
+            let groups = &self.block_index.groups;
+            let first = groups.partition_point(|g| g.end_line < change.start_point.row);
+            let at_group_eof = change.start_point.row == old.line_len()
+                && groups
+                    .last()
+                    .is_some_and(|g| g.end_line + 1 == old.line_len());
+            if at_group_eof
+                || groups
+                    .get(first)
+                    .is_some_and(|g| g.start_line <= change.old_end_point.row)
+            {
+                return None;
+            }
+            Some((first, change))
+        });
+        if let Some((first, change)) = change {
+            let old = change.old_end_point.row;
+            let new = change.new_end_point.row;
+            if old != new {
+                for group in &mut self.block_index.groups[first..] {
+                    group.start_line = group.start_line - old + new;
+                    group.end_line = group.end_line - old + new;
+                }
+            }
+            self.block_index.version = version;
+        } else {
+            self.block_index = LiveBlockIndex::build(self.doc.rope(), version);
+        }
+        self.block_source = Some(self.doc.snapshot());
         &self.block_index
     }
 
@@ -439,8 +486,8 @@ impl EditorBuffer {
         };
         self.doc = doc;
         self.external_change_pending = false;
-        self.block_index_valid = false;
-        self.outline_version = None;
+        self.block_source = None;
+        self.outline_source = None;
         self.word_count_source = None;
         self.highlight = None;
         self.highlight_requested_version = None;
@@ -452,16 +499,48 @@ impl EditorBuffer {
     /// Returns a lazily cached heading outline skipping fenced code blocks.
     pub fn outline_headings(&mut self) -> &[OutlineEntry] {
         let ver = self.doc.version();
-        if self.outline_version == Some(ver) {
-            return &self.cached_outline;
+        if let Some((version, old)) = &self.outline_source {
+            if *version == ver {
+                return &self.cached_outline;
+            }
+            if let Some(change) = plain_change(&self.doc, *version, old, |line| {
+                !line.trim_start().starts_with(['#', '`', '~'])
+            }) {
+                let old_end = change.old_end_point.row;
+                let new_end = change.new_end_point.row;
+                if old_end != new_end {
+                    let first = self.cached_outline.partition_point(|h| h.line <= old_end);
+                    for heading in &mut self.cached_outline[first..] {
+                        heading.line = heading.line - old_end + new_end;
+                    }
+                }
+                self.outline_source = Some((ver, self.doc.snapshot()));
+                return &self.cached_outline;
+            }
+            // A known heading is outside code fences. Updating its title or
+            // level in place does not require rediscovering the fence state.
+            if let Some(change) = self.doc.change_since(*version)
+                && change.start_point.row == change.old_end_point.row
+                && change.start_point.row == change.new_end_point.row
+                && let Ok(index) = self
+                    .cached_outline
+                    .binary_search_by_key(&change.start_point.row, |h| h.line)
+                && let Some(entry) = OutlineEntry::parse(
+                    change.start_point.row,
+                    &read_line_string(self.doc.rope(), change.start_point.row),
+                )
+            {
+                self.cached_outline[index] = entry;
+                self.outline_source = Some((ver, self.doc.snapshot()));
+                return &self.cached_outline;
+            }
         }
         self.cached_outline.clear();
-        let total = self.doc.rope().line_len();
         let mut in_fence: Option<u8> = None;
         let mut buf = String::with_capacity(128);
-        for line_idx in 0..total {
+        for (line_idx, line) in self.doc.rope().lines().enumerate() {
             buf.clear();
-            for chunk in self.doc.rope().line(line_idx).chunks() {
+            for chunk in line.chunks() {
                 buf.push_str(chunk);
             }
             let t = buf.trim_start();
@@ -479,21 +558,13 @@ impl EditorBuffer {
                 in_fence = Some(b'~');
                 continue;
             }
-            if t.starts_with('#') {
-                let level = t.bytes().take_while(|&b| b == b'#').count();
-                if (1..=6).contains(&level) {
-                    let after = &t[level..];
-                    if after.starts_with(' ') || after.starts_with('\t') {
-                        self.cached_outline.push(OutlineEntry {
-                            level: level as u8,
-                            text: after.trim().to_owned(),
-                            line: line_idx,
-                        });
-                    }
-                }
+            if t.starts_with('#')
+                && let Some(heading) = OutlineEntry::parse(line_idx, t)
+            {
+                self.cached_outline.push(heading);
             }
         }
-        self.outline_version = Some(ver);
+        self.outline_source = Some((ver, self.doc.snapshot()));
         &self.cached_outline
     }
 
@@ -588,7 +659,13 @@ impl EditorBuffer {
     }
 
     pub fn apply_highlight(&mut self, res: HighlightResult) {
-        if res.doc_id == self.id && res.version <= self.doc.version() {
+        let total = self.doc.rope().line_len();
+        let requested = &self.highlight_requested_range;
+        if res.doc_id == self.id
+            && res.version == self.doc.version()
+            && res.start_line == requested.start.min(total)
+            && res.start_line + res.lines.len() == requested.end.min(total)
+        {
             self.highlight = Some(res);
         }
     }
@@ -1061,7 +1138,7 @@ impl EditorBuffer {
             head: prev_sel.head.min(max_len),
         });
         self.live_line_unselected = true;
-        self.block_index_valid = false;
+        self.block_source = None;
         self.refresh_find_if_active();
         true
     }
@@ -1463,81 +1540,78 @@ impl Element for EditorCanvas {
             {
                 let group = &self.block_index.groups[*group_idx];
                 let group_active = !suppress_active
-                    && ((sel_first_line..=sel_last_line)
-                        .any(|l| l >= group.start_line && l <= group.end_line)
+                    && ((sel_first_line <= group.end_line && sel_last_line >= group.start_line)
                         || (caret_line >= group.start_line && caret_line <= group.end_line));
 
                 if !group_active {
                     if *is_first {
                         let is_mermaid = matches!(line_kind, LineKind::MermaidLine { .. });
                         let body_text = collect_group_body(&self.rope, group, is_mermaid);
-                        let svg = if is_mermaid {
-                            render_mermaid_svg(&body_text, self.theme.is_dark)
-                        } else {
-                            Some(render_math_svg(&body_text, self.theme.is_dark))
-                        };
-
-                        if let Some(svg_src) = svg {
-                            let key = hash_diagram(
-                                if is_mermaid { "mermaid" } else { "math" },
-                                &body_text,
-                                self.theme.is_dark,
-                            );
-                            let rendered =
-                                self.diagrams.borrow_mut().get_or_render(key, &svg_src, 2.0);
-                            if let Some(cached) = rendered {
-                                let max_w = f32::from(content_width).max(120.0);
-                                let scale = (max_w / cached.width as f32).min(1.0);
-                                let draw_w = px(cached.width as f32 * scale);
-                                let draw_h = px(cached.height as f32 * scale);
-                                let block_bounds = Bounds {
-                                    origin: point(text_origin_x, cursor_y + px(4.0)),
-                                    size: size(draw_w, draw_h),
-                                };
-                                if cursor_y + draw_h >= min_y {
-                                    paint_gutter_number(
-                                        window,
-                                        cx,
-                                        self.show_line_numbers,
-                                        doc_line,
-                                        false,
-                                        bounds.origin.x,
-                                        gutter_width,
-                                        cursor_y,
-                                        base_lh,
-                                        self.font_size,
-                                        &mono_font,
-                                        self.theme,
-                                    );
-                                    let _ = window.paint_image(
-                                        block_bounds,
-                                        block_bounds,
-                                        Corners::all(px(6.0)),
-                                        cached.image,
-                                        0,
-                                        false,
-                                    );
-                                    painted_rows.push(PaintedRow {
-                                        y: cursor_y,
-                                        height: draw_h + px(12.0),
-                                        text_x: text_origin_x,
-                                        doc_line_start: line_start,
-                                        seg_byte_start: 0,
-                                        seg_byte_end: 0,
-                                        live_map: None,
-                                        shaped: None,
-                                        jump_to_offset: Some(line_start),
-                                    });
+                        let key = hash_diagram(
+                            if is_mermaid { "mermaid" } else { "math" },
+                            &body_text,
+                            self.theme.is_dark,
+                        );
+                        let rendered =
+                            self.diagrams.borrow_mut().get_or_render_with(key, 2.0, || {
+                                if is_mermaid {
+                                    render_mermaid_svg(&body_text, self.theme.is_dark)
+                                } else {
+                                    Some(render_math_svg(&body_text, self.theme.is_dark))
                                 }
-                                let block_h = draw_h + px(12.0);
-                                cursor_y += block_h;
-                                measured_heights.push((group.start_line, f32::from(block_h)));
-                                for hidden_line in (group.start_line + 1)..=group.end_line {
-                                    measured_heights.push((hidden_line, 0.0));
-                                }
-                                doc_line = group.end_line + 1;
-                                continue;
+                            });
+                        if let Some(cached) = rendered {
+                            let max_w = f32::from(content_width).max(120.0);
+                            let scale = (max_w / cached.width as f32).min(1.0);
+                            let draw_w = px(cached.width as f32 * scale);
+                            let draw_h = px(cached.height as f32 * scale);
+                            let block_bounds = Bounds {
+                                origin: point(text_origin_x, cursor_y + px(4.0)),
+                                size: size(draw_w, draw_h),
+                            };
+                            if cursor_y + draw_h >= min_y {
+                                paint_gutter_number(
+                                    window,
+                                    cx,
+                                    self.show_line_numbers,
+                                    doc_line,
+                                    false,
+                                    bounds.origin.x,
+                                    gutter_width,
+                                    cursor_y,
+                                    base_lh,
+                                    self.font_size,
+                                    &mono_font,
+                                    self.theme,
+                                );
+                                let _ = window.paint_image(
+                                    block_bounds,
+                                    block_bounds,
+                                    Corners::all(px(6.0)),
+                                    cached.image,
+                                    0,
+                                    false,
+                                );
+                                painted_rows.push(PaintedRow {
+                                    y: cursor_y,
+                                    height: draw_h + px(12.0),
+                                    text_x: text_origin_x,
+                                    doc_line_start: line_start,
+                                    seg_byte_start: 0,
+                                    seg_byte_end: 0,
+                                    live_map: None,
+                                    shaped: None,
+                                    jump_to_offset: Some(line_start),
+                                });
                             }
+                            let block_h = draw_h + px(12.0);
+                            cursor_y += block_h;
+                            measured_heights.push((group.start_line, f32::from(block_h)));
+                            for hidden_line in (group.start_line + 1)..=group.end_line {
+                                measured_heights.push((hidden_line, 0.0));
+                            }
+                            doc_line = group.end_line + 1;
+                            continue;
                         }
                         // Fallback for unsupported Mermaid diagram types: render highlighted code.
                         cursor_y = self.paint_code_line(
@@ -2078,7 +2152,7 @@ impl Element for EditorCanvas {
                             doc_line_start: line_start,
                             seg_byte_start: 0,
                             seg_byte_end: live_map.display_text.len(),
-                            live_map: Some(live_map),
+                            live_map: Some(Rc::new(live_map)),
                             shaped: Some(shaped),
                             jump_to_offset: None,
                         });
@@ -2148,7 +2222,7 @@ impl Element for EditorCanvas {
                             doc_line_start: line_start,
                             seg_byte_start: 0,
                             seg_byte_end: live_map.display_text.len(),
-                            live_map: Some(live_map),
+                            live_map: Some(Rc::new(live_map)),
                             shaped: Some(shaped),
                             jump_to_offset: None,
                         });
@@ -2225,7 +2299,7 @@ impl Element for EditorCanvas {
                             doc_line_start: line_start,
                             seg_byte_start: 0,
                             seg_byte_end: live_map.display_text.len(),
-                            live_map: Some(live_map),
+                            live_map: Some(Rc::new(live_map)),
                             shaped: Some(shaped),
                             jump_to_offset: None,
                         });
@@ -2317,7 +2391,7 @@ impl Element for EditorCanvas {
                             doc_line_start: line_start,
                             seg_byte_start: 0,
                             seg_byte_end: live_map.display_text.len(),
-                            live_map: Some(live_map),
+                            live_map: Some(Rc::new(live_map)),
                             shaped: Some(shaped),
                             jump_to_offset: None,
                         });
@@ -2441,7 +2515,7 @@ impl Element for EditorCanvas {
                             doc_line_start: line_start,
                             seg_byte_start: 0,
                             seg_byte_end: live_map.display_text.len(),
-                            live_map: Some(live_map),
+                            live_map: Some(Rc::new(live_map)),
                             shaped: Some(shaped),
                             jump_to_offset: None,
                         });
@@ -2670,7 +2744,7 @@ impl Element for EditorCanvas {
                     // Inactive normal paragraph line in Live mode: hide inline markers cleanly.
                     let use_live_inline = self.view_mode == ViewMode::Live && !line_is_active;
                     if use_live_inline {
-                        let live_map = project_inline_line(&line_text, 0);
+                        let live_map = Rc::new(project_inline_line(&line_text, 0));
                         let wrapped = wrap_byte_ranges(&live_map.display_text, max_wrap_chars);
                         for (row_idx, seg) in wrapped.into_iter().enumerate() {
                             if cursor_y > max_y {
@@ -2738,7 +2812,7 @@ impl Element for EditorCanvas {
                                     doc_line_start: line_start,
                                     seg_byte_start: seg.start,
                                     seg_byte_end: seg.end,
-                                    live_map: Some(live_map.clone()),
+                                    live_map: Some(Rc::clone(&live_map)),
                                     shaped: Some(shaped),
                                     jump_to_offset: None,
                                 });
@@ -2957,15 +3031,23 @@ impl Element for EditorCanvas {
 }
 
 impl EditorCanvas {
+    // Both literal and regex matches are ordered and non-overlapping.
+    // Retain original indices so the active result stays highlighted.
+    fn matches_in(&self, range: Range<usize>) -> impl Iterator<Item = (usize, &Range<usize>)> {
+        let first = self.find_matches.partition_point(|m| m.end <= range.start);
+        self.find_matches
+            .iter()
+            .enumerate()
+            .skip(first)
+            .take_while(move |(_, m)| m.start < range.end)
+    }
+
     fn raw_find_spans(&self, seg_doc_range: Range<usize>) -> Vec<(Range<usize>, bool)> {
         if self.find_matches.is_empty() || seg_doc_range.start >= seg_doc_range.end {
             return Vec::new();
         }
         let mut out = Vec::new();
-        for (mi, mr) in self.find_matches.iter().enumerate() {
-            if mr.end <= seg_doc_range.start || mr.start >= seg_doc_range.end {
-                continue;
-            }
+        for (mi, mr) in self.matches_in(seg_doc_range.clone()) {
             let s = mr.start.max(seg_doc_range.start) - seg_doc_range.start;
             let e = mr.end.min(seg_doc_range.end) - seg_doc_range.start;
             if s < e {
@@ -2987,10 +3069,7 @@ impl EditorCanvas {
         let line_doc_end =
             doc_line_start + live_map.display_to_doc_offset(live_map.display_text.len());
         let mut out = Vec::new();
-        for (mi, mr) in self.find_matches.iter().enumerate() {
-            if mr.end <= doc_line_start || mr.start >= line_doc_end {
-                continue;
-            }
+        for (mi, mr) in self.matches_in(doc_line_start..line_doc_end) {
             let ds = live_map.doc_to_display_offset(mr.start.saturating_sub(doc_line_start));
             let de = live_map.doc_to_display_offset(mr.end.saturating_sub(doc_line_start));
             let s = ds
@@ -3724,6 +3803,20 @@ mod tests {
     }
 
     #[test]
+    fn visible_matches_preserve_active_index_and_clip_multiline_hits() {
+        let mut b = EditorBuffer::new(1, Document::from_str_preserving("foo\nbar\nbaz\nend"));
+        b.find_matches = vec![0..3, 4..6, 6..10, 12..15];
+        b.active_match = Some(2);
+        let canvas = EditorCanvas::from_buffer(&mut b, EditorTheme::dark(), true);
+        assert_eq!(canvas.raw_find_spans(6..8), vec![(0..2, true)]);
+        assert_eq!(
+            canvas.live_find_spans(8, &project_inline_line("baz", 0), 0..3),
+            vec![(0..2, true)]
+        );
+        assert!(canvas.raw_find_spans(10..12).is_empty());
+    }
+
+    #[test]
     fn apply_find_to_runs_highlights_red_bg_white_fg() {
         let theme = EditorTheme::dark();
         let runs = vec![TextRun {
@@ -3806,6 +3899,66 @@ mod tests {
             b.doc.replace_range(from, from + len, text).unwrap();
             let fresh = LiveBlockIndex::build(b.doc.rope(), b.doc.version());
             assert_eq!(b.ensure_block_index().groups, fresh.groups);
+        }
+    }
+
+    #[test]
+    fn outline_and_blocks_match_full_scans_after_splits_joins_and_marker_edits() {
+        fn check(b: &mut EditorBuffer) {
+            let mut fresh =
+                EditorBuffer::new(2, Document::from_str_preserving(&b.doc.rope().to_string()));
+            assert_eq!(b.outline_headings(), fresh.outline_headings());
+            assert_eq!(
+                b.ensure_block_index().groups,
+                fresh.ensure_block_index().groups
+            );
+        }
+        let mut b = EditorBuffer::new(
+            1,
+            Document::from_str_preserving(
+                "prose\r\n# Title\r\n~~~rust\r\n# hidden\r\n~~~\r\n|a|b|\r\n|-|-|\r\n$$x$$\r\n# End",
+            ),
+        );
+        check(&mut b);
+        let groups = b.ensure_block_index().groups.as_ptr();
+        b.doc.replace_range(2, 2, "\n").unwrap();
+        check(&mut b);
+        assert_eq!(groups, b.ensure_block_index().groups.as_ptr());
+        b.doc.replace_range(2, 4, "").unwrap();
+        check(&mut b);
+        for (row, value) in [
+            (1, "### Nowy tytuł"),
+            (3, "# Still hidden"),
+            (1, "plain"),
+            (2, "text"),
+            (2, "~~~"),
+            (5, "new"),
+            (7, "$$"),
+            (0, "# Heading"),
+            (0, "a\nb\nc"),
+        ] {
+            let start = line_byte_start(b.doc.rope(), row);
+            let end = start + b.doc.rope().line(row).byte_len();
+            b.doc.replace_range(start, end, value).unwrap();
+            check(&mut b);
+        }
+        b.undo();
+        check(&mut b);
+        b.redo();
+        check(&mut b);
+    }
+
+    #[test]
+    fn edits_at_eof_preserve_unclosed_fences_and_trailing_blank_lines() {
+        for text in ["~~~rust\nbody\n", "~~~\ncode\n~~~\n\n", "text\n", ""] {
+            let mut b = EditorBuffer::new(1, Document::from_str_preserving(text));
+            b.move_doc_end(false);
+            b.ensure_block_index();
+            for edit in ["\n", "more", "\n", "~~~"] {
+                b.insert_text(edit);
+                let expected = LiveBlockIndex::build(b.doc.rope(), b.doc.version());
+                assert_eq!(b.ensure_block_index().groups, expected.groups);
+            }
         }
     }
 

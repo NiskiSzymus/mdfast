@@ -71,7 +71,7 @@ impl HighlightWorker {
         let _ = thread::Builder::new()
             .name("mdfast-highlight".to_owned())
             .spawn(move || {
-                let mut engine = MarkdownEngine::new();
+                let mut engine = HighlightParser::default();
                 while let Ok(mut job) = job_rx.recv() {
                     // Coalesce burst typing jobs: always parse only the latest snapshot queued.
                     while let Ok(newer) = job_rx.try_recv() {
@@ -110,7 +110,39 @@ impl HighlightWorker {
     }
 }
 
-fn compute_highlights(engine: &mut MarkdownEngine, job: HighlightJob) -> HighlightResult {
+#[derive(Default)]
+struct HighlightParser {
+    engine: MarkdownEngine,
+    parsed: Option<(u64, u64, Rope)>,
+}
+
+impl HighlightParser {
+    fn prepare(&mut self, job: &HighlightJob) -> &mut MarkdownEngine {
+        let len = job.rope.byte_len();
+        let end = if len <= MAX_FULL_PARSE_BYTES {
+            len
+        } else {
+            floor_char_boundary(&job.rope, PREFIX_HIGHLIGHT_LIMIT)
+        };
+        let source = job.rope.byte_slice(..end);
+        // A reload can reuse the same tab ID and revision. Compare the exact
+        // parser input as well, bounded by the full and prefix parsing limits.
+        if !self.parsed.as_ref().is_some_and(|(id, version, previous)| {
+            *id == job.doc_id && *version == job.version && *previous == source
+        }) {
+            // Coalescing can skip edits, so a changed snapshot needs a fresh tree.
+            self.engine.reset();
+            let snapshot = Rope::from(source);
+            self.parsed = self
+                .engine
+                .parse(&snapshot)
+                .map(|_| (job.doc_id, job.version, snapshot));
+        }
+        &mut self.engine
+    }
+}
+
+fn compute_highlights(parser: &mut HighlightParser, job: HighlightJob) -> HighlightResult {
     let total_lines = job.rope.line_len();
     let start_line = job.visible_lines.start.min(total_lines);
     let end_line = job.visible_lines.end.min(total_lines);
@@ -139,14 +171,7 @@ fn compute_highlights(engine: &mut MarkdownEngine, job: HighlightJob) -> Highlig
     let mut lines = vec![Vec::<LineSpan>::new(); end_line - start_line];
 
     if use_ts {
-        // Snapshots arrive coalesced across edits, undo/redo, and tab switches without
-        // per-edit `InputEdit` deltas, so reset before parsing to avoid stale tree offsets.
-        engine.reset();
-        if job.rope.byte_len() <= MAX_FULL_PARSE_BYTES {
-            engine.parse(&job.rope);
-        } else {
-            engine.parse_prefix(&job.rope, PREFIX_HIGHLIGHT_LIMIT);
-        }
+        let engine = parser.prepare(&job);
 
         if let Some(block_tree) = engine.block_tree() {
             let mut cursor = block_tree.walk();
@@ -386,7 +411,7 @@ mod tests {
     fn handles_multibyte_utf8_emdash_and_polish_spans() {
         let text = "## Workspace — zażółć gęślą jaźń\n- `crates/md-core` — Pure Rust.\n";
         let rope = Rope::from(text);
-        let mut engine = MarkdownEngine::new();
+        let mut engine = HighlightParser::default();
         let result = compute_highlights(
             &mut engine,
             HighlightJob {
@@ -414,8 +439,53 @@ mod tests {
     }
 
     #[test]
+    fn scrolling_reuses_the_tree_but_same_revision_reload_reparses() {
+        let mut parser = HighlightParser::default();
+        let mut job = HighlightJob {
+            doc_id: 1,
+            version: 0,
+            rope: Rope::from("# title\nplain\n"),
+            visible_lines: 0..1,
+        };
+        let original = parser.prepare(&job).block_tree().unwrap().root_node().id();
+        job.visible_lines = 1..2;
+        assert_eq!(
+            parser.prepare(&job).block_tree().unwrap().root_node().id(),
+            original
+        );
+        job.rope = Rope::from("a title\n# two\n");
+        let result = compute_highlights(&mut parser, job);
+        assert!(
+            result.lines[0]
+                .iter()
+                .any(|span| span.kind == TokenKind::Heading)
+        );
+    }
+
+    #[test]
+    fn prefix_cache_ends_on_a_utf8_boundary() {
+        let text = format!(
+            "{}💡{}",
+            "a".repeat(PREFIX_HIGHLIGHT_LIMIT - 1),
+            "x".repeat(MAX_FULL_PARSE_BYTES)
+        );
+        let mut parser = HighlightParser::default();
+        let job = HighlightJob {
+            doc_id: 1,
+            version: 1,
+            rope: Rope::from(text),
+            visible_lines: 0..1,
+        };
+        parser.prepare(&job);
+        assert_eq!(
+            parser.parsed.unwrap().2.byte_len(),
+            PREFIX_HIGHLIGHT_LIMIT - 1
+        );
+    }
+
+    #[test]
     fn switching_and_shrinking_documents_never_uses_stale_tree() {
-        let mut engine = MarkdownEngine::new();
+        let mut engine = HighlightParser::default();
         let longer =
             Rope::from("# Longer Heading\n\nParagraph with **bold** text and extra bytes.\n");
         let r1 = compute_highlights(

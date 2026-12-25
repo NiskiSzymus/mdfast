@@ -3,6 +3,59 @@ use super::{EditorBuffer, Selection, ViewMode};
 use regex::RegexBuilder;
 pub(super) const DISPLAY_MATCH_LIMIT: usize = 10_000;
 
+fn collect_literal(
+    text: crop::RopeSlice<'_>,
+    mut base: usize,
+    query: &str,
+    case_sensitive: bool,
+    limit: usize,
+    matches: &mut Vec<std::ops::Range<usize>>,
+) {
+    let folded = (!case_sensitive).then(|| query.to_lowercase());
+    let mut line = String::with_capacity(256);
+    let mut lower = String::with_capacity(256);
+    for raw in text.raw_lines() {
+        let start = base;
+        base += raw.byte_len();
+        line.clear();
+        for chunk in raw.chunks() {
+            line.push_str(chunk);
+        }
+        if line.ends_with('\n') {
+            line.pop();
+            if line.ends_with('\r') {
+                line.pop();
+            }
+        }
+        let (haystack, needle) = match folded.as_deref() {
+            None => (line.as_str(), query),
+            Some(needle) if line.is_ascii() => {
+                line.make_ascii_lowercase();
+                (line.as_str(), needle)
+            }
+            Some(needle) => {
+                lower.clear();
+                lower.extend(line.chars().flat_map(char::to_lowercase));
+                // Preserve the existing fallback when case conversion changes byte length.
+                if lower.len() == line.len() {
+                    (lower.as_str(), needle)
+                } else {
+                    (line.as_str(), query)
+                }
+            }
+        };
+        for (pos, _) in haystack.match_indices(needle) {
+            let end = pos + needle.len();
+            if line.is_char_boundary(pos) && line.is_char_boundary(end) {
+                matches.push(start + pos..start + end);
+                if matches.len() == limit {
+                    return;
+                }
+            }
+        }
+    }
+}
+
 impl EditorBuffer {
     pub fn set_line_ending(&mut self, ending: md_core::LineEnding) {
         if self.read_only {
@@ -136,7 +189,15 @@ impl EditorBuffer {
 
     pub(super) fn refresh_find_if_active(&mut self) {
         if !self.find_query.is_empty() {
-            self.recompute_find_matches();
+            // A capped list may have undisplayed hits that need to move into view.
+            if !self.find_regex
+                && self.find_matches.len() < DISPLAY_MATCH_LIMIT
+                && let Some(change) = self.doc.change_since(self.find_version)
+            {
+                self.update_literal_matches(change);
+            } else {
+                self.recompute_find_matches();
+            }
             if self.find_matches.is_empty() {
                 self.active_match = None;
             } else if let Some(idx) = self.active_match {
@@ -183,72 +244,44 @@ impl EditorBuffer {
             return;
         }
 
-        // Stream line-by-line so literal Find never allocates a full-document String per keystroke.
         let rope = self.doc.rope();
-        let total = rope.line_len();
-        let mut line_buf = String::with_capacity(256);
+        collect_literal(
+            rope.byte_slice(..),
+            0,
+            &self.find_query,
+            self.find_case_sensitive,
+            limit,
+            &mut self.find_matches,
+        );
+    }
 
-        if self.find_case_sensitive {
-            let needle = &self.find_query;
-            let step = needle.len().max(1);
-            for line_idx in 0..total {
-                crate::read_rope_line_into(rope, line_idx, &mut line_buf);
-                let line_start = rope.byte_of_line(line_idx);
-                let mut offset = 0usize;
-                while let Some(pos) = line_buf[offset..].find(needle) {
-                    let s = offset + pos;
-                    let e = s + needle.len();
-                    self.find_matches.push((line_start + s)..(line_start + e));
-                    if self.find_matches.len() >= limit {
-                        return;
-                    }
-                    offset = s + step;
-                }
-            }
-            return;
-        }
-
-        let needle = self.find_query.to_lowercase();
-        let needle_bytes = needle.len();
-        if needle_bytes == 0 {
-            return;
-        }
-        let mut lower_buf = String::with_capacity(256);
-        for line_idx in 0..total {
-            crate::read_rope_line_into(rope, line_idx, &mut line_buf);
-            let line_start = rope.byte_of_line(line_idx);
-            lower_buf.clear();
-            for ch in line_buf.chars() {
-                for lc in ch.to_lowercase() {
-                    lower_buf.push(lc);
-                }
-            }
-            if lower_buf.len() == line_buf.len() {
-                let mut offset = 0usize;
-                while let Some(pos) = lower_buf[offset..].find(&needle) {
-                    let s = offset + pos;
-                    let e = s + needle_bytes;
-                    if line_buf.is_char_boundary(s) && line_buf.is_char_boundary(e) {
-                        self.find_matches.push((line_start + s)..(line_start + e));
-                        if self.find_matches.len() >= limit {
-                            return;
-                        }
-                    }
-                    offset = s + needle_bytes.max(1);
-                }
-            } else {
-                let mut offset = 0usize;
-                while let Some(pos) = line_buf[offset..].find(&self.find_query) {
-                    let s = offset + pos;
-                    let e = s + self.find_query.len();
-                    self.find_matches.push((line_start + s)..(line_start + e));
-                    if self.find_matches.len() >= limit {
-                        return;
-                    }
-                    offset = s + self.find_query.len().max(1);
-                }
+    fn update_literal_matches(&mut self, change: md_core::DocumentChange) {
+        // Literal searches never span lines. Re-scan whole affected rows so that
+        // changes to non-overlapping matches within a row are handled correctly.
+        let rope = self.doc.rope();
+        let start = super::line_byte_start(rope, change.start_point.row);
+        let end = super::line_byte_start(rope, change.new_end_point.row + 1);
+        let old_end = end - change.new_end_byte + change.old_end_byte;
+        let first = self.find_matches.partition_point(|m| m.start < start);
+        let after = self.find_matches.partition_point(|m| m.start < old_end);
+        let mut updated = Vec::new();
+        collect_literal(
+            rope.byte_slice(start..end),
+            start,
+            &self.find_query,
+            self.find_case_sensitive,
+            DISPLAY_MATCH_LIMIT - first,
+            &mut updated,
+        );
+        if end != old_end {
+            for m in &mut self.find_matches[after..] {
+                m.start = m.start - old_end + end;
+                m.end = m.end - old_end + end;
             }
         }
+        self.find_matches.splice(first..after, updated);
+        self.find_matches.truncate(DISPLAY_MATCH_LIMIT);
+        self.find_version = self.doc.version();
     }
 
     fn jump_to_match(&mut self, idx: usize) {
@@ -267,5 +300,64 @@ impl EditorBuffer {
                 .line_of_byte(range.start.min(self.doc.byte_len()));
             self.center_line_in_viewport(target_line);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use md_core::Document;
+
+    #[test]
+    fn literal_updates_match_full_scans_across_splits_joins_and_undo() {
+        for sensitive in [false, true] {
+            let mut b =
+                EditorBuffer::new(1, Document::from_str_preserving("Żółć\r\nżÓŁĆ\nŻółć\r\n"));
+            b.find_case_sensitive = sensitive;
+            b.set_find_query("Żółć".into());
+            assert_eq!(
+                b.find_matches,
+                if sensitive {
+                    vec![0..8, 19..27]
+                } else {
+                    vec![0..8, 10..18, 19..27]
+                }
+            );
+            for (start, end, text) in [
+                (0, 0, "猫\n"),
+                (0, 5, ""),
+                (8, 10, ""),
+                (0, 0, "Żółć\nŻółć\n"),
+            ] {
+                b.doc.replace_range(start, end, text).unwrap();
+                b.refresh_find_if_active();
+                let updated = b.find_matches.clone();
+                b.recompute_find_matches();
+                assert_eq!(updated, b.find_matches);
+            }
+            b.undo();
+            let updated = b.find_matches.clone();
+            b.recompute_find_matches();
+            assert_eq!(updated, b.find_matches);
+            b.move_doc_end(false);
+            b.insert_text("Żółć");
+            assert_eq!(b.find_matches.last().unwrap().end, b.doc.byte_len());
+        }
+    }
+
+    #[test]
+    fn capped_results_refill_after_deletion() {
+        let mut b = EditorBuffer::new(
+            1,
+            Document::from_str_preserving(&"x\n".repeat(DISPLAY_MATCH_LIMIT + 1)),
+        );
+        b.set_find_query("x".into());
+        b.insert_text("a");
+        assert_eq!(b.find_matches.len(), DISPLAY_MATCH_LIMIT);
+        assert_eq!(b.find_matches[0], 2..3);
+        assert_eq!(
+            b.find_matches.last().unwrap().start,
+            2 * DISPLAY_MATCH_LIMIT
+        );
     }
 }

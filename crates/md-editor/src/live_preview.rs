@@ -65,9 +65,8 @@ impl LiveLineMap {
 
     pub fn doc_to_display_offset(&self, doc_byte: usize) -> usize {
         self.display_to_doc
-            .iter()
-            .position(|&d| d >= doc_byte)
-            .unwrap_or(self.display_text.len())
+            .partition_point(|&d| d < doc_byte)
+            .min(self.display_text.len())
     }
 }
 

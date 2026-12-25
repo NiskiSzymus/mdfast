@@ -145,13 +145,12 @@ impl ImageCache {
         }
     }
 
-    /// Returns `true` when any image download, decode, or deferred SVG retry is in flight.
+    /// Font loading is polled separately. An off-screen SVG waiting for a future
+    /// paint is not an active download and must not keep the UI on the fast timer.
     pub fn has_pending(&self) -> bool {
-        !self.pending_svg_keys.is_empty()
-            || self
-                .entries
-                .values()
-                .any(|e| matches!(e, CacheEntry::Loading))
+        self.entries
+            .values()
+            .any(|e| matches!(e, CacheEntry::Loading))
     }
 
     /// Drains completed background image loads into the GPU texture cache.
@@ -742,6 +741,15 @@ mod tests {
             resolve_local_image_path("//attacker/share/img.png", Some(base)),
             None
         );
+    }
+
+    #[test]
+    fn deferred_svg_does_not_keep_an_idle_window_polling() {
+        let mut cache = ImageCache::new();
+        cache.pending_svg_keys.insert(1);
+        assert!(!cache.has_pending());
+        cache.entries.insert(1, CacheEntry::Loading);
+        assert!(cache.has_pending());
     }
 
     #[test]
