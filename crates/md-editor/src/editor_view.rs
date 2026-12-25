@@ -328,6 +328,10 @@ impl EditorBuffer {
         }
     }
 
+    pub fn set_diagram_cache(&mut self, cache: Rc<RefCell<DiagramCache>>) {
+        self.diagrams = cache;
+    }
+
     pub fn set_image_cache(&mut self, cache: Rc<RefCell<ImageCache>>) {
         self.images = cache;
     }
@@ -1552,14 +1556,14 @@ impl Element for EditorCanvas {
                             &body_text,
                             self.theme.is_dark,
                         );
-                        let rendered =
-                            self.diagrams.borrow_mut().get_or_render_with(key, 2.0, || {
-                                if is_mermaid {
-                                    render_mermaid_svg(&body_text, self.theme.is_dark)
-                                } else {
-                                    Some(render_math_svg(&body_text, self.theme.is_dark))
-                                }
-                            });
+                        let dark = self.theme.is_dark;
+                        let rendered = self.diagrams.borrow_mut().request(key, cx, move || {
+                            if is_mermaid {
+                                render_mermaid_svg(&body_text, dark)
+                            } else {
+                                Some(render_math_svg(&body_text, dark))
+                            }
+                        });
                         if let Some(cached) = rendered {
                             let max_w = f32::from(content_width).max(120.0);
                             let scale = (max_w / cached.width as f32).min(1.0);

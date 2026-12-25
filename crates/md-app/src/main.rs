@@ -362,6 +362,7 @@ struct WorkspaceView {
     last_session_sig: SessionSignature,
     pending_write: Option<mpsc::Receiver<BackupResult>>,
     image_cache: Rc<RefCell<ImageCache>>,
+    diagram_cache: Rc<RefCell<DiagramCache>>,
     remote_image_policy: RemoteImagePolicy,
     remote_image_policy_ready: bool,
     saw_font_db_ready: bool,
@@ -443,6 +444,7 @@ impl WorkspaceView {
             last_session_sig: Vec::new(),
             pending_write: None,
             image_cache: Rc::new(RefCell::new(ImageCache::new())),
+            diagram_cache: Rc::new(RefCell::new(DiagramCache::new())),
             remote_image_policy: RemoteImagePolicy::ClickToLoad,
             remote_image_policy_ready: exit_after_frame1,
             saw_font_db_ready: DiagramCache::is_font_db_ready(),
@@ -557,6 +559,10 @@ impl WorkspaceView {
                             changed = true;
                         }
 
+                        if view.diagram_cache.borrow_mut().poll_ready() {
+                            changed = true;
+                        }
+
                         if view.image_cache.borrow_mut().poll_ready() {
                             changed = true;
                         }
@@ -592,6 +598,7 @@ impl WorkspaceView {
                         }
                         stay_active |= changed
                             || view.pending_session_restore
+                            || view.diagram_cache.borrow().has_pending()
                             || view.image_cache.borrow().has_pending();
 
                         if changed {
@@ -632,6 +639,7 @@ impl WorkspaceView {
         self.next_doc_id += 1;
         let mut buf = EditorBuffer::new(id, doc);
         buf.set_image_cache(Rc::clone(&self.image_cache));
+        buf.set_diagram_cache(Rc::clone(&self.diagram_cache));
         buf.remote_image_policy = self.remote_image_policy;
         buf.remote_image_policy_ready = self.remote_image_policy_ready;
         buf.soft_wrap = self.pref_soft_wrap;
