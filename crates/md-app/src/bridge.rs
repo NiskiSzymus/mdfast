@@ -67,6 +67,7 @@ impl Worker {
 pub struct Bridge {
     worker: Option<Worker>,
     panel: Option<Panel>,
+    pub comment: Option<String>,
     tabs: BTreeMap<String, (u64, u64)>,
 }
 
@@ -94,6 +95,7 @@ impl Bridge {
             self.tabs.remove(&id);
             if self.panel.as_ref().is_some_and(|p| p.id == id) {
                 self.panel = None;
+                self.comment = None;
             }
             let _ = self.submit(Event::Closed(id), None);
         }
@@ -152,7 +154,15 @@ impl WorkspaceView {
                 changed = true;
                 continue;
             }
-            if let Some(panel) = reply.panel {
+            // A background edit only refreshes its visible panel. Do not reopen
+            // a dismissed panel or steal a comment draft from a different tab.
+            if let Some(panel) = reply.panel
+                && (!reply.refresh_only
+                    || self.bridge.panel.as_ref().is_some_and(|p| p.id == panel.id))
+            {
+                if self.bridge.panel.as_ref().is_none_or(|p| p.id != panel.id) {
+                    self.bridge.comment = None;
+                }
                 self.bridge.panel = Some(panel);
             }
             if let Some(message) = reply.message {
@@ -183,11 +193,22 @@ impl WorkspaceView {
                 content,
             } => {
                 if let Some(path) = path {
+                    let recent = std::mem::take(&mut self.recent_files);
                     self.open_path(&path);
+                    self.recent_files = recent;
                     let Some(idx) = open_tab_for(&self.tabs, &path) else {
                         let _ = self.bridge.submit(Event::Closed(id), None);
                         return Err("Cannot open Markdown file".into());
                     };
+                    if self
+                        .bridge
+                        .tabs
+                        .values()
+                        .any(|(tab, _)| *tab == self.tabs[idx].id)
+                    {
+                        let _ = self.bridge.submit(Event::Closed(id), None);
+                        return Err("This document is already attached.".into());
+                    }
                     self.active_tab = idx;
                 } else {
                     let mut buf = self.make_buffer(Document::new_empty());
@@ -197,8 +218,12 @@ impl WorkspaceView {
                     let _ = buf
                         .doc
                         .set_selection(md_core::Selection { anchor: 0, head: 0 });
-                    self.tabs.push(buf);
-                    self.active_tab = self.tabs.len() - 1;
+                    if self.is_single_untouched_empty() {
+                        self.tabs[0] = buf;
+                    } else {
+                        self.tabs.push(buf);
+                        self.active_tab = self.tabs.len() - 1;
+                    }
                 }
                 self.active_tab_mut().remote_image_policy = RemoteImagePolicy::ClickToLoad;
                 let tab = self.active_tab();
@@ -236,6 +261,7 @@ impl WorkspaceView {
                 buf.title_override = Some(title);
                 buf.read_only = true;
                 buf.view_mode = ViewMode::Raw;
+                buf.soft_wrap = false;
                 buf.remote_image_policy = RemoteImagePolicy::ClickToLoad;
                 self.tabs.push(buf);
                 self.active_tab = self.tabs.len() - 1;
@@ -246,7 +272,47 @@ impl WorkspaceView {
         Ok(())
     }
 
+    pub fn handle_review_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+        let key = &event.keystroke;
+        if key.modifiers.control
+            && key.modifiers.shift
+            && key.key == "m"
+            && self
+                .bridge
+                .panel
+                .as_ref()
+                .is_some_and(|p| p.buttons.iter().any(|b| b.0 == "comment"))
+        {
+            self.bridge_action("comment".into(), cx);
+            return true;
+        }
+        let Some(comment) = &mut self.bridge.comment else {
+            return false;
+        };
+        match key.key.as_str() {
+            "escape" => self.bridge.comment = None,
+            "enter" => self.bridge_action("save-comment".into(), cx),
+            "backspace" => {
+                comment.pop();
+            }
+            _ if !key.modifiers.control && !key.modifiers.alt => {
+                if let Some(text) = &key.key_char
+                    && !text.chars().any(char::is_control)
+                    && comment.len() + text.len() <= 2048
+                {
+                    comment.push_str(text);
+                }
+            }
+            _ => {}
+        }
+        cx.notify();
+        true
+    }
+
     fn bridge_action(&mut self, action: String, cx: &mut Context<Self>) {
+        if action != "save-comment" {
+            self.bridge.comment = None;
+        }
         if action == "hide" {
             self.bridge.panel = None;
         } else if action == "workspace" {
@@ -266,6 +332,17 @@ impl WorkspaceView {
                     return;
                 }
                 let doc = &self.tabs[idx].doc;
+                if action == "comment" {
+                    self.bridge.comment = Some(String::new());
+                    cx.notify();
+                    return;
+                }
+                if matches!(action.as_str(), "approve" | "approve-share") && doc.disk_changed() {
+                    self.status_message =
+                        Some("Resolve the external change before approving.".into());
+                    cx.notify();
+                    return;
+                }
                 if doc.byte_len() > MAX_DOCUMENT && action != "detach" {
                     self.status_message = Some("Review limit is 1 MiB.".into());
                     cx.notify();
@@ -276,12 +353,26 @@ impl WorkspaceView {
                     selection = doc.selection().range();
                 }
             }
+            if let Some((_, version)) = self.bridge.tabs.get_mut(&id)
+                && let Some(worker) = &self.bridge.worker
+                && *version != self.tabs[self.active_tab].doc.version()
+                && worker
+                    .tx
+                    .try_send((Event::Changed(id.clone()), None))
+                    .is_ok()
+            {
+                *version = self.tabs[self.active_tab].doc.version();
+            }
             let event = Event::Action {
                 id,
-                action,
+                action: if action == "save-comment" {
+                    "comment".into()
+                } else {
+                    action
+                },
                 text,
                 selection,
-                comment: String::new(),
+                comment: self.bridge.comment.take().unwrap_or_default(),
             };
             self.status_message = self.bridge.submit(event, None).err();
         }
@@ -311,6 +402,15 @@ impl WorkspaceView {
             );
         }
         let mut actions = panel.buttons.clone();
+        if let Some(input) = &self.bridge.comment {
+            surface = surface.child(
+                div()
+                    .py(px(8.))
+                    .text_color(theme.accent)
+                    .child(format!("Comment · Enter to save, Esc to cancel\n{input}│")),
+            );
+            actions = vec![("save-comment".into(), "Save draft".into())];
+        }
         if !panel.id.is_empty() {
             actions.push(("workspace".into(), "AI Workspace".into()));
         }

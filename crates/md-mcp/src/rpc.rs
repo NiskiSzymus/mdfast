@@ -45,6 +45,42 @@ pub(super) fn tools() -> Vec<Value> {
         &[],
         json!({}),
     );
+    for (name, description) in [
+        (
+            "request_review",
+            "Ask for review. Wait for explicit approval of the current revision before proceeding.",
+        ),
+        (
+            "get_review_status",
+            "Read this document's current review decision.",
+        ),
+        (
+            "get_comments",
+            "Read comments and selected quotes submitted by the reviewer.",
+        ),
+        (
+            "get_document",
+            "Read only the snapshot explicitly shared by the reviewer.",
+        ),
+        (
+            "get_changes",
+            "Compare the last two explicitly shared snapshots.",
+        ),
+    ] {
+        add(name, description, &["document_id"], common.clone());
+    }
+    add(
+        "resolve_comment",
+        "Mark one submitted comment as addressed.",
+        &["document_id", "comment_id"],
+        json!({"document_id":string,"comment_id":string}),
+    );
+    add(
+        "update_document",
+        "Propose revised Markdown against the latest revision. The user decides whether to apply it.",
+        &["document_id", "revision", "content"],
+        json!({"document_id":string,"revision":{"type":"integer"},"content":content}),
+    );
     tools
 }
 

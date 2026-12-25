@@ -56,7 +56,7 @@ fn main() -> io::Result<()> {
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
     if std::env::args_os().nth(1).as_deref() == Some(HOST_ARG.as_ref()) {
-        let mut state = host::Host::default();
+        let mut state = host::Host::local();
         while let Some(raw) = line(&mut input, MAX_LINE)? {
             let event: Event = serde_json::from_str(&raw)?;
             send(&mut output, &state.handle(event))?;
