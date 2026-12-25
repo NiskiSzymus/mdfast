@@ -3925,10 +3925,13 @@ dependencies = [
 name = "md-mcp"
 version = "0.4.0"
 dependencies = [
+ "dirs 6.0.0",
  "md-bridge",
  "md-ipc",
  "serde",
  "serde_json",
+ "similar",
+ "tempfile",
  "uuid",
 ]
 

@@ -1,22 +1,28 @@
 use super::*;
+mod archive;
+mod review;
 use md_bridge::{Effect, MAX_DOCUMENT, Panel, Reply};
+use review::Review;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 #[derive(Default)]
 pub struct Host {
     documents: BTreeMap<String, Shared>,
+    archive: Option<archive::Archive>,
 }
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 struct Shared {
     id: String,
+    #[serde(skip)]
     session: String,
     agent: String,
     project: String,
     kind: String,
     title: String,
     path: Option<PathBuf>,
+    review: Review,
 }
 
 fn label(value: &Value, default: &str) -> String {
@@ -55,23 +61,44 @@ fn markdown_path(raw: &str) -> Result<PathBuf, String> {
 
 impl Shared {
     fn info(&self) -> Value {
-        json!({"document_id":self.id,"title":self.title,"kind":self.kind,"project":self.project})
+        json!({"document_id":self.id,"title":self.title,"kind":self.kind,"project":self.project,"review":self.review.status()})
     }
     fn panel(&self) -> Panel {
-        Panel {
+        let mut panel = Panel {
             id: self.id.clone(),
             heading: format!("{} / {}", self.agent, self.title),
-            lines: vec![
-                format!("{} · {}", self.project, self.kind),
-                "Open only".into(),
-            ],
-            buttons: vec![("detach".into(), "Detach".into())],
-        }
+            lines: vec![format!("{} · {}", self.project, self.kind)],
+            ..Panel::default()
+        };
+        self.review.render(&mut panel);
+        panel.buttons.push(("detach".into(), "Detach".into()));
+        panel
     }
 }
 
 impl Host {
+    pub fn local() -> Self {
+        Self {
+            archive: dirs::config_dir().map(|root| archive::Archive::new(root.join("mdfast/ai"))),
+            ..Self::default()
+        }
+    }
+
     pub fn handle(&mut self, event: Event) -> Reply {
+        let persist = matches!(&event, Event::Action { .. } | Event::Call(_));
+        let mut reply = self.dispatch(event);
+        if persist
+            && let Some(panel) = &reply.panel
+            && let Some(doc) = self.documents.get(&panel.id)
+            && let Some(archive) = &mut self.archive
+            && let Err(e) = archive.save(doc)
+        {
+            reply.message = Some(format!("Review backup failed: {e}"));
+        }
+        reply
+    }
+
+    fn dispatch(&mut self, event: Event) -> Reply {
         match event {
             Event::Call(raw) => {
                 let mut reply = Reply::default();
@@ -92,15 +119,40 @@ impl Host {
                 self.documents.remove(&id);
                 Reply::default()
             }
-            Event::Changed(_) => Reply::default(),
-            Event::Action { id, action, .. } => {
+            Event::Changed(id) => {
+                if let Some(doc) = self.documents.get_mut(&id) {
+                    doc.review.changed();
+                    return Reply {
+                        refresh_only: true,
+                        panel: Some(doc.panel()),
+                        ..Reply::default()
+                    };
+                }
+                Reply::default()
+            }
+            Event::Action {
+                id,
+                action,
+                text,
+                selection,
+                comment,
+            } => {
                 let mut reply = Reply::default();
+                if action.starts_with("archive-") {
+                    return self.archive_action(&action);
+                }
                 if action == "detach" {
                     self.documents.remove(&id);
                     reply.effect = Some(Effect::Detach(id));
                     reply.panel = Some(self.workspace());
                 } else if let Some(doc) = self.documents.get(&action) {
                     reply.effect = Some(Effect::Focus(action));
+                    reply.panel = Some(doc.panel());
+                } else if let Some(doc) = self.documents.get_mut(&id) {
+                    match doc.review.action(&id, &action, text, selection, comment) {
+                        Ok(effect) => reply.effect = effect,
+                        Err(message) => reply.message = Some(message),
+                    }
                     reply.panel = Some(doc.panel());
                 }
                 reply
@@ -117,6 +169,9 @@ impl Host {
             ],
             ..Panel::default()
         };
+        if let Some(archive) = &self.archive {
+            archive.buttons(&mut panel);
+        }
         for doc in self.documents.values() {
             panel.buttons.push((
                 doc.id.clone(),
@@ -132,7 +187,7 @@ impl Host {
             "mdfast_list_documents" => Ok(json!(
                 self.documents
                     .values()
-                    .filter(|d| d.session == call.session)
+                    .filter(|d| !d.session.is_empty() && d.session == call.session)
                     .map(Shared::info)
                     .collect::<Vec<_>>()
             )),
@@ -167,7 +222,7 @@ impl Host {
                     .map(|s| s.to_string_lossy().to_string())
                     .unwrap_or_else(|| label(&args["title"], "Plan.md"));
                 let id = Uuid::new_v4().to_string();
-                let doc = Shared {
+                let mut doc = Shared {
                     id: id.clone(),
                     session: call.session,
                     agent: call.agent,
@@ -175,7 +230,11 @@ impl Host {
                     kind: label(&args["kind"], "Markdown"),
                     title: title.clone(),
                     path: path.clone(),
+                    review: Review::default(),
                 };
+                if path.is_none() {
+                    doc.review.remember(content);
+                }
                 reply.effect = Some(Effect::Open {
                     id: id.clone(),
                     path,
@@ -191,8 +250,8 @@ impl Host {
                 let id = args["document_id"].as_str().ok_or("Missing document_id")?;
                 let doc = self
                     .documents
-                    .get(id)
-                    .filter(|d| d.session == call.session)
+                    .get_mut(id)
+                    .filter(|d| !d.session.is_empty() && d.session == call.session)
                     .ok_or("Document unavailable")?;
                 match call.tool.as_str() {
                     "mdfast_focus_document" => {
@@ -205,7 +264,19 @@ impl Host {
                         reply.effect = Some(Effect::Detach(id.into()));
                         Ok(json!({"detached":true}))
                     }
-                    _ => Err("Unsupported tool".into()),
+                    tool => {
+                        let outcome = doc.review.call(tool, args)?;
+                        if matches!(
+                            tool,
+                            "mdfast_request_review"
+                                | "mdfast_update_document"
+                                | "mdfast_resolve_comment"
+                        ) {
+                            reply.panel = Some(doc.panel());
+                            reply.effect = Some(Effect::Focus(id.into()));
+                        }
+                        Ok(outcome)
+                    }
                 }
             }
         }

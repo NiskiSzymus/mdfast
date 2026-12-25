@@ -55,6 +55,8 @@ pub struct Panel {
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Reply {
+    #[serde(default)]
+    pub refresh_only: bool,
     pub result: Option<String>,
     pub effect: Option<Effect>,
     pub panel: Option<Panel>,
