@@ -3872,10 +3872,19 @@ name = "md-app"
 version = "0.4.0"
 dependencies = [
  "gpui-kit",
+ "md-bridge",
  "md-core",
  "md-editor",
  "md-ipc",
  "notify",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "md-bridge"
+version = "0.4.0"
+dependencies = [
  "serde",
  "serde_json",
 ]
@@ -3910,6 +3919,21 @@ name = "md-ipc"
 version = "0.4.0"
 dependencies = [
  "interprocess",
+]
+
+[[package]]
+name = "md-mcp"
+version = "0.4.0"
+dependencies = [
+ "dirs 6.0.0",
+ "md-bridge",
+ "md-ipc",
+ "serde",
+ "serde_json",
+ "similar",
+ "tempfile",
+ "toml_edit 0.22.27",
+ "uuid",
 ]
 
 [[package]]

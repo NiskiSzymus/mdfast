@@ -4,6 +4,8 @@ members = [
     "crates/md-ipc",
     "crates/md-editor",
     "crates/md-app",
+    "crates/md-bridge",
+    "crates/md-mcp",
 ]
 resolver = "2"
 
@@ -29,6 +31,7 @@ tree-sitter-md = "0.5"
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip"] }
 interprocess = "2"
 md-core = { path = "crates/md-core" }
+md-bridge = { path = "crates/md-bridge" }
 md-ipc = { path = "crates/md-ipc" }
 md-editor = { path = "crates/md-editor" }
 

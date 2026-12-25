@@ -1,5 +1,6 @@
 #![cfg_attr(all(target_os = "windows", not(test)), windows_subsystem = "windows")]
 
+mod bridge;
 mod session;
 mod tab_strip;
 mod watcher;
@@ -146,6 +147,7 @@ enum FindField {
 
 #[derive(Clone, Copy)]
 enum PaletteCommand {
+    Integrations,
     NewTab,
     OpenFile,
     OpenFolder,
@@ -180,6 +182,7 @@ enum PaletteCommand {
 
 impl PaletteCommand {
     const ALL: &'static [(Self, &'static str, &'static str)] = &[
+        (Self::Integrations, "AI: Integrations and Workspace", ""),
         (Self::NewTab, "File: New Tab", "Ctrl+T"),
         (Self::OpenFile, "File: Open File...", "Ctrl+O"),
         (Self::OpenRecent, "File: Open Recent...", ""),
@@ -319,6 +322,7 @@ enum PendingAction {
 }
 
 struct WorkspaceView {
+    bridge: bridge::Bridge,
     tabs: Vec<EditorBuffer>,
     active_tab: usize,
     next_doc_id: u64,
@@ -402,6 +406,7 @@ impl WorkspaceView {
         let had_cli_files = !initial_files.is_empty();
 
         let mut view = Self {
+            bridge: bridge::Bridge::default(),
             tabs: Vec::new(),
             active_tab: 0,
             next_doc_id: 1,
@@ -499,6 +504,7 @@ impl WorkspaceView {
                         // Restore previous Notepad++-style session cleanly AFTER Frame 1.
                         if view.pending_session_restore && view.reported_frame1 {
                             view.pending_session_restore = false;
+                            view.bridge.available = bridge::installed();
                             let restored = view.restore_session_tabs();
                             if restored {
                                 view.request_active_highlight();
@@ -559,6 +565,9 @@ impl WorkspaceView {
                             }
                         }
 
+                        if !view.pending_session_restore {
+                            changed |= view.poll_bridge(cx);
+                        }
                         if !view.saw_font_db_ready && DiagramCache::is_font_db_ready() {
                             view.saw_font_db_ready = true;
                             view.cached_editor = None;
@@ -605,6 +614,7 @@ impl WorkspaceView {
                             stay_active = true;
                         }
                         stay_active |= changed
+                            || view.bridge.has_pending()
                             || view.pending_session_restore
                             || view.diagram_cache.borrow().has_pending()
                             || view.image_cache.borrow().has_pending();
@@ -1146,6 +1156,7 @@ impl WorkspaceView {
             return;
         }
         let closed_id = self.tabs[idx].id;
+        self.bridge.close(closed_id);
         if self.pending_action.is_some_and(|(id, _)| id == closed_id) {
             self.pending_action = None;
         }
@@ -1339,11 +1350,24 @@ impl WorkspaceView {
         .detach();
     }
 
+    fn toggle_palette(&mut self) {
+        self.palette_open = !self.palette_open;
+        if self.palette_open {
+            self.bridge.available = bridge::installed();
+        }
+        self.palette_query.clear();
+        self.palette_selected = 0;
+        self.palette_scroll = 0;
+    }
+
     fn filtered_palette_commands(&self) -> Vec<(PaletteCommand, &'static str, &'static str)> {
         let q = self.palette_query.to_lowercase();
         PaletteCommand::ALL
             .iter()
             .copied()
+            .filter(|(cmd, _, _)| {
+                !matches!(cmd, PaletteCommand::Integrations) || self.bridge.available
+            })
             .filter(|(_, label, _)| q.is_empty() || label.to_lowercase().contains(&q))
             .collect()
     }
@@ -1356,6 +1380,7 @@ impl WorkspaceView {
         self.palette_scroll = 0;
 
         match cmd {
+            PaletteCommand::Integrations => self.bridge.workspace(&mut self.status_message),
             PaletteCommand::NewTab => {
                 self.push_new_empty_tab();
                 self.request_active_highlight();
@@ -1475,6 +1500,9 @@ impl WorkspaceView {
         let alt = ks.modifiers.alt;
         let shift = ks.modifiers.shift;
 
+        if self.handle_review_key(event, cx) {
+            return;
+        }
         // Recent Files keyboard routing
         if self.recent_open && !alt {
             let count = self.recent_files.len();
@@ -1964,7 +1992,7 @@ impl Render for WorkspaceView {
         }
 
         let theme = self.theme;
-        let is_focused = !self.palette_open;
+        let is_focused = !self.palette_open && self.bridge.comment.is_none();
         let active_idx = self.active_tab;
 
         let tab_count = self.tabs.len();
@@ -2908,6 +2936,23 @@ impl Render for WorkspaceView {
                     .flex()
                     .flex_row()
                     .gap(px(14.0))
+                    .when(self.bridge.available, |el| {
+                        el.child(
+                            div()
+                                .id("open-integrations")
+                                .cursor_pointer()
+                                .text_color(theme.accent)
+                                .hover(|style| style.text_color(theme.fg))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|view, _, _, cx| {
+                                        view.bridge.workspace(&mut view.status_message);
+                                        cx.notify();
+                                    }),
+                                )
+                                .child("AI Integrations"),
+                        )
+                    })
                     .child(
                         div()
                             .id("open-palette")
@@ -2916,10 +2961,7 @@ impl Render for WorkspaceView {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|view, _, _, cx| {
-                                    view.palette_open = !view.palette_open;
-                                    view.palette_query.clear();
-                                    view.palette_selected = 0;
-                                    view.palette_scroll = 0;
+                                    view.toggle_palette();
                                     cx.notify();
                                 }),
                             )
@@ -3010,6 +3052,7 @@ impl Render for WorkspaceView {
                     .when(self.active_tab().read_only, |el| el.child("Read-only")),
             );
 
+        let panel = self.bridge_panel(cx);
         let show_caret = is_focused && !self.active_tab().read_only;
         let canvas = self.editor_layer(show_caret, cx);
 
@@ -3106,10 +3149,7 @@ impl Render for WorkspaceView {
                 cx.notify();
             }))
             .on_action(cx.listener(|view, _: &ToggleCommandPalette, _, cx| {
-                view.palette_open = !view.palette_open;
-                view.palette_query.clear();
-                view.palette_selected = 0;
-                view.palette_scroll = 0;
+                view.toggle_palette();
                 cx.notify();
             }))
             .on_action(cx.listener(|view, _: &ToggleWrap, _, cx| {
@@ -3244,7 +3284,11 @@ impl Render for WorkspaceView {
                 if let Some(item) = cx.read_from_clipboard()
                     && let Some(text) = item.text()
                 {
-                    if view.palette_open {
+                    if let Some(comment) = &mut view.bridge.comment {
+                        if comment.len() + text.len() <= 2048 {
+                            comment.push_str(&text);
+                        }
+                    } else if view.palette_open {
                         view.palette_edit.insert(&mut view.palette_query, &text);
                         view.palette_selected = 0;
                         view.palette_scroll = 0;
@@ -3426,7 +3470,8 @@ impl Render for WorkspaceView {
                                 view.handle_scroll(event, cx);
                             }))
                             .child(canvas),
-                    ),
+                    )
+                    .when_some(panel, |el, panel| el.child(panel)),
             )
             .child(status_bar)
     }
