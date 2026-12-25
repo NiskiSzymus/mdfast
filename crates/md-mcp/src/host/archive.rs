@@ -2,6 +2,7 @@
 //! are deliberately skipped by serde, even when a pending review is restored.
 use super::*;
 use std::fs;
+use std::io::{BufWriter, Write};
 use std::time::SystemTime;
 
 const MAX_BYTES: u64 = 100 * 1024 * 1024;
@@ -76,16 +77,22 @@ impl Archive {
         Ok(())
     }
 
-    pub fn save(&mut self, doc: &Shared) -> io::Result<()> {
+    pub fn save(&mut self, doc: &mut Shared) -> io::Result<()> {
         if !self.enabled || doc.session.is_empty() {
             return Ok(());
         }
         fs::create_dir_all(&self.root)?;
         let mut file = tempfile::NamedTempFile::new_in(&self.root)?;
-        serde_json::to_writer(&mut file, doc)?;
+        {
+            let mut writer = BufWriter::with_capacity(64 * 1024, &mut file);
+            serde_json::to_writer(&mut writer, doc)?;
+            writer.flush()?;
+        }
         file.as_file().sync_all()?;
         file.persist(self.path(&doc.id)).map_err(|e| e.error)?;
-        self.prune()
+        self.prune()?;
+        doc.archive_dirty = false;
+        Ok(())
     }
 
     pub fn buttons(&self, panel: &mut Panel) {
@@ -186,6 +193,57 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn focus_skips_clean_history_and_retries_failed_or_deferred_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("archive");
+        let mut host = Host {
+            archive: Some(Archive::new(root.clone())),
+            ..Host::default()
+        };
+        let call = |tool: &str, args: Value| {
+            Event::Call(json!({"session":"a","agent":"test","tool":tool,"args":args}).to_string())
+        };
+        let text = "Zażółć\r\n".repeat(12_000);
+        let opened = host.handle(call("mdfast_open_markdown", json!({"content":text})));
+        let id = opened.panel.unwrap().id;
+        let focus = || call("mdfast_focus_document", json!({"document_id":id}));
+        let path = root.join(format!("{id}.json"));
+        assert_eq!(
+            host.archive
+                .as_ref()
+                .unwrap()
+                .read(&id)
+                .unwrap()
+                .review
+                .latest(),
+            Some(text.as_str())
+        );
+        // A clean focus must not replace the file or refresh its retention timestamp.
+        let file = fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(SystemTime::now() - Duration::from_secs(3600))
+            .unwrap();
+        let modified = file.metadata().unwrap().modified().unwrap();
+        drop(file);
+        assert!(host.handle(focus()).message.is_none());
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), modified);
+
+        host.handle(Event::Changed(id.clone()));
+        host.archive.as_mut().unwrap().enabled = false;
+        host.handle(focus());
+        assert!(host.documents[&id].archive_dirty);
+        host.archive.as_mut().unwrap().enabled = true;
+        host.archive.as_mut().unwrap().root = path.clone();
+        assert!(host.handle(focus()).message.is_some());
+        assert!(host.documents[&id].archive_dirty);
+        host.archive.as_mut().unwrap().root = root;
+        assert!(host.handle(focus()).message.is_none());
+        assert!(!host.documents[&id].archive_dirty);
+        let saved = host.archive.as_ref().unwrap().read(&id).unwrap();
+        assert_eq!(saved.review.status()["revision"], 1);
+    }
+
     #[test]
     fn recovery_never_restores_credentials_or_shared_snapshots() {
         let dir = tempfile::tempdir().unwrap();
@@ -204,7 +262,7 @@ mod tests {
                 String::new(),
             )
             .unwrap();
-        store.save(&doc).unwrap();
+        store.save(&mut doc).unwrap();
         let mut restored = store.read(&doc.id).unwrap();
         assert_eq!(restored.review.latest(), Some("version"));
         assert!(restored.session.is_empty());

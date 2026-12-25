@@ -600,6 +600,7 @@ impl WorkspaceView {
                             stay_active = true;
                         }
                         stay_active |= changed
+                            || view.bridge.has_pending()
                             || view.pending_session_restore
                             || view.image_cache.borrow().has_pending();
 
@@ -1334,13 +1335,23 @@ impl WorkspaceView {
         .detach();
     }
 
+    fn toggle_palette(&mut self) {
+        self.palette_open = !self.palette_open;
+        if self.palette_open {
+            self.bridge.available = bridge::installed();
+        }
+        self.palette_query.clear();
+        self.palette_selected = 0;
+        self.palette_scroll = 0;
+    }
+
     fn filtered_palette_commands(&self) -> Vec<(PaletteCommand, &'static str, &'static str)> {
         let q = self.palette_query.to_lowercase();
         PaletteCommand::ALL
             .iter()
             .copied()
             .filter(|(cmd, _, _)| {
-                !matches!(cmd, PaletteCommand::Integrations) || bridge::installed()
+                !matches!(cmd, PaletteCommand::Integrations) || self.bridge.available
             })
             .filter(|(_, label, _)| q.is_empty() || label.to_lowercase().contains(&q))
             .collect()
@@ -2906,10 +2917,7 @@ impl Render for WorkspaceView {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|view, _, _, cx| {
-                                    view.palette_open = !view.palette_open;
-                                    view.palette_query.clear();
-                                    view.palette_selected = 0;
-                                    view.palette_scroll = 0;
+                                    view.toggle_palette();
                                     cx.notify();
                                 }),
                             )
@@ -3099,10 +3107,7 @@ impl Render for WorkspaceView {
                 cx.notify();
             }))
             .on_action(cx.listener(|view, _: &ToggleCommandPalette, _, cx| {
-                view.palette_open = !view.palette_open;
-                view.palette_query.clear();
-                view.palette_selected = 0;
-                view.palette_scroll = 0;
+                view.toggle_palette();
                 cx.notify();
             }))
             .on_action(cx.listener(|view, _: &ToggleWrap, _, cx| {

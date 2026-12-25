@@ -58,7 +58,7 @@ fn main() -> io::Result<()> {
         return config::unregister();
     }
     let mut input = io::stdin().lock();
-    let mut output = io::stdout().lock();
+    let mut output = io::BufWriter::with_capacity(64 * 1024, io::stdout().lock());
     if std::env::args_os().nth(1).as_deref() == Some(HOST_ARG.as_ref()) {
         let mut state = host::Host::local();
         while let Some(raw) = line(&mut input, MAX_LINE)? {
