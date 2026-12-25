@@ -209,6 +209,19 @@ pub struct OutlineEntry {
     pub line: usize,
 }
 
+impl OutlineEntry {
+    fn parse(line: usize, text: &str) -> Option<Self> {
+        let trimmed = text.trim_start();
+        let level = trimmed.bytes().take_while(|&b| b == b'#').count();
+        let after = &trimmed[level..];
+        ((1..=6).contains(&level) && after.starts_with([' ', '\t'])).then(|| Self {
+            level: level as u8,
+            text: after.trim().to_owned(),
+            line,
+        })
+    }
+}
+
 /// Retained editor document state for a single open tab.
 pub struct EditorBuffer {
     pub id: u64,
@@ -332,7 +345,11 @@ impl EditorBuffer {
             // can affect its structure even when the new text looks plain.
             let groups = &self.block_index.groups;
             let first = groups.partition_point(|g| g.end_line < change.start_point.row);
-            if change.start_point.row >= old.line_len()
+            let at_group_eof = change.start_point.row == old.line_len()
+                && groups
+                    .last()
+                    .is_some_and(|g| g.end_line + 1 == old.line_len());
+            if at_group_eof
                 || groups
                     .get(first)
                     .is_some_and(|g| g.start_line <= change.old_end_point.row)
@@ -500,6 +517,23 @@ impl EditorBuffer {
                 self.outline_source = Some((ver, self.doc.snapshot()));
                 return &self.cached_outline;
             }
+            // A known heading is outside code fences. Updating its title or
+            // level in place does not require rediscovering the fence state.
+            if let Some(change) = self.doc.change_since(*version)
+                && change.start_point.row == change.old_end_point.row
+                && change.start_point.row == change.new_end_point.row
+                && let Ok(index) = self
+                    .cached_outline
+                    .binary_search_by_key(&change.start_point.row, |h| h.line)
+                && let Some(entry) = OutlineEntry::parse(
+                    change.start_point.row,
+                    &read_line_string(self.doc.rope(), change.start_point.row),
+                )
+            {
+                self.cached_outline[index] = entry;
+                self.outline_source = Some((ver, self.doc.snapshot()));
+                return &self.cached_outline;
+            }
         }
         self.cached_outline.clear();
         let mut in_fence: Option<u8> = None;
@@ -524,18 +558,10 @@ impl EditorBuffer {
                 in_fence = Some(b'~');
                 continue;
             }
-            if t.starts_with('#') {
-                let level = t.bytes().take_while(|&b| b == b'#').count();
-                if (1..=6).contains(&level) {
-                    let after = &t[level..];
-                    if after.starts_with(' ') || after.starts_with('\t') {
-                        self.cached_outline.push(OutlineEntry {
-                            level: level as u8,
-                            text: after.trim().to_owned(),
-                            line: line_idx,
-                        });
-                    }
-                }
+            if t.starts_with('#')
+                && let Some(heading) = OutlineEntry::parse(line_idx, t)
+            {
+                self.cached_outline.push(heading);
             }
         }
         self.outline_source = Some((ver, self.doc.snapshot()));
@@ -3901,6 +3927,8 @@ mod tests {
         b.doc.replace_range(2, 4, "").unwrap();
         check(&mut b);
         for (row, value) in [
+            (1, "### Nowy tytuł"),
+            (3, "# Still hidden"),
             (1, "plain"),
             (2, "text"),
             (2, "~~~"),
@@ -3918,6 +3946,20 @@ mod tests {
         check(&mut b);
         b.redo();
         check(&mut b);
+    }
+
+    #[test]
+    fn edits_at_eof_preserve_unclosed_fences_and_trailing_blank_lines() {
+        for text in ["~~~rust\nbody\n", "~~~\ncode\n~~~\n\n", "text\n", ""] {
+            let mut b = EditorBuffer::new(1, Document::from_str_preserving(text));
+            b.move_doc_end(false);
+            b.ensure_block_index();
+            for edit in ["\n", "more", "\n", "~~~"] {
+                b.insert_text(edit);
+                let expected = LiveBlockIndex::build(b.doc.rope(), b.doc.version());
+                assert_eq!(b.ensure_block_index().groups, expected.groups);
+            }
+        }
     }
 
     #[test]
