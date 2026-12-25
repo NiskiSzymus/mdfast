@@ -68,7 +68,7 @@ jobs:
           cache-on-failure: false
 
       - name: Build release binary
-        run: cargo build --release -p md-app --locked
+        run: cargo build --release -p md-app -p md-mcp --locked
 
       - name: Package Windows zip and Inno Setup installer
         if: matrix.os == 'windows-latest'
@@ -78,32 +78,24 @@ jobs:
           Compress-Archive -Path "target\release\mdfast.exe", "packaging\windows\register-md-association.ps1" -DestinationPath "dist\mdfast-$env:TAG-windows-x64.zip" -Force
 
           ./packaging/windows/test-zip-association.ps1 -Archive "dist\mdfast-$env:TAG-windows-x64.zip"
-          $isccCmd = Get-Command iscc -ErrorAction SilentlyContinue
-          $iscc = if ($isccCmd) { $isccCmd.Source } else { $null }
-          if (-not $iscc -and (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
-            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
-          }
-          if (-not $iscc) {
-            choco install innosetup -y --no-progress
-            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
-          }
-
-          & $iscc "/DAppVersion=$env:VERSION" "packaging\windows\mdfast.iss"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-          Copy-Item "target\installer\mdfast-$env:VERSION-setup-x64.exe" "dist\" -Force
+          Compress-Archive -Path "target\release\mdfast.exe", "target\release\mdfast-mcp.exe", "packaging\windows\register-md-association.ps1" -DestinationPath "dist\mdfast-$env:TAG-windows-x64-ai.zip" -Force
+          ./packaging/windows/build-installers.ps1 -Version $env:VERSION
+          Copy-Item "target\installer\mdfast-$env:VERSION-setup-x64.exe" -Destination dist
+          Copy-Item "target\installer\mdfast-ai-$env:VERSION-setup-x64.exe" -Destination dist
 
       - name: Package Linux tarball
         if: matrix.os == 'ubuntu-latest'
         run: |
           mkdir -p dist
           tar -czf "dist/mdfast-${TAG}-linux-x64.tar.gz" -C target/release mdfast
+          tar -czf "dist/mdfast-${TAG}-linux-x64-ai.tar.gz" -C target/release mdfast mdfast-mcp
 
       - name: Package macOS tarball
         if: matrix.os == 'macos-latest'
         run: |
           mkdir -p dist
           tar -czf "dist/mdfast-${TAG}-macos-arm64.tar.gz" -C target/release mdfast
+          tar -czf "dist/mdfast-${TAG}-macos-arm64-ai.tar.gz" -C target/release mdfast mdfast-mcp
 
       - name: Upload release artifacts
         uses: actions/upload-artifact@v7
