@@ -119,6 +119,24 @@ pub struct PendingBackup {
     generation: u64,
 }
 
+fn owned_draft(dir: &Path, path: &Path) -> bool {
+    path.parent() == Some(dir)
+        && path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("draft-") && n.ends_with(".bak"))
+}
+
+fn matches_draft(dir: &Path, path: &Path, rope: &md_core::Rope) -> bool {
+    // Neither tab order nor a revision number proves that a persisted draft
+    // is still current. Only reuse a regular file with identical UTF-8 bytes.
+    owned_draft(dir, path)
+        && path
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file() && m.len() == rope.byte_len() as u64)
+        && fs::read_to_string(path).is_ok_and(|text| rope == text.as_str())
+}
+
 impl PendingBackup {
     pub fn new(state: SessionState, snapshots: Vec<(usize, md_core::Rope)>) -> Self {
         Self {
@@ -157,6 +175,16 @@ impl PendingBackup {
         let mut staged = Vec::new();
         let result = (|| -> Result<(), Box<dyn std::error::Error>> {
             for (index, rope) in self.snapshots {
+                if let Some(file) = previous
+                    .as_ref()
+                    .and_then(|state| state.tabs.get(index))
+                    .and_then(|tab| tab.backup_file.as_ref())
+                    .filter(|file| matches_draft(&dir, file, &rope))
+                {
+                    // Keep reused files out of rollback cleanup if manifest writing fails.
+                    self.state.tabs[index].backup_file = Some(file.clone());
+                    continue;
+                }
                 let file = dir.join(format!(
                     "draft-{stamp}-{}-{}-{index}.bak",
                     std::process::id(),
@@ -177,14 +205,14 @@ impl PendingBackup {
         }
         // Only retire drafts owned by the previous committed session.
         if let Some(old) = previous {
+            let retained: std::collections::HashSet<_> = self
+                .state
+                .tabs
+                .iter()
+                .filter_map(|tab| tab.backup_file.as_ref())
+                .collect();
             for file in old.tabs.into_iter().filter_map(|tab| tab.backup_file) {
-                if file.parent() == Some(dir.as_path())
-                    && file
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|n| n.starts_with("draft-") && n.ends_with(".bak"))
-                    && !staged.contains(&file)
-                {
+                if owned_draft(&dir, &file) && !retained.contains(&file) {
                     let _ = fs::remove_file(file);
                 }
             }
@@ -288,6 +316,18 @@ mod tests {
             .commit(&dir, md_core::write_atomic)
             .unwrap();
         let original = draft();
+        for fail in [true, false] {
+            let result = snapshot("saved").commit(&dir, |path, data| {
+                assert_eq!(path, manifest, "unchanged draft must be reused");
+                if fail {
+                    return Err(std::io::Error::other("manifest unavailable").into());
+                }
+                md_core::write_atomic(path, data)
+            });
+            assert_eq!(result.is_err(), fail);
+            assert_eq!(draft(), original);
+            assert_eq!(fs::read(&original).unwrap(), b"saved");
+        }
         for fail_manifest in [false, true] {
             let res = snapshot("edited").commit(&dir, |path, data| {
                 if (path == manifest) == fail_manifest {
@@ -300,8 +340,14 @@ mod tests {
             assert_eq!(fs::read_to_string(&original).unwrap(), "saved");
             assert_eq!(fs::read_dir(dir.join("backups")).unwrap().count(), 1);
         }
-        snapshot("").commit(&dir, md_core::write_atomic).unwrap();
+        // A same-size externally modified draft cannot be reused.
+        fs::write(&original, b"other").unwrap();
+        snapshot("saved")
+            .commit(&dir, md_core::write_atomic)
+            .unwrap();
         assert!(!original.exists());
+        assert_eq!(fs::read(draft()).unwrap(), b"saved");
+        snapshot("").commit(&dir, md_core::write_atomic).unwrap();
         assert_eq!(fs::read(draft()).unwrap(), b"");
         fs::remove_dir_all(dir).unwrap();
     }
