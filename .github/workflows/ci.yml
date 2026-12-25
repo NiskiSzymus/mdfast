@@ -59,6 +59,15 @@ jobs:
         if: matrix.os == 'windows-latest'
         run: ./packaging/windows/test-zip-association.ps1
 
+      - name: Verify independent Windows installation and removal
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          cargo build --locked -p md-app -p md-mcp
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./packaging/windows/build-installers.ps1 -Version 0.0.0 -Profile debug
+          ./packaging/windows/test-installers.ps1 -Version 0.0.0
+
       - name: Run clippy
         if: matrix.os == 'ubuntu-latest'
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
