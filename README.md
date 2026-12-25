@@ -42,6 +42,12 @@ Get the latest packaged version from [GitHub Releases](https://github.com/NiskiS
 
 The release page also includes SHA-256 checksums for the downloadable files.
 
+### Optional AI Bridge
+
+To open agent-generated plans in the same editor window, check **Install MDFast AI Bridge** during Windows setup or run the separate AI installer later. Portable builds include the companion only in the `-ai` archive. Open **AI Integrations** in the status bar to connect Codex, Claude Code, Antigravity or another local MCP client.
+
+Documents open on request by default. You can enable automatic opening and plan reviews separately. See the [installation and review guide](docs/ai-bridge.md) for permissions, recovery, removal and source builds.
+
 ### Build from source
 
 You need the [Rust toolchain](https://www.rust-lang.org/tools/install) with support for the Rust 2024 edition. Linux builds also need the system libraries listed in the [CI workflow](.github/workflows/ci.yml).
@@ -90,6 +96,8 @@ cargo test --workspace --locked
 | --- | --- |
 | [`md-core`](crates/md-core) | Document buffers, encoding and line-ending preservation, history, parsing, and file I/O |
 | [`md-ipc`](crates/md-ipc) | Cross-platform single-instance communication |
+| [`md-bridge`](crates/md-bridge) | Local editor and companion messages |
+| [`md-mcp`](crates/md-mcp) | Optional MCP companion, client setup, reviews and local history |
 | [`md-editor`](crates/md-editor) | Editor UI, highlighting, Live Preview, Mermaid and LaTeX rendering, and HTML export |
 | [`md-app`](crates/md-app) | Desktop application, tabs, sidebars, session recovery, and file watching |
 

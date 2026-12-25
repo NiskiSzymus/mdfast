@@ -1,0 +1,20 @@
+[package]
+name = "md-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "mdfast-mcp"
+path = "src/main.rs"
+
+[dependencies]
+md-ipc.workspace = true
+md-bridge.workspace = true
+serde.workspace = true
+similar = "2.7"
+dirs = "6"
+toml_edit = "0.22"
+tempfile = "3"
+serde_json.workspace = true
+uuid = { version = "1", features = ["v4"] }

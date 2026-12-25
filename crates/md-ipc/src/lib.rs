@@ -12,6 +12,8 @@ use interprocess::local_socket::{
 };
 
 const ACK: &[u8; 2] = b"OK";
+mod bridge;
+pub use bridge::{BridgeRequest, bridge_call};
 const MAX_MESSAGE_PATHS: u32 = 1_024;
 const MAX_PATH_BYTES: u32 = 64 * 1024;
 
@@ -70,6 +72,7 @@ pub fn try_forward(endpoint: &str, paths: &[PathBuf]) -> ForwardResult {
 pub struct IpcServer {
     endpoint: String,
     rx: Receiver<IpcRequest>,
+    bridge: Receiver<BridgeRequest>,
     stopping: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
@@ -82,6 +85,8 @@ impl IpcServer {
         let listener = ListenerOptions::new().name(name).create_sync()?;
 
         let (tx, rx) = mpsc::channel();
+        let (bridge_tx, bridge) = mpsc::sync_channel(8);
+        let workers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let stopping = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stopping);
         let handle = thread::Builder::new()
@@ -98,7 +103,15 @@ impl IpcServer {
                     let Ok(mut stream) = conn else {
                         continue;
                     };
-                    match read_request(&mut stream) {
+                    let mut tag = [0; 4];
+                    if stream.read_exact(&mut tag).is_err() {
+                        continue;
+                    }
+                    if tag == bridge::TAG {
+                        bridge::serve(stream, &bridge_tx, &workers);
+                        continue;
+                    }
+                    match read_request(&mut stream, u32::from_le_bytes(tag)) {
                         Ok(req) => {
                             let _ = stream.write_all(ACK);
                             let _ = stream.flush();
@@ -116,6 +129,7 @@ impl IpcServer {
         Ok(Self {
             endpoint,
             rx,
+            bridge,
             stopping,
             handle: Some(handle),
         })
@@ -129,6 +143,10 @@ impl IpcServer {
     /// Returns a reference to the channel receiving forwarded requests.
     pub fn receiver(&self) -> &Receiver<IpcRequest> {
         &self.rx
+    }
+
+    pub fn bridge_receiver(&self) -> &Receiver<BridgeRequest> {
+        &self.bridge
     }
 
     /// Shuts down the background listener thread cleanly.
@@ -192,10 +210,7 @@ fn write_request(writer: &mut impl Write, paths: &[PathBuf]) -> io::Result<()> {
     writer.flush()
 }
 
-fn read_request(reader: &mut impl Read) -> io::Result<IpcRequest> {
-    let mut count_buf = [0u8; 4];
-    reader.read_exact(&mut count_buf)?;
-    let count = u32::from_le_bytes(count_buf);
+fn read_request(reader: &mut impl Read, count: u32) -> io::Result<IpcRequest> {
     if count > MAX_MESSAGE_PATHS {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
