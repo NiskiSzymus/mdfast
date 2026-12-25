@@ -245,6 +245,7 @@ pub struct EditorBuffer {
     find_version: u64,
     pub external_change_pending: bool,
     pub highlight: Option<HighlightResult>,
+    paint_generation: u64,
     highlight_requested_version: Option<u64>,
     highlight_requested_range: Range<usize>,
     word_count_source: Option<(u64, crop::Rope)>,
@@ -312,6 +313,7 @@ impl EditorBuffer {
             find_version: 0,
             external_change_pending: false,
             highlight: None,
+            paint_generation: 0,
             highlight_requested_version: None,
             highlight_requested_range: 0..0,
             word_count_source: None,
@@ -494,6 +496,7 @@ impl EditorBuffer {
         self.outline_source = None;
         self.word_count_source = None;
         self.highlight = None;
+        self.paint_generation += 1;
         self.highlight_requested_version = None;
         self.layout.borrow_mut().height_overrides.clear();
         self.refresh_find_if_active();
@@ -662,7 +665,12 @@ impl EditorBuffer {
         self.highlight_requested_range = range;
     }
 
-    pub fn apply_highlight(&mut self, res: HighlightResult) {
+    /// Changes to paint data that are independent of the document version.
+    pub fn paint_generation(&self) -> u64 {
+        self.paint_generation
+    }
+
+    pub fn apply_highlight(&mut self, res: HighlightResult) -> bool {
         let total = self.doc.rope().line_len();
         let requested = &self.highlight_requested_range;
         if res.doc_id == self.id
@@ -671,7 +679,10 @@ impl EditorBuffer {
             && res.start_line + res.lines.len() == requested.end.min(total)
         {
             self.highlight = Some(res);
+            self.paint_generation += 1;
+            return true;
         }
+        false
     }
 
     pub fn insert_text(&mut self, text: &str) {
@@ -1101,6 +1112,7 @@ impl EditorBuffer {
                 .find_map(|ih| ih.bounds.contains(&pos).then_some(ih.key));
             if let Some(key) = img_hit {
                 self.images.borrow_mut().allow_and_retry(key);
+                self.paint_generation += 1;
                 return true;
             }
         }

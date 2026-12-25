@@ -1,5 +1,6 @@
 #![cfg_attr(all(target_os = "windows", not(test)), windows_subsystem = "windows")]
 
+mod editor_layer;
 mod session;
 mod tab_strip;
 mod watcher;
@@ -20,8 +21,8 @@ use gpui_kit::{
 };
 use md_core::{Document, LineEnding, TextEncoding};
 use md_editor::{
-    DiagramCache, EditorBuffer, EditorCanvas, EditorTheme, HighlightWorker, ImageCache,
-    RemoteImagePolicy, SelectionDrag, ViewMode, export_markdown_to_html,
+    DiagramCache, EditorBuffer, EditorTheme, HighlightWorker, ImageCache, RemoteImagePolicy,
+    SelectionDrag, ViewMode, export_markdown_to_html,
 };
 use md_ipc::{ForwardResult, IpcRequest, IpcServer, default_endpoint_name, try_forward};
 
@@ -354,6 +355,7 @@ struct WorkspaceView {
     palette_selected: usize,
     palette_scroll: usize,
     tab_strip: tab_strip::TabStrip,
+    cached_editor: Option<editor_layer::CachedEditor>,
     status_message: Option<String>,
     pending_action: Option<(u64, PendingAction)>,
     selection_drag: Option<SelectionDrag>,
@@ -436,6 +438,7 @@ impl WorkspaceView {
             palette_selected: 0,
             palette_scroll: 0,
             tab_strip: Default::default(),
+            cached_editor: None,
             status_message: None,
             pending_action: None,
             selection_drag: None,
@@ -503,9 +506,9 @@ impl WorkspaceView {
                         }
 
                         for res in view.highlighter.poll_latest() {
+                            let active = res.doc_id == view.active_tab().id;
                             if let Some(tab) = view.tabs.iter_mut().find(|t| t.id == res.doc_id) {
-                                tab.apply_highlight(res);
-                                changed = true;
+                                changed |= tab.apply_highlight(res) && active;
                             }
                         }
 
@@ -557,14 +560,17 @@ impl WorkspaceView {
 
                         if !view.saw_font_db_ready && DiagramCache::is_font_db_ready() {
                             view.saw_font_db_ready = true;
+                            view.cached_editor = None;
                             changed = true;
                         }
 
                         if view.diagram_cache.borrow_mut().poll_ready() {
+                            view.cached_editor = None;
                             changed = true;
                         }
 
                         if view.image_cache.borrow_mut().poll_ready() {
+                            view.cached_editor = None;
                             changed = true;
                         }
 
@@ -1926,9 +1932,12 @@ impl WorkspaceView {
             ScrollDelta::Lines(p) => -(p.y * lh * 3.0) as f64,
             ScrollDelta::Pixels(p) => -f32::from(p.y) as f64,
         };
+        let before = self.active_tab().scroll_y;
         self.active_tab_mut().scroll_by(delta_y);
-        self.request_active_highlight();
-        cx.notify();
+        if self.active_tab().scroll_y != before {
+            self.request_active_highlight();
+            cx.notify();
+        }
     }
 }
 
@@ -1954,7 +1963,6 @@ impl Render for WorkspaceView {
         }
 
         let theme = self.theme;
-        let is_focused = !self.palette_open;
         let active_idx = self.active_tab;
 
         let tab_count = self.tabs.len();
@@ -3000,8 +3008,7 @@ impl Render for WorkspaceView {
                     .when(self.active_tab().read_only, |el| el.child("Read-only")),
             );
 
-        let show_caret = is_focused && !self.active_tab().read_only;
-        let canvas = EditorCanvas::from_buffer(self.active_tab_mut(), theme, show_caret);
+        let canvas = self.editor_layer(cx);
 
         div()
             .id("mdfast-root")
@@ -3361,18 +3368,32 @@ impl Render for WorkspaceView {
                                     view.scrollbar_drag_offset = None;
                                 }
                                 if let Some(grab) = view.scrollbar_drag_offset {
+                                    let before = view.active_tab().scroll_y;
                                     view.active_tab_mut().scrollbar_drag(event.position, grab);
-                                    view.hovering_scrollbar = true;
-                                    view.request_active_highlight();
-                                    cx.notify();
+                                    if before != view.active_tab().scroll_y
+                                        || !view.hovering_scrollbar
+                                    {
+                                        view.hovering_scrollbar = true;
+                                        view.request_active_highlight();
+                                        cx.notify();
+                                    }
                                 } else if let Some(drag) = view.selection_drag {
-                                    if view
-                                        .active_tab_mut()
-                                        .extend_selection_drag(drag, event.position)
+                                    let tab = view.active_tab_mut();
+                                    let before = (
+                                        tab.doc.selection(),
+                                        tab.scroll_y,
+                                        tab.live_line_unselected,
+                                    );
+                                    if !tab.extend_selection_drag(drag, event.position) {
+                                        view.selection_drag = None;
+                                    } else if before
+                                        != (
+                                            tab.doc.selection(),
+                                            tab.scroll_y,
+                                            tab.live_line_unselected,
+                                        )
                                     {
                                         cx.notify();
-                                    } else {
-                                        view.selection_drag = None;
                                     }
                                 } else {
                                     let over = view.active_tab().is_over_scrollbar(event.position);
