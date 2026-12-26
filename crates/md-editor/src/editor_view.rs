@@ -12,6 +12,7 @@ use gpui_kit::{
     font, point, px, size,
 };
 use md_core::{CoreError, Document, DocumentChange, Selection, TextEncoding};
+mod image_action;
 mod line_cache;
 mod navigation;
 mod search;
@@ -139,6 +140,7 @@ struct LayoutCache {
     rows: Vec<PaintedRow>,
     checkboxes: Vec<CheckboxHit>,
     image_hits: Vec<ImageHit>,
+    hovered_image: Option<Bounds<Pixels>>,
     scrollbar: Option<ScrollbarMetrics>,
     last_bounds: Bounds<Pixels>,
     visible_lines: Range<usize>,
@@ -152,6 +154,10 @@ struct LayoutCache {
 }
 
 impl LayoutCache {
+    fn image_at(&self, pos: Point<Pixels>) -> Option<&ImageHit> {
+        self.image_hits.iter().find(|hit| hit.bounds.contains(&pos))
+    }
+
     fn line_height_for(&self, line: usize, default_lh: f32) -> f32 {
         self.height_overrides
             .get(&line)
@@ -1140,18 +1146,30 @@ impl EditorBuffer {
         self.scroll_y = progress * sb.max_scroll;
     }
 
+    pub fn hovering_image_action(&self) -> bool {
+        self.layout.borrow().hovered_image.is_some()
+    }
+
+    /// Only invalidate the cached canvas when crossing an action boundary.
+    pub fn update_image_hover(&mut self, pos: Point<Pixels>) -> bool {
+        let mut layout = self.layout.borrow_mut();
+        let hovered = layout.image_at(pos).map(|hit| hit.bounds);
+        if hovered == layout.hovered_image {
+            return false;
+        }
+        layout.hovered_image = hovered;
+        self.paint_generation += 1;
+        true
+    }
+
     /// Handles a left mouse-down click inside the editor canvas.
     /// Returns `true` if the click triggered an image load.
     pub fn handle_click(&mut self, pos: Point<Pixels>, extend: bool) -> bool {
         if !extend {
-            let img_hit = self
-                .layout
-                .borrow()
-                .image_hits
-                .iter()
-                .find_map(|ih| ih.bounds.contains(&pos).then_some(ih.key));
-            if let Some(key) = img_hit {
-                self.images.borrow_mut().allow_and_retry(key);
+            let mut layout = self.layout.borrow_mut();
+            if let Some(hit) = layout.image_at(pos) {
+                self.images.borrow_mut().allow_and_retry(hit.key);
+                layout.hovered_image = None;
                 self.paint_generation += 1;
                 return true;
             }
@@ -1740,86 +1758,30 @@ impl Element for EditorCanvas {
                             ImageLookup::Deferred
                             | ImageLookup::Loading
                             | ImageLookup::Failed(_) => {
-                                let label = if img.alt.is_empty() {
-                                    img.url.as_str()
-                                } else {
-                                    img.alt.as_str()
-                                };
-                                let short_label: String = label.chars().take(60).collect();
-                                let (text, clickable, text_color) = match &state {
-                                    ImageLookup::Deferred => (
-                                        format!("Click to load image: {short_label}"),
-                                        true,
-                                        self.theme.syn_link,
-                                    ),
-                                    ImageLookup::Loading => (
-                                        format!("Loading image: {short_label}..."),
-                                        false,
-                                        self.theme.fg_muted,
-                                    ),
-                                    ImageLookup::Failed(err) => (
-                                        format!(
-                                            "Image unavailable ({err}): {short_label} (click to retry)"
-                                        ),
-                                        true,
-                                        self.theme.diff_remove,
-                                    ),
-                                    ImageLookup::Loaded(_) => unreachable!(),
-                                };
-                                let runs = vec![TextRun {
-                                    len: text.len(),
-                                    font: ui_font.clone(),
-                                    color: text_color,
-                                    background_color: None,
-                                    underline: None,
-                                    strikethrough: None,
-                                }];
-                                let shaped = window.text_system().shape_line(
-                                    SharedString::from(text),
-                                    px((self.font_size - 1.5).max(10.0)),
-                                    &runs,
-                                    None,
+                                let action = self.image_action(
+                                    img,
+                                    &state,
+                                    &ui_font,
+                                    content_width,
+                                    window,
+                                    cx,
                                 );
-                                let pad_x = px(10.0);
-                                let pill_w = (shaped.width + pad_x * 2.0).min(content_width);
-                                let pill_h = base_lh + px(8.0);
-                                if x > text_origin_x && x + pill_w > text_origin_x + content_width {
+                                if x > text_origin_x
+                                    && x + action.width > text_origin_x + content_width
+                                {
                                     x = text_origin_x;
                                     y += row_h + gap;
                                     row_h = px(0.0);
                                 }
-                                let pill_bounds = Bounds {
-                                    origin: point(x, y),
-                                    size: size(pill_w, pill_h),
-                                };
-                                if y + pill_h >= min_y && y <= max_y {
-                                    window.paint_quad(gpui_kit::quad(
-                                        pill_bounds,
-                                        Corners::all(px(6.0)),
-                                        self.theme.code_bg,
-                                        gpui_kit::Edges::all(px(1.0)),
-                                        self.theme.border,
-                                        gpui_kit::BorderStyle::Solid,
-                                    ));
-                                    let _ = shaped.paint(
-                                        point(x + pad_x, y + px(4.0)),
-                                        base_lh,
-                                        TextAlign::Left,
-                                        None,
-                                        window,
-                                        cx,
-                                    );
-                                    if clickable {
-                                        image_hits.push(ImageHit {
-                                            bounds: pill_bounds,
-                                            key,
-                                        });
-                                    }
+                                if y + base_lh >= min_y
+                                    && y <= max_y
+                                    && let Some(bounds) =
+                                        action.paint(point(x, y), base_lh, self.theme, window, cx)
+                                {
+                                    image_hits.push(ImageHit { bounds, key });
                                 }
-                                x += pill_w + gap;
-                                if pill_h > row_h {
-                                    row_h = pill_h;
-                                }
+                                x += action.width + gap;
+                                row_h = row_h.max(base_lh);
                             }
                         }
                     }
@@ -1961,85 +1923,35 @@ impl Element for EditorCanvas {
                                     ImageLookup::Deferred
                                     | ImageLookup::Loading
                                     | ImageLookup::Failed(_) => {
-                                        let label = if img.alt.is_empty() {
-                                            "image"
-                                        } else {
-                                            img.alt.as_str()
-                                        };
-                                        let short: String = label.chars().take(32).collect();
-                                        let (text, clickable, text_color) = match &state {
-                                            ImageLookup::Deferred => (
-                                                format!("Load: {short}"),
-                                                true,
-                                                self.theme.syn_link,
-                                            ),
-                                            ImageLookup::Loading => (
-                                                format!("Loading: {short}..."),
-                                                false,
-                                                self.theme.fg_muted,
-                                            ),
-                                            ImageLookup::Failed(_) => (
-                                                format!("Retry: {short}"),
-                                                true,
-                                                self.theme.diff_remove,
-                                            ),
-                                            ImageLookup::Loaded(_) => unreachable!(),
-                                        };
-                                        let runs = vec![TextRun {
-                                            len: text.len(),
-                                            font: ui_font.clone(),
-                                            color: text_color,
-                                            background_color: None,
-                                            underline: None,
-                                            strikethrough: None,
-                                        }];
-                                        let shaped = window.text_system().shape_line(
-                                            SharedString::from(text),
-                                            px((self.font_size - 2.0).max(10.0)),
-                                            &runs,
-                                            None,
+                                        let action = self.image_action(
+                                            img,
+                                            &state,
+                                            &ui_font,
+                                            content_width,
+                                            window,
+                                            cx,
                                         );
-                                        let pad_x = px(6.0);
-                                        let chip_w =
-                                            (shaped.width + pad_x * 2.0).min(content_width);
-                                        let chip_h = base_lh;
                                         if x > text_origin_x
-                                            && x + chip_w > text_origin_x + content_width
+                                            && x + action.width > text_origin_x + content_width
                                         {
                                             x = text_origin_x;
                                             y += row_h + px(2.0);
                                             row_h = base_lh;
                                         }
-                                        let chip_y = y + (row_h - chip_h) * 0.5;
-                                        let chip_bounds = Bounds {
-                                            origin: point(x, chip_y),
-                                            size: size(chip_w, chip_h),
-                                        };
-                                        if chip_y + chip_h >= min_y && chip_y <= max_y {
-                                            window.paint_quad(gpui_kit::quad(
-                                                chip_bounds,
-                                                Corners::all(px(4.0)),
-                                                self.theme.code_bg,
-                                                gpui_kit::Edges::all(px(1.0)),
-                                                self.theme.border,
-                                                gpui_kit::BorderStyle::Solid,
-                                            ));
-                                            let _ = shaped.paint(
-                                                point(x + pad_x, chip_y + px(1.0)),
-                                                chip_h,
-                                                TextAlign::Left,
-                                                None,
+                                        let action_y = y + (row_h - base_lh) * 0.5;
+                                        if action_y + base_lh >= min_y
+                                            && action_y <= max_y
+                                            && let Some(bounds) = action.paint(
+                                                point(x, action_y),
+                                                base_lh,
+                                                self.theme,
                                                 window,
                                                 cx,
-                                            );
-                                            if clickable {
-                                                image_hits.push(ImageHit {
-                                                    bounds: chip_bounds,
-                                                    key,
-                                                });
-                                            }
+                                            )
+                                        {
+                                            image_hits.push(ImageHit { bounds, key });
                                         }
-                                        x += chip_w + chip_gap;
+                                        x += action.width + chip_gap;
                                     }
                                 }
                             }
@@ -3112,6 +3024,9 @@ impl Element for EditorCanvas {
         cache.rows = painted_rows;
         cache.checkboxes = checkboxes;
         cache.image_hits = image_hits;
+        cache.hovered_image = cache
+            .image_at(window.mouse_position())
+            .map(|hit| hit.bounds);
         cache.scrollbar = scrollbar_metrics;
         cache.last_bounds = bounds;
         cache.visible_lines = render_start..render_end;
