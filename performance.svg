@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="862" height="302" viewBox="0 0 862 302">
+<title>Awaiting the first benchmark release</title>
+<rect width="100%" height="100%" rx="6" fill="#152437"/>
+<g font-family="DejaVu Sans, sans-serif" fill="#f3f7fc">
+<text x="20" y="33" fill="#74ebce" font-size="19">Awaiting the first benchmark release</text>
+<text x="20" y="105" fill="#f3f7fc" font-size="15">Load into memory</text>
+<text x="20" y="141" fill="#f3f7fc" font-size="15">Block parse</text>
+<text x="20" y="177" fill="#f3f7fc" font-size="15">Typing p50</text>
+<text x="20" y="213" fill="#f3f7fc" font-size="15">Typing p95</text>
+<text x="20" y="249" fill="#f3f7fc" font-size="15">Editor size</text>
+<text x="206" y="68" fill="#aec4dc" font-size="15">Windows-x64</text>
+<text x="206" y="105" fill="#f3f7fc" font-size="15">—</text>
+<text x="206" y="141" fill="#f3f7fc" font-size="15">—</text>
+<text x="206" y="177" fill="#f3f7fc" font-size="15">—</text>
+<text x="206" y="213" fill="#f3f7fc" font-size="15">—</text>
+<text x="206" y="249" fill="#f3f7fc" font-size="15">—</text>
+<text x="421" y="68" fill="#aec4dc" font-size="15">Linux-x64</text>
+<text x="421" y="105" fill="#f3f7fc" font-size="15">—</text>
+<text x="421" y="141" fill="#f3f7fc" font-size="15">—</text>
+<text x="421" y="177" fill="#f3f7fc" font-size="15">—</text>
+<text x="421" y="213" fill="#f3f7fc" font-size="15">—</text>
+<text x="421" y="249" fill="#f3f7fc" font-size="15">—</text>
+<text x="636" y="68" fill="#aec4dc" font-size="15">macOS-arm64</text>
+<text x="636" y="105" fill="#f3f7fc" font-size="15">—</text>
+<text x="636" y="141" fill="#f3f7fc" font-size="15">—</text>
+<text x="636" y="177" fill="#f3f7fc" font-size="15">—</text>
+<text x="636" y="213" fill="#f3f7fc" font-size="15">—</text>
+<text x="636" y="249" fill="#f3f7fc" font-size="15">—</text>
+<text x="20" y="282" fill="#aec4dc" font-size="13">Lower is better. Changes compare with the previous measured release on the same platform.</text>
+</g></svg>
