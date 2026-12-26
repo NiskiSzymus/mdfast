@@ -1,6 +1,6 @@
 //! Native surface for the optional companion. No process runs until first use.
+mod panel;
 use super::*;
-use gpui_kit::StatefulInteractiveElement;
 use md_bridge::{Effect, Event, HOST_ARG, MAX_DOCUMENT, MAX_LINE, Panel, Reply};
 use std::collections::BTreeMap;
 use std::io::{self, BufReader, BufWriter};
@@ -76,6 +76,7 @@ impl Worker {
 pub struct Bridge {
     worker: Option<Worker>,
     panel: Option<Panel>,
+    snapshot_index: usize,
     pub comment: Option<String>,
     pub available: bool,
     tabs: BTreeMap<String, (u64, u64)>,
@@ -174,6 +175,7 @@ impl WorkspaceView {
             {
                 if self.bridge.panel.as_ref().is_none_or(|p| p.id != panel.id) {
                     self.bridge.comment = None;
+                    self.bridge.snapshot_index = 0;
                 }
                 self.bridge.panel = Some(panel);
                 changed = true;
@@ -387,62 +389,5 @@ impl WorkspaceView {
             self.status_message = self.bridge.submit(event, None).err();
         }
         cx.notify();
-    }
-
-    pub fn bridge_panel(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-        let panel = self.bridge.panel.as_ref()?;
-        let theme = self.theme;
-        let mut surface = div()
-            .id("bridge-panel")
-            .w(px(288.))
-            .h_full()
-            .overflow_y_scroll()
-            .bg(theme.chrome_bg)
-            .border_l_1()
-            .border_color(theme.border)
-            .p(px(12.))
-            .text_size(px(13.))
-            .child(div().text_color(theme.fg).child(panel.heading.clone()));
-        for line in &panel.lines {
-            surface = surface.child(
-                div()
-                    .py(px(5.))
-                    .text_color(theme.fg_muted)
-                    .child(line.clone()),
-            );
-        }
-        let mut actions = panel.buttons.clone();
-        if let Some(input) = &self.bridge.comment {
-            surface = surface.child(
-                div()
-                    .py(px(8.))
-                    .text_color(theme.accent)
-                    .child(format!("Comment · Enter to save, Esc to cancel\n{input}│")),
-            );
-            actions = vec![("save-comment".into(), "Save draft".into())];
-        }
-        if !panel.id.is_empty() {
-            actions.push(("workspace".into(), "AI Workspace".into()));
-        }
-        actions.push(("hide".into(), "Hide panel".into()));
-        for (i, (action, label)) in actions.into_iter().enumerate() {
-            surface = surface.child(
-                div()
-                    .id(("bridge-button", i))
-                    .mt(px(6.))
-                    .p(px(7.))
-                    .rounded_md()
-                    .text_color(theme.accent)
-                    .bg(theme.window_bg)
-                    .cursor_pointer()
-                    .hover(|s| s.bg(theme.tab_hover_bg))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |v, _, _, cx| v.bridge_action(action.clone(), cx)),
-                    )
-                    .child(label),
-            );
-        }
-        Some(surface)
     }
 }

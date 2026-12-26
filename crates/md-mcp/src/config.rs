@@ -135,8 +135,7 @@ impl Registration {
             None => State::Absent,
             Some(item)
                 if item.as_table().is_some_and(|t| t.len() == 2)
-                    && item.get("command").and_then(Item::as_str)
-                        == Some(self.command.as_str())
+                    && item.get("command").and_then(Item::as_str).is_some()
                     && item.get("args").and_then(Item::as_array).is_some_and(|a| {
                         a.len() == 1 && a.get(0).and_then(|v| v.as_str()) == Some(MANAGED)
                     }) =>
@@ -173,15 +172,30 @@ impl Registration {
             .or_insert(json!({}))
             .as_object_mut()
             .ok_or(io::ErrorKind::InvalidData)?;
-        let entry = json!({"command":self.command,"args":[MANAGED]});
         let state = match servers.get("mdfast") {
             None => State::Absent,
-            Some(v) if *v == entry => State::Managed,
+            Some(v)
+                if v.as_object().is_some_and(|entry| {
+                    entry.len() == 2
+                        && entry.get("command").and_then(Value::as_str).is_some()
+                        && entry
+                            .get("args")
+                            .and_then(Value::as_array)
+                            .is_some_and(|args| {
+                                args.len() == 1 && args[0].as_str() == Some(MANAGED)
+                            })
+                }) =>
+            {
+                State::Managed
+            }
             _ => State::Other,
         };
         let state = match (state, op) {
             (State::Absent, "add") => {
-                servers.insert("mdfast".into(), entry);
+                servers.insert(
+                    "mdfast".into(),
+                    json!({"command":self.command,"args":[MANAGED]}),
+                );
                 State::Managed
             }
             (State::Managed, "remove") => {
@@ -371,5 +385,35 @@ mod tests {
     fn default_is_on_demand() {
         let settings = Preferences::default();
         assert!(!settings.review && !settings.instructions().contains("Exception:"));
+    }
+
+    #[test]
+    fn managed_registration_stays_disconnectable_after_the_build_moves() {
+        let dir = tempfile::tempdir().unwrap();
+        for codex in [true, false] {
+            let reg = Registration {
+                path: dir
+                    .path()
+                    .join(if codex { "moved.toml" } else { "moved.json" }),
+                codex,
+                command: r"C:\New build\mdfast-mcp.exe".into(),
+            };
+            let stale = r"C:\Previous build\mdfast-mcp.exe";
+            let initial = if codex {
+                format!(
+                    "[mcp_servers.other]\ncommand = 'other'\n\n[mcp_servers.mdfast]\ncommand = '{stale}'\nargs = ['{MANAGED}']\n"
+                )
+            } else {
+                json!({"mcpServers":{"other":{"command":"other"},"mdfast":{"command":stale,"args":[MANAGED]}},"palette":"dark"}).to_string()
+            };
+            fs::write(&reg.path, initial).unwrap();
+            assert_eq!(reg.edit("check").unwrap(), State::Managed);
+            assert_eq!(reg.edit("remove").unwrap(), State::Absent);
+            let after = fs::read_to_string(&reg.path).unwrap();
+            assert!(after.contains("other"));
+            if !codex {
+                assert!(after.contains("dark"));
+            }
+        }
     }
 }
