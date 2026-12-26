@@ -3,13 +3,16 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui_kit::{
     App, Bounds, Corners, Element, ElementId, Font, FontStyle, FontWeight, GlobalElementId,
-    InspectorElementId, LayoutId, Pixels, Point, ShapedLine, SharedString, StrikethroughStyle,
-    Style, TextAlign, TextRun, UnderlineStyle, Window, fill, font, point, px, size,
+    InspectorElementId, LayoutId, LineLayout, Pixels, Point, ShapedLine, SharedString,
+    StrikethroughStyle, Style, TextAlign, TextRun, UnderlineStyle, Window, WrappedLineLayout, fill,
+    font, point, px, size,
 };
 use md_core::{CoreError, Document, DocumentChange, Selection, TextEncoding};
+mod image_action;
 mod line_cache;
 mod navigation;
 mod search;
@@ -48,7 +51,15 @@ pub struct SelectionDrag {
     by_word: bool,
 }
 
-/// Cached geometry of a single painted visual row for accurate mouse hit-testing.
+enum RowText {
+    Single(Arc<LineLayout>),
+    Wrapped {
+        line: Arc<WrappedLineLayout>,
+        line_height: Pixels,
+    },
+}
+
+/// Geometry for a painted row or a whole paragraph wrapped by GPUI.
 struct PaintedRow {
     y: Pixels,
     height: Pixels,
@@ -58,9 +69,38 @@ struct PaintedRow {
     seg_byte_end: usize,
     /// When set, `seg_byte_start`/`seg_byte_end` are display-space offsets inside this map.
     live_map: Option<Rc<LiveLineMap>>,
-    shaped: Option<ShapedLine>,
+    shaped: Option<RowText>,
     /// If clicking this painted block should jump directly to a raw document offset (e.g. SVG card).
     jump_to_offset: Option<usize>,
+}
+
+impl PaintedRow {
+    /// Carets snap to the nearest character. Links require a hit on the text itself.
+    fn offset_at(&self, pos: Point<Pixels>, clamp: bool) -> Option<usize> {
+        let local = pos - point(self.text_x, self.y);
+        let index = match self.shaped.as_ref()? {
+            RowText::Single(line) => {
+                if !clamp && (local.x < px(0.) || local.x > line.width) {
+                    return None;
+                }
+                line.closest_index_for_x(local.x.max(px(0.)))
+            }
+            RowText::Wrapped { line, line_height } => {
+                let last = *line_height * line.wrap_boundaries().len();
+                let pos = point(local.x, local.y.clamp(px(0.), last));
+                match line.closest_index_for_position(pos, *line_height) {
+                    Ok(index) => index,
+                    Err(edge) if clamp => edge,
+                    Err(_) => return None,
+                }
+            }
+        };
+        let offset = (self.seg_byte_start + index).min(self.seg_byte_end);
+        Some(match &self.live_map {
+            Some(map) => self.doc_line_start + map.display_to_doc_offset(offset),
+            None => offset,
+        })
+    }
 }
 
 struct CheckboxHit {
@@ -100,6 +140,7 @@ struct LayoutCache {
     rows: Vec<PaintedRow>,
     checkboxes: Vec<CheckboxHit>,
     image_hits: Vec<ImageHit>,
+    hovered_image: Option<Bounds<Pixels>>,
     scrollbar: Option<ScrollbarMetrics>,
     last_bounds: Bounds<Pixels>,
     visible_lines: Range<usize>,
@@ -113,6 +154,10 @@ struct LayoutCache {
 }
 
 impl LayoutCache {
+    fn image_at(&self, pos: Point<Pixels>) -> Option<&ImageHit> {
+        self.image_hits.iter().find(|hit| hit.bounds.contains(&pos))
+    }
+
     fn line_height_for(&self, line: usize, default_lh: f32) -> f32 {
         self.height_overrides
             .get(&line)
@@ -1101,18 +1146,30 @@ impl EditorBuffer {
         self.scroll_y = progress * sb.max_scroll;
     }
 
+    pub fn hovering_image_action(&self) -> bool {
+        self.layout.borrow().hovered_image.is_some()
+    }
+
+    /// Only invalidate the cached canvas when crossing an action boundary.
+    pub fn update_image_hover(&mut self, pos: Point<Pixels>) -> bool {
+        let mut layout = self.layout.borrow_mut();
+        let hovered = layout.image_at(pos).map(|hit| hit.bounds);
+        if hovered == layout.hovered_image {
+            return false;
+        }
+        layout.hovered_image = hovered;
+        self.paint_generation += 1;
+        true
+    }
+
     /// Handles a left mouse-down click inside the editor canvas.
     /// Returns `true` if the click triggered an image load.
     pub fn handle_click(&mut self, pos: Point<Pixels>, extend: bool) -> bool {
         if !extend {
-            let img_hit = self
-                .layout
-                .borrow()
-                .image_hits
-                .iter()
-                .find_map(|ih| ih.bounds.contains(&pos).then_some(ih.key));
-            if let Some(key) = img_hit {
-                self.images.borrow_mut().allow_and_retry(key);
+            let mut layout = self.layout.borrow_mut();
+            if let Some(hit) = layout.image_at(pos) {
+                self.images.borrow_mut().allow_and_retry(hit.key);
+                layout.hovered_image = None;
                 self.paint_generation += 1;
                 return true;
             }
@@ -1240,25 +1297,12 @@ impl EditorBuffer {
     /// Returns the URL of an inline `[label](url)` link directly under `pos`, if any.
     pub fn link_at_point(&self, pos: Point<Pixels>) -> Option<String> {
         let py = f32::from(pos.y);
-        let px_x = f32::from(pos.x);
         let cache = self.layout.borrow();
         let row = cache.rows.iter().find(|r| {
             let top = f32::from(r.y);
             py >= top && py <= top + f32::from(r.height)
         })?;
-        let shaped = row.shaped.as_ref()?;
-        let row_left = f32::from(row.text_x);
-        if px_x < row_left || px_x > row_left + f32::from(shaped.width) {
-            return None;
-        }
-        let rel_byte = shaped.closest_index_for_x(pos.x - row.text_x);
-        let max_rel = row.seg_byte_end.saturating_sub(row.seg_byte_start);
-        let clamped_rel = rel_byte.min(max_rel);
-        let doc_offset = if let Some(live_map) = &row.live_map {
-            row.doc_line_start + live_map.display_to_doc_offset(row.seg_byte_start + clamped_rel)
-        } else {
-            row.seg_byte_start + clamped_rel
-        };
+        let doc_offset = row.offset_at(pos, false)?;
         drop(cache);
 
         let line_idx = self
@@ -1294,24 +1338,10 @@ impl EditorBuffer {
             }
         }
 
-        if let Some(jump) = best_row.jump_to_offset {
-            Some(jump)
-        } else if let Some(shaped) = &best_row.shaped {
-            let local_x = (pos.x - best_row.text_x).max(px(0.0));
-            let rel_byte = shaped.closest_index_for_x(local_x);
-            let max_rel = best_row
-                .seg_byte_end
-                .saturating_sub(best_row.seg_byte_start);
-            let clamped_rel = rel_byte.min(max_rel);
-            if let Some(live_map) = &best_row.live_map {
-                let doc_rel = live_map.display_to_doc_offset(best_row.seg_byte_start + clamped_rel);
-                Some(best_row.doc_line_start + doc_rel)
-            } else {
-                Some(best_row.seg_byte_start + clamped_rel)
-            }
-        } else {
-            Some(best_row.doc_line_start)
-        }
+        best_row
+            .jump_to_offset
+            .or_else(|| best_row.offset_at(pos, true))
+            .or(Some(best_row.doc_line_start))
     }
 }
 
@@ -1728,86 +1758,30 @@ impl Element for EditorCanvas {
                             ImageLookup::Deferred
                             | ImageLookup::Loading
                             | ImageLookup::Failed(_) => {
-                                let label = if img.alt.is_empty() {
-                                    img.url.as_str()
-                                } else {
-                                    img.alt.as_str()
-                                };
-                                let short_label: String = label.chars().take(60).collect();
-                                let (text, clickable, text_color) = match &state {
-                                    ImageLookup::Deferred => (
-                                        format!("Click to load image: {short_label}"),
-                                        true,
-                                        self.theme.syn_link,
-                                    ),
-                                    ImageLookup::Loading => (
-                                        format!("Loading image: {short_label}..."),
-                                        false,
-                                        self.theme.fg_muted,
-                                    ),
-                                    ImageLookup::Failed(err) => (
-                                        format!(
-                                            "Image unavailable ({err}): {short_label} (click to retry)"
-                                        ),
-                                        true,
-                                        self.theme.diff_remove,
-                                    ),
-                                    ImageLookup::Loaded(_) => unreachable!(),
-                                };
-                                let runs = vec![TextRun {
-                                    len: text.len(),
-                                    font: ui_font.clone(),
-                                    color: text_color,
-                                    background_color: None,
-                                    underline: None,
-                                    strikethrough: None,
-                                }];
-                                let shaped = window.text_system().shape_line(
-                                    SharedString::from(text),
-                                    px((self.font_size - 1.5).max(10.0)),
-                                    &runs,
-                                    None,
+                                let action = self.image_action(
+                                    img,
+                                    &state,
+                                    &ui_font,
+                                    content_width,
+                                    window,
+                                    cx,
                                 );
-                                let pad_x = px(10.0);
-                                let pill_w = (shaped.width + pad_x * 2.0).min(content_width);
-                                let pill_h = base_lh + px(8.0);
-                                if x > text_origin_x && x + pill_w > text_origin_x + content_width {
+                                if x > text_origin_x
+                                    && x + action.width > text_origin_x + content_width
+                                {
                                     x = text_origin_x;
                                     y += row_h + gap;
                                     row_h = px(0.0);
                                 }
-                                let pill_bounds = Bounds {
-                                    origin: point(x, y),
-                                    size: size(pill_w, pill_h),
-                                };
-                                if y + pill_h >= min_y && y <= max_y {
-                                    window.paint_quad(gpui_kit::quad(
-                                        pill_bounds,
-                                        Corners::all(px(6.0)),
-                                        self.theme.code_bg,
-                                        gpui_kit::Edges::all(px(1.0)),
-                                        self.theme.border,
-                                        gpui_kit::BorderStyle::Solid,
-                                    ));
-                                    let _ = shaped.paint(
-                                        point(x + pad_x, y + px(4.0)),
-                                        base_lh,
-                                        TextAlign::Left,
-                                        None,
-                                        window,
-                                        cx,
-                                    );
-                                    if clickable {
-                                        image_hits.push(ImageHit {
-                                            bounds: pill_bounds,
-                                            key,
-                                        });
-                                    }
+                                if y + base_lh >= min_y
+                                    && y <= max_y
+                                    && let Some(bounds) =
+                                        action.paint(point(x, y), base_lh, self.theme, window, cx)
+                                {
+                                    image_hits.push(ImageHit { bounds, key });
                                 }
-                                x += pill_w + gap;
-                                if pill_h > row_h {
-                                    row_h = pill_h;
-                                }
+                                x += action.width + gap;
+                                row_h = row_h.max(base_lh);
                             }
                         }
                     }
@@ -1949,85 +1923,35 @@ impl Element for EditorCanvas {
                                     ImageLookup::Deferred
                                     | ImageLookup::Loading
                                     | ImageLookup::Failed(_) => {
-                                        let label = if img.alt.is_empty() {
-                                            "image"
-                                        } else {
-                                            img.alt.as_str()
-                                        };
-                                        let short: String = label.chars().take(32).collect();
-                                        let (text, clickable, text_color) = match &state {
-                                            ImageLookup::Deferred => (
-                                                format!("Load: {short}"),
-                                                true,
-                                                self.theme.syn_link,
-                                            ),
-                                            ImageLookup::Loading => (
-                                                format!("Loading: {short}..."),
-                                                false,
-                                                self.theme.fg_muted,
-                                            ),
-                                            ImageLookup::Failed(_) => (
-                                                format!("Retry: {short}"),
-                                                true,
-                                                self.theme.diff_remove,
-                                            ),
-                                            ImageLookup::Loaded(_) => unreachable!(),
-                                        };
-                                        let runs = vec![TextRun {
-                                            len: text.len(),
-                                            font: ui_font.clone(),
-                                            color: text_color,
-                                            background_color: None,
-                                            underline: None,
-                                            strikethrough: None,
-                                        }];
-                                        let shaped = window.text_system().shape_line(
-                                            SharedString::from(text),
-                                            px((self.font_size - 2.0).max(10.0)),
-                                            &runs,
-                                            None,
+                                        let action = self.image_action(
+                                            img,
+                                            &state,
+                                            &ui_font,
+                                            content_width,
+                                            window,
+                                            cx,
                                         );
-                                        let pad_x = px(6.0);
-                                        let chip_w =
-                                            (shaped.width + pad_x * 2.0).min(content_width);
-                                        let chip_h = base_lh;
                                         if x > text_origin_x
-                                            && x + chip_w > text_origin_x + content_width
+                                            && x + action.width > text_origin_x + content_width
                                         {
                                             x = text_origin_x;
                                             y += row_h + px(2.0);
                                             row_h = base_lh;
                                         }
-                                        let chip_y = y + (row_h - chip_h) * 0.5;
-                                        let chip_bounds = Bounds {
-                                            origin: point(x, chip_y),
-                                            size: size(chip_w, chip_h),
-                                        };
-                                        if chip_y + chip_h >= min_y && chip_y <= max_y {
-                                            window.paint_quad(gpui_kit::quad(
-                                                chip_bounds,
-                                                Corners::all(px(4.0)),
-                                                self.theme.code_bg,
-                                                gpui_kit::Edges::all(px(1.0)),
-                                                self.theme.border,
-                                                gpui_kit::BorderStyle::Solid,
-                                            ));
-                                            let _ = shaped.paint(
-                                                point(x + pad_x, chip_y + px(1.0)),
-                                                chip_h,
-                                                TextAlign::Left,
-                                                None,
+                                        let action_y = y + (row_h - base_lh) * 0.5;
+                                        if action_y + base_lh >= min_y
+                                            && action_y <= max_y
+                                            && let Some(bounds) = action.paint(
+                                                point(x, action_y),
+                                                base_lh,
+                                                self.theme,
                                                 window,
                                                 cx,
-                                            );
-                                            if clickable {
-                                                image_hits.push(ImageHit {
-                                                    bounds: chip_bounds,
-                                                    key,
-                                                });
-                                            }
+                                            )
+                                        {
+                                            image_hits.push(ImageHit { bounds, key });
                                         }
-                                        x += chip_w + chip_gap;
+                                        x += action.width + chip_gap;
                                     }
                                 }
                             }
@@ -2174,7 +2098,7 @@ impl Element for EditorCanvas {
                             seg_byte_start: 0,
                             seg_byte_end: live_map.display_text.len(),
                             live_map: Some(live_map),
-                            shaped: Some(shaped),
+                            shaped: Some(RowText::Single(Arc::clone(&shaped))),
                             jump_to_offset: None,
                         });
                     }
@@ -2248,7 +2172,7 @@ impl Element for EditorCanvas {
                             seg_byte_start: 0,
                             seg_byte_end: live_map.display_text.len(),
                             live_map: Some(live_map),
-                            shaped: Some(shaped),
+                            shaped: Some(RowText::Single(Arc::clone(&shaped))),
                             jump_to_offset: None,
                         });
                     }
@@ -2329,7 +2253,7 @@ impl Element for EditorCanvas {
                             seg_byte_start: 0,
                             seg_byte_end: live_map.display_text.len(),
                             live_map: Some(live_map),
-                            shaped: Some(shaped),
+                            shaped: Some(RowText::Single(Arc::clone(&shaped))),
                             jump_to_offset: None,
                         });
                     }
@@ -2425,7 +2349,7 @@ impl Element for EditorCanvas {
                             seg_byte_start: 0,
                             seg_byte_end: live_map.display_text.len(),
                             live_map: Some(live_map),
-                            shaped: Some(shaped),
+                            shaped: Some(RowText::Single(Arc::clone(&shaped))),
                             jump_to_offset: None,
                         });
                     }
@@ -2515,39 +2439,65 @@ impl Element for EditorCanvas {
                             checkbox_range,
                             checked,
                         });
-
-                        let lx = text_origin_x + px(indent_px + 22.0);
-                        let runs = build_live_runs(
-                            &live_map.display_text,
-                            0,
-                            &live_map.spans,
-                            &ui_font,
-                            &mono_font,
-                            self.theme,
-                            if checked {
-                                self.theme.fg_muted
-                            } else {
-                                self.theme.fg
-                            },
-                            false,
-                            false,
-                        );
-                        let find_spans = self.live_find_spans(
-                            line_start,
-                            &live_map,
-                            0..live_map.display_text.len(),
-                        );
-                        let runs = apply_find_to_runs(runs, &find_spans, self.theme);
-                        let shaped = window.text_system().shape_line(
-                            SharedString::from(live_map.display_text.clone()),
-                            base_fs,
-                            &runs,
-                            None,
-                        );
-                        paint_shaped_line(&shaped, point(lx, cursor_y), base_lh, window, cx);
+                    }
+                    let inset = px(indent_px + 22.0);
+                    let lx = text_origin_x + inset;
+                    let runs = build_live_runs(
+                        &live_map.display_text,
+                        0,
+                        &live_map.spans,
+                        &ui_font,
+                        &mono_font,
+                        self.theme,
+                        if checked {
+                            self.theme.fg_muted
+                        } else {
+                            self.theme.fg
+                        },
+                        false,
+                        false,
+                    );
+                    let find_spans =
+                        self.live_find_spans(line_start, &live_map, 0..live_map.display_text.len());
+                    let runs = apply_find_to_runs(runs, &find_spans, self.theme);
+                    let available = (content_width - inset).max(px(1.));
+                    let text = SharedString::from(live_map.display_text.clone());
+                    let wrapped = if self.soft_wrap {
+                        window
+                            .text_system()
+                            .shape_text(text.clone(), base_fs, &runs, Some(available), None)
+                            .ok()
+                            .and_then(|mut lines| lines.pop())
+                    } else {
+                        None
+                    };
+                    let origin = point(lx, cursor_y);
+                    let height = wrapped
+                        .as_ref()
+                        .map_or(base_lh, |line| line.size(base_lh).height);
+                    if cursor_y + height >= min_y {
+                        let shaped = if let Some(line) = wrapped {
+                            let _ = line.paint_background(
+                                origin,
+                                base_lh,
+                                TextAlign::Left,
+                                None,
+                                window,
+                                cx,
+                            );
+                            let _ = line.paint(origin, base_lh, TextAlign::Left, None, window, cx);
+                            RowText::Wrapped {
+                                line: Arc::clone(&line),
+                                line_height: base_lh,
+                            }
+                        } else {
+                            let line = window.text_system().shape_line(text, base_fs, &runs, None);
+                            paint_shaped_line(&line, origin, base_lh, window, cx);
+                            RowText::Single(Arc::clone(&line))
+                        };
                         painted_rows.push(PaintedRow {
                             y: cursor_y,
-                            height: base_lh,
+                            height,
                             text_x: lx,
                             doc_line_start: line_start,
                             seg_byte_start: 0,
@@ -2557,7 +2507,7 @@ impl Element for EditorCanvas {
                             jump_to_offset: None,
                         });
                     }
-                    cursor_y += base_lh;
+                    cursor_y += height;
                 }
                 LineKind::CodeOpen { language } => {
                     if cursor_y >= min_y {
@@ -2861,7 +2811,7 @@ impl Element for EditorCanvas {
                                     seg_byte_start: seg.start,
                                     seg_byte_end: seg.end,
                                     live_map: Some(Rc::clone(&live_map)),
-                                    shaped: Some(shaped),
+                                    shaped: Some(RowText::Single(Arc::clone(&shaped))),
                                     jump_to_offset: None,
                                 });
                             }
@@ -2998,7 +2948,7 @@ impl Element for EditorCanvas {
                                     seg_byte_start,
                                     seg_byte_end,
                                     live_map: None,
-                                    shaped: Some(shaped),
+                                    shaped: Some(RowText::Single(Arc::clone(&shaped))),
                                     jump_to_offset: None,
                                 });
                             }
@@ -3074,6 +3024,9 @@ impl Element for EditorCanvas {
         cache.rows = painted_rows;
         cache.checkboxes = checkboxes;
         cache.image_hits = image_hits;
+        cache.hovered_image = cache
+            .image_at(window.mouse_position())
+            .map(|hit| hit.bounds);
         cache.scrollbar = scrollbar_metrics;
         cache.last_bounds = bounds;
         cache.visible_lines = render_start..render_end;
@@ -3202,7 +3155,7 @@ impl EditorCanvas {
                 seg_byte_start: line_start,
                 seg_byte_end: line_start + line_text.len(),
                 live_map: None,
-                shaped: Some(shaped),
+                shaped: Some(RowText::Single(Arc::clone(&shaped))),
                 jump_to_offset: None,
             });
         }

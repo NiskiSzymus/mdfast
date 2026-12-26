@@ -2941,7 +2941,6 @@ impl Render for WorkspaceView {
                             div()
                                 .id("open-integrations")
                                 .cursor_pointer()
-                                .text_color(theme.accent)
                                 .hover(|style| style.text_color(theme.fg))
                                 .on_mouse_down(
                                     MouseButton::Left,
@@ -3357,7 +3356,13 @@ impl Render for WorkspaceView {
                             .h_full()
                             .overflow_hidden()
                             .when(self.hovering_scrollbar, |el| el.cursor_default())
-                            .when(!self.hovering_scrollbar, |el| el.cursor_text())
+                            .when(!self.hovering_scrollbar, |el| {
+                                if self.active_tab().hovering_image_action() {
+                                    el.cursor_pointer()
+                                } else {
+                                    el.cursor_text()
+                                }
+                            })
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|view, event: &MouseDownEvent, window, cx| {
@@ -3444,7 +3449,9 @@ impl Render for WorkspaceView {
                                     }
                                 } else {
                                     let over = view.active_tab().is_over_scrollbar(event.position);
-                                    if over != view.hovering_scrollbar {
+                                    let image_changed =
+                                        view.active_tab_mut().update_image_hover(event.position);
+                                    if image_changed || over != view.hovering_scrollbar {
                                         view.hovering_scrollbar = over;
                                         cx.notify();
                                     }
