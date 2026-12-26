@@ -319,7 +319,7 @@ impl WorkspaceView {
                         .bg(theme.window_bg)
                         .border_1()
                         .border_color(theme.border)
-                        .child(format!("{input}│")),
+                        .child(self.bridge.comment_edit.display(input)),
                 )
                 .child(row("save-comment", "Save draft", true, theme, cx));
         } else {

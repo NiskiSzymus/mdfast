@@ -14,6 +14,7 @@ This built-in tab is read-only. Press `Ctrl+E` to inspect the raw Markdown sourc
 | `Ctrl+W` | Close tab |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / previous tab |
 | `Ctrl+E` | Toggle Live Preview / Raw mode |
+| `Ctrl+Backspace` / `Ctrl+Delete` | Delete by word to the left / right in any text field |
 | `Ctrl+F` | Find (supports case sensitivity and regex) |
 | `Ctrl+H` | Find and replace |
 | `F3` / `Shift+F3` | Next / previous match |
@@ -27,7 +28,7 @@ This built-in tab is read-only. Press `Ctrl+E` to inspect the raw Markdown sourc
 | `Ctrl+Z` | Undo |
 | `Ctrl+Y` / `Ctrl+Shift+Z` | Redo |
 | `Ctrl+B` / `Ctrl+I` / `Ctrl+K` | Bold / italic / insert link |
-| `Tab` / `Shift+Tab` | Indent / unindent selected lines |
+| `Tab` / `Shift+Tab` | Insert four spaces or indent selected lines / remove one indent |
 | `Ctrl+A` / `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | Select all / Copy / Cut / Paste |
 | `Ctrl+Q` | Quit |
 
