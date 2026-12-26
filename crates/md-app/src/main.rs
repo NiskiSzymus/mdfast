@@ -108,6 +108,8 @@ actions!(
         CloseTab,
         NextTab,
         PrevTab,
+        Indent,
+        Outdent,
         ToggleFind,
         ToggleReplace,
         FindNext,
@@ -1548,6 +1550,31 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    // GPUI's root handles Tab as a focus action before raw key-down listeners.
+    fn handle_tab(&mut self, reverse: bool, cx: &mut Context<Self>) {
+        if self.bridge.comment.is_some() || self.recent_open || self.goto_open || self.palette_open
+        {
+            return;
+        }
+        if self.find_open && self.find_input_focused {
+            if self.replace_open {
+                self.find_field = match self.find_field {
+                    FindField::Find => FindField::Replace,
+                    FindField::Replace => FindField::Find,
+                };
+                cx.notify();
+            }
+            return;
+        }
+        if reverse {
+            self.active_tab_mut().unindent_selection();
+        } else {
+            self.active_tab_mut().indent_selection();
+        }
+        self.request_active_highlight();
+        cx.notify();
+    }
+
     fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -1677,14 +1704,6 @@ impl WorkspaceView {
                     cx.notify();
                     return;
                 }
-                "tab" if !ctrl && self.replace_open => {
-                    self.find_field = match self.find_field {
-                        FindField::Find => FindField::Replace,
-                        FindField::Replace => FindField::Find,
-                    };
-                    cx.notify();
-                    return;
-                }
                 "enter" if !ctrl => {
                     if self.find_field == FindField::Replace {
                         if shift {
@@ -1775,14 +1794,6 @@ impl WorkspaceView {
             }
             "enter" if !ctrl && !alt => {
                 self.active_tab_mut().insert_newline_smart();
-                true
-            }
-            "tab" if !ctrl && !alt => {
-                if shift {
-                    self.active_tab_mut().unindent_selection();
-                } else {
-                    self.active_tab_mut().indent_selection();
-                }
                 true
             }
             "escape" if self.find_open => {
@@ -2959,6 +2970,8 @@ impl Render for WorkspaceView {
                 view.close_tab_at(idx);
                 cx.notify();
             }))
+            .on_action(cx.listener(|view, _: &Indent, _, cx| view.handle_tab(false, cx)))
+            .on_action(cx.listener(|view, _: &Outdent, _, cx| view.handle_tab(true, cx)))
             .on_action(cx.listener(|view, _: &NextTab, _, cx| {
                 if !view.tabs.is_empty() {
                     view.active_tab = (view.active_tab + 1) % view.tabs.len();
@@ -3580,6 +3593,8 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-s", SaveFile, Some("Editor")),
         KeyBinding::new("ctrl-shift-s", SaveFileAs, Some("Editor")),
         KeyBinding::new("ctrl-w", CloseTab, Some("Editor")),
+        KeyBinding::new("tab", Indent, Some("Editor")),
+        KeyBinding::new("shift-tab", Outdent, Some("Editor")),
         KeyBinding::new("ctrl-tab", NextTab, Some("Editor")),
         KeyBinding::new("ctrl-shift-tab", PrevTab, Some("Editor")),
         KeyBinding::new("ctrl-f", ToggleFind, Some("Editor")),
