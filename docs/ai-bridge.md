@@ -6,7 +6,7 @@ AI Bridge lets a local MCP client open an existing Markdown file or send Markdow
 
 - **Windows setup** offers an unchecked **Install MDFast AI Bridge** task. To add it later, run the matching `mdfast-ai-<version>-setup-x64.exe` and select the folder containing `mdfast.exe`.
 - **Portable Windows, Linux and macOS** users can extract the matching `-ai` archive. Place the trusted `mdfast-mcp` executable next to `mdfast` and preserve execute permissions. Use the same release for both programs.
-- **Source builds** use `cargo build --release --locked -p md-app -p md-mcp`. Omit `-p md-mcp` in a clean output directory for the standalone editor. Run `./packaging/windows/build-installers.ps1 -Version 0.4.0` with the workspace version and Inno Setup 6 to package both Windows installers.
+- **Source builds** use `cargo build --release --locked -p md-app -p md-mcp`. Omit `-p md-mcp` in a clean output directory for the standalone editor. Run `./packaging/windows/build-installers.ps1 -Version 0.5.0` with the workspace version and Inno Setup 6 to package both Windows installers.
 
 Restart the editor after installing. The status bar shows **AI Integrations** only with the companion installed. The command palette also contains **AI: Integrations and Workspace**. The first request or opening the panel starts a local worker. Each configured agent can start a separate MCP stdio process.
 
