@@ -7,6 +7,7 @@ mod watcher;
 
 mod editor_layer;
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -389,6 +390,26 @@ impl Focusable for WorkspaceView {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
         self.focus_handle.clone()
     }
+}
+
+// Windows reports AltGr as Ctrl+Alt. GPUI tells us when the layout used
+// those modifiers to produce text instead of a shortcut.
+fn text_input_event(event: &KeyDownEvent) -> Cow<'_, KeyDownEvent> {
+    let key = &event.keystroke;
+    if event.prefer_character_input
+        && key.modifiers.alt
+        && !key.modifiers.platform
+        && key
+            .key_char
+            .as_deref()
+            .is_some_and(|s| !s.is_empty() && !s.chars().any(char::is_control))
+    {
+        let mut input = event.clone();
+        input.keystroke.modifiers.control = false;
+        input.keystroke.modifiers.alt = false;
+        return Cow::Owned(input);
+    }
+    Cow::Borrowed(event)
 }
 
 impl WorkspaceView {
@@ -1581,6 +1602,7 @@ impl WorkspaceView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let event = &text_input_event(event);
         let ks = &event.keystroke;
         let ctrl = ks.modifiers.control;
         let alt = ks.modifiers.alt;
@@ -3711,6 +3733,39 @@ fn main() {
         })
         .detach_and_log_err(cx);
     });
+}
+
+#[test]
+fn altgr_preserves_layout_text_and_leaves_shortcuts_alone() {
+    for (key, letter) in "acelnosxz".chars().zip("ąćęłńóśźż".chars()) {
+        for shift in [false, true] {
+            let text = if shift {
+                letter.to_uppercase().to_string()
+            } else {
+                letter.to_string()
+            };
+            let mut event = KeyDownEvent {
+                keystroke: gpui_kit::Keystroke {
+                    key: key.to_string(),
+                    key_char: Some(text.clone()),
+                    modifiers: gpui_kit::Modifiers {
+                        control: true,
+                        alt: true,
+                        shift,
+                        ..Default::default()
+                    },
+                },
+                is_held: false,
+                prefer_character_input: true,
+            };
+            let input = text_input_event(&event);
+            assert_eq!(input.keystroke.key_char.as_deref(), Some(text.as_str()));
+            assert!(!input.keystroke.modifiers.control && !input.keystroke.modifiers.alt);
+            assert_eq!(input.keystroke.modifiers.shift, shift);
+            event.prefer_character_input = false;
+            assert_eq!(text_input_event(&event).as_ref(), &event);
+        }
+    }
 }
 
 #[cfg(test)]
