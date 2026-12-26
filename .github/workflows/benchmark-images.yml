@@ -1,0 +1,59 @@
+name: Benchmark images
+
+on:
+  release:
+    types: [published, released]
+  push:
+    branches: [main]
+    paths: [.github/workflows/benchmark-images.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: benchmark-images
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    if: github.event_name != 'release' || !github.event.release.prerelease
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+
+      - name: Render the latest stable results or initial placeholders
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag=$(gh release list --exclude-drafts --exclude-pre-releases --limit 100 --json tagName,isLatest --jq '.[] | select(.isLatest) | .tagName')
+          input=()
+          if [[ -n "$tag" ]]; then
+            assets=$(gh release view "$tag" --json assets --jq '.assets[].name')
+            if grep -Fxq benchmarks.json <<< "$assets"; then
+              gh release download "$tag" --pattern benchmarks.json --dir "$RUNNER_TEMP"
+              input=("$RUNNER_TEMP/benchmarks.json")
+            fi
+          fi
+          node benchmarks/images.mjs "$RUNNER_TEMP/images" "${input[@]}"
+
+      - name: Update the dedicated image branch
+        run: |
+          set -euo pipefail
+          if git ls-remote --exit-code origin refs/heads/benchmarks; then
+            git fetch origin refs/heads/benchmarks:refs/remotes/origin/benchmarks
+            git switch --track origin/benchmarks
+          else
+            git switch --orphan benchmarks
+          fi
+          cp "$RUNNER_TEMP"/images/*.svg .
+          git add performance.svg Windows-x64.svg Linux-x64.svg macOS-arm64.svg
+          if git diff --cached --quiet; then exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "docs: refresh release benchmark images"
+          git push origin HEAD:refs/heads/benchmarks

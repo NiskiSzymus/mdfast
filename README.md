@@ -28,6 +28,18 @@ mdfast is a standalone desktop editor for people who want Markdown files to stay
 - **Recovery:** session restore and scratch backups help protect unsaved work.
 - **Whole-word mouse selection:** double-click a word, then keep holding the left button and drag to extend the selection by whole words.
 
+## Performance
+
+Typing p95 on a 50,000-line Markdown document, measured from the edit through synchronous view preparation. Layout and painting are excluded.
+
+[![Windows x64 typing p95](https://raw.githubusercontent.com/NiskiSzymus/mdfast/benchmarks/Windows-x64.svg)](docs/benchmarks.md)
+[![Linux x64 typing p95](https://raw.githubusercontent.com/NiskiSzymus/mdfast/benchmarks/Linux-x64.svg)](docs/benchmarks.md)
+[![macOS ARM64 typing p95](https://raw.githubusercontent.com/NiskiSzymus/mdfast/benchmarks/macOS-arm64.svg)](docs/benchmarks.md)
+
+[![Latest stable benchmark results for Windows, Linux and macOS](https://raw.githubusercontent.com/NiskiSzymus/mdfast/benchmarks/performance.svg)](https://github.com/NiskiSzymus/mdfast/releases/latest)
+
+Open the [latest stable release](https://github.com/NiskiSzymus/mdfast/releases/latest) for the offline HTML charts, CSV, Markdown and raw JSON. See [methodology and historical measurements](docs/benchmarks.md) for the test conditions and local commands.
+
 ## Quick start
 
 ### Download a release
