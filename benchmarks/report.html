@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>mdfast · Release benchmarks</title>
+<style>
+  :root { color-scheme:light dark; --accent:#137764; --muted:#52647a; --line:#dae2eb; }
+  @media(prefers-color-scheme:dark) { :root { --accent:#66e6c1; --muted:#b3c2d7; --line:#394456 } }
+  body { max-width:1060px; margin:4vh auto; padding:0 4vw; font:16px/1.5 system-ui,sans-serif }
+  h1 { margin:.3em 0; font-size:clamp(24px,4vw,36px); letter-spacing:-.04em }
+  strong { color:var(--accent) } p,label,small { color:var(--muted) }
+  section { display:flex; flex-wrap:wrap; gap:1rem }
+  select { display:block; font:inherit; font-weight:600; padding:.45rem; border:1px solid var(--line); border-radius:6px }
+  figure { margin:2em 0; padding:1.2em; border:1px solid var(--line); border-radius:10px }
+  #bars div { display:grid; grid-template-columns:minmax(5em,auto) 1fr 8em; align-items:center; gap:1em; margin:.5em 0 }
+  i { height:1em; background:var(--accent); border-radius:3px }
+  article { overflow:auto }
+  table { width:100%; border-collapse:collapse; text-align:right; font-variant-numeric:tabular-nums }
+  th,td { white-space:nowrap; padding:.5em; border-bottom:1px solid var(--line) }
+  th:first-child,td:first-child { text-align:left }
+  small { overflow-wrap:anywhere }
+</style>
+<strong>mdfast / Performance</strong>
+<h1>Release benchmarks</h1>
+<p>Lower is better. Changes include differences in runner hardware. Typing covers synchronous preparation through construction of the editor canvas, excluding layout and paint.</p>
+<section>
+  <label>Platform<select id="platform"></select></label>
+  <label>Lines<select id="size"></select></label>
+  <label>Release<select id="version"></select></label>
+  <label>Compare with<select id="baseline"></select></label>
+</section>
+<figure>
+  <section>
+    <label>History<select id="metric"></select></label>
+    <label>Percentile<select id="percentile"></select></label>
+  </section>
+  <div id="bars"></div>
+</figure>
+<article>
+  <table>
+    <thead><tr><th>Metric</th><th>Samples</th><th>Selected</th><th>Baseline</th><th>Change</th></tr></thead>
+    <tbody></tbody>
+  </table>
+</article>
+<p>Single-operation timings show the median of five runs. Tail percentiles are available for repeated edits only. Binary sizes apply to every document size.</p>
+<small></small>
+<script>
+const { series, ids } = /*DATA*/;
+const get = id => document.getElementById(id);
+function options(id, list, selected) {
+  get(id).replaceChildren(...list.map(value => new Option(value, value)));
+  get(id).value = selected;
+}
+const current = series.at(-1);
+options('platform', ids, ids[0]);
+options('size', [...new Set(current.rows.map(r => r.lines).filter(Boolean))], 50000);
+options('version', series.map(s => s.tag), current.tag);
+options('baseline', ['None', ...series.map(s => s.tag)], series.at(-2)?.tag ?? 'None');
+options('metric', [...new Set(current.rows.map(r => r.name))], 'typing');
+options('percentile', ['p50','p95','p99'], 'p50');
+function render() {
+  const id = get('platform').value;
+  const lines = Number(get('size').value);
+  const visible = row => row.id === id && (!row.lines || row.lines === lines);
+  const selected = series.find(s => s.tag === get('version').value);
+  const base = series.find(s => s.tag === get('baseline').value);
+  const metric = get('metric').value;
+  const fmt = (v, unit) => v == null ? '—' : Number(v.toPrecision(4)) + ' ' + unit;
+  const bars = get('bars');
+  bars.replaceChildren();
+  const data = series.map(s => s.rows.find(r => visible(r) && r.name === metric));
+  const hasTail = data.some(row => row?.p95 != null);
+  const selector = get('percentile');
+  for (const option of selector.options) option.disabled = !hasTail && option.value !== 'p50';
+  if (!hasTail) selector.value = 'p50';
+  const p = selector.value;
+  const max = Math.max(...data.map(r => r?.[p] ?? 0));
+  data.forEach((row, i) => {
+    const line = document.createElement('div');
+    const bar = document.createElement('i');
+    bar.style.width = max ? (100 * (row?.[p] ?? 0) / max) + '%' : '0';
+    line.append(series[i].tag, bar, fmt(row?.[p], row?.unit));
+    bars.append(line);
+  });
+  const body = document.querySelector('tbody');
+  body.replaceChildren();
+  for (const row of selected.rows.filter(visible)) {
+    const v = row[p];
+    const b = base?.rows.find(r => visible(r) && r.name === row.name)?.[p];
+    const change = v != null && b > 0 ? ((v / b - 1) * 100).toFixed(1) + '%' : '—';
+    const tr = body.insertRow();
+    for (const cell of [row.name, row.n, fmt(v, row.unit), fmt(b, row.unit), change]) {
+      tr.insertCell().textContent = cell;
+    }
+  }
+  document.querySelector('small').textContent = [selected, base].filter(Boolean).map(s => {
+    const env = s.environments?.find(e => e.id === id);
+    return env ? s.tag + ' · ' + Object.values(env).join(' · ') : '';
+  }).join(' / ');
+}
+document.addEventListener('change', render);
+render();
+</script>
+</html>
