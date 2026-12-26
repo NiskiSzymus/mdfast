@@ -21,7 +21,7 @@ jobs:
   build:
     name: Build Release (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -97,6 +97,19 @@ jobs:
           tar -czf "dist/mdfast-${TAG}-macos-arm64.tar.gz" -C target/release mdfast
           tar -czf "dist/mdfast-${TAG}-macos-arm64-ai.tar.gz" -C target/release mdfast mdfast-mcp
 
+      - name: Build benchmark examples
+        run: cargo build --release --locked -p md-core -p md-editor --example bench_50k --example bench_preview
+
+      - name: Measure release performance
+        run: node benchmarks/collect.mjs measurements
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: measurements-${{ matrix.os }}
+          path: measurements/*.json
+          if-no-files-found: error
+          retention-days: 7
+
       - name: Upload release artifacts
         uses: actions/upload-artifact@v7
         with:
@@ -105,9 +118,54 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  report:
+    name: Generate benchmark reports
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: measurements-*
+          path: measurements
+          merge-multiple: true
+
+      - name: Compare with the previous published stable ancestor
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release list --exclude-drafts --exclude-pre-releases --limit 100 --json tagName --jq '.[].tagName' > stable-tags
+          git tag --merged HEAD --sort=-version:refname --list 'v*' > ancestors
+          baseline=()
+          while read -r tag; do
+            if [[ "$tag" == "$GITHUB_REF_NAME" ]] || ! grep -Fxq -- "$tag" stable-tags; then continue; fi
+            assets=$(gh release view "$tag" --json assets --jq '.assets[].name')
+            if grep -Fxq benchmarks.json <<< "$assets"; then
+              gh release download "$tag" --pattern benchmarks.json --dir previous
+              baseline=(previous/benchmarks.json)
+            fi
+            break
+          done < ancestors
+          version=preview
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then version="$GITHUB_REF_NAME"; fi
+          node benchmarks/report.mjs "$version" measurements reports "${baseline[@]}"
+          cat reports/summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: benchmark-reports
+          path: reports/*
+          if-no-files-found: error
+          retention-days: 7
+
   publish:
     name: Publish GitHub Release
-    needs: build
+    needs: report
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -141,8 +199,20 @@ jobs:
       - name: Download build artifacts
         uses: actions/download-artifact@v7
         with:
+          pattern: mdfast-*
           path: release-assets
           merge-multiple: true
+
+      - uses: actions/download-artifact@v7
+        with:
+          name: benchmark-reports
+          path: reports
+
+      - name: Include benchmark results in the draft
+        run: |
+          echo >> release-notes.md
+          cat reports/summary.md >> release-notes.md
+          cp reports/benchmarks.* release-assets/
 
       - name: Generate SHA-256 checksums
         run: |

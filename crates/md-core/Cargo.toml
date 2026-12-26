@@ -9,3 +9,6 @@ crop.workspace = true
 encoding_rs.workspace = true
 tree-sitter.workspace = true
 tree-sitter-md.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

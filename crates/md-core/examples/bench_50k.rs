@@ -1,25 +1,16 @@
-use std::time::{Duration, Instant};
+use std::time::Instant;
+use std::{fs, hint::black_box};
 
 use md_core::{Document, MarkdownEngine};
 
-const TARGET_LINES: usize = 50_000;
-const EDIT_ITERATIONS: usize = 500;
 const INITIAL_VIEWPORT_BYTES: usize = 64 * 1024;
 
 mod common;
 use common::build_fixture;
 
-fn percentile(sorted: &[Duration], p: f64) -> Duration {
-    if sorted.is_empty() {
-        return Duration::ZERO;
-    }
-    let idx = ((sorted.len() - 1) as f64 * p).round() as usize;
-    sorted[idx.min(sorted.len() - 1)]
-}
-
 fn main() {
-    let fixture = build_fixture(TARGET_LINES);
-    let byte_size = fixture.len();
+    let mut measurements = common::Measurements::from_args(500);
+    let fixture = build_fixture(measurements.lines);
 
     let t_load = Instant::now();
     let mut doc = Document::from_bytes(fixture.as_bytes(), None);
@@ -36,7 +27,7 @@ fn main() {
     let full_elapsed = t_full.elapsed();
 
     let t_features = Instant::now();
-    let features = engine.extract_features(doc.rope());
+    let _features = black_box(engine.extract_features(doc.rope()));
     let features_elapsed = t_features.elapsed();
 
     // Edit inside a paragraph body (representative of normal typing, not breaking a heading marker).
@@ -53,8 +44,8 @@ fn main() {
     let viewport_end = doc
         .rope()
         .byte_of_line((edit_line + 70).min(doc.line_count().saturating_sub(1)));
-    let mut edit_timings = Vec::with_capacity(EDIT_ITERATIONS);
-    let mut inline_timings = Vec::with_capacity(EDIT_ITERATIONS);
+    let mut edit_timings = Vec::with_capacity(measurements.edits);
+    let mut inline_timings = Vec::with_capacity(measurements.edits);
 
     // Compare flat &[u8] block parse vs RopeByteCursor to isolate callback overhead.
     let mut flat_parser = tree_sitter::Parser::new();
@@ -97,8 +88,8 @@ fn main() {
     let _single = engine.parse_inline_in_range(doc.rope(), edit_offset..single_line_end);
     let single_inline_elapsed = t_single_inline.elapsed();
 
-    let mut rope_edit_timings = Vec::with_capacity(EDIT_ITERATIONS);
-    for i in 0..EDIT_ITERATIONS {
+    let mut rope_edit_timings = Vec::with_capacity(measurements.edits);
+    for i in 0..measurements.edits {
         let ch = if i % 2 == 0 { "a" } else { "b" };
         let t_r = Instant::now();
         let change = doc
@@ -114,9 +105,6 @@ fn main() {
         let _inline = engine.parse_inline_in_range(doc.rope(), edit_offset..viewport_end);
         inline_timings.push(t_inline.elapsed());
     }
-    rope_edit_timings.sort();
-    edit_timings.sort();
-    inline_timings.sort();
 
     let t_undo = Instant::now();
     let undo_changes = doc.undo();
@@ -130,64 +118,42 @@ fn main() {
     let _snap = doc.snapshot();
     let snap_elapsed = t_snap.elapsed();
 
-    println!("=== mdfast Phase 0 Benchmark ({TARGET_LINES} lines, {byte_size} bytes) ===");
-    println!("Lines in rope      : {}", doc.line_count());
-    println!(
-        "Line ending / enc  : {} / {}",
-        doc.line_ending().label(),
-        doc.encoding().label()
-    );
-    println!(
-        "Headings / fences  : {} / {}",
-        features.headings.len(),
-        features.code_blocks.len()
-    );
-    println!(
-        "Load into rope     : {:.3} ms",
-        load_elapsed.as_secs_f64() * 1_000.0
-    );
-    println!(
-        "Prefix parse (64KB): {:.3} ms",
-        prefix_elapsed.as_secs_f64() * 1_000.0
-    );
-    println!(
-        "Full block (rope)  : {:.3} ms",
-        full_elapsed.as_secs_f64() * 1_000.0
-    );
-    println!(
-        "Full block (flat)  : {:.3} ms",
-        flat_full_elapsed.as_secs_f64() * 1_000.0
-    );
-    println!(
-        "Inc block (flat)   : {:.3} ms",
-        flat_inc_elapsed.as_secs_f64() * 1_000.0
-    );
-    println!(
-        "Extract features   : {:.3} ms",
-        features_elapsed.as_secs_f64() * 1_000.0
-    );
-    println!(
-        "Rope edit only p50 : {:.3} us (p95={:.3} us)",
-        percentile(&rope_edit_timings, 0.50).as_secs_f64() * 1_000_000.0,
-        percentile(&rope_edit_timings, 0.95).as_secs_f64() * 1_000_000.0,
-    );
-    println!(
-        "Tree inc block p50 : {:.3} ms (p95={:.3} ms, p99={:.3} ms)",
-        percentile(&edit_timings, 0.50).as_secs_f64() * 1_000.0,
-        percentile(&edit_timings, 0.95).as_secs_f64() * 1_000.0,
-        percentile(&edit_timings, 0.99).as_secs_f64() * 1_000.0,
-    );
-    println!(
-        "Inline 1-line      : {:.3} ms | 70-line p50: {:.3} ms",
-        single_inline_elapsed.as_secs_f64() * 1_000.0,
-        percentile(&inline_timings, 0.50).as_secs_f64() * 1_000.0,
-    );
-    println!(
-        "Undo + block parse : {:.3} ms",
-        undo_elapsed.as_secs_f64() * 1_000.0
-    );
-    println!(
-        "O(1) snapshot clone: {:.3} us",
-        snap_elapsed.as_secs_f64() * 1_000_000.0
-    );
+    for (name, time) in [
+        ("load", load_elapsed),
+        ("prefix_parse", prefix_elapsed),
+        ("block_parse", full_elapsed),
+        ("flat_parse", flat_full_elapsed),
+        ("flat_update", flat_inc_elapsed),
+        ("extract_features", features_elapsed),
+        ("inline_line", single_inline_elapsed),
+        ("undo_parse", undo_elapsed),
+        ("snapshot", snap_elapsed),
+    ] {
+        measurements.record(name, time);
+    }
+    for (name, times) in [
+        ("rope_edit", rope_edit_timings),
+        ("block_update", edit_timings),
+        ("inline_viewport", inline_timings),
+    ] {
+        for time in times {
+            measurements.record(name, time);
+        }
+    }
+
+    // Only operate on a newly created directory, even when a previous run failed.
+    let dir = std::env::temp_dir().join(format!("mdfast-bench-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("fixture.md");
+    fs::write(&path, &fixture).unwrap();
+    let start = Instant::now();
+    let mut opened = Document::open(&path).unwrap();
+    measurements.record("disk_open", start.elapsed());
+    let start = Instant::now();
+    opened.save_to(&path).unwrap();
+    measurements.record("disk_save", start.elapsed());
+    assert_eq!(fs::read_to_string(&path).unwrap(), fixture);
+    fs::remove_file(path).unwrap();
+    fs::remove_dir(dir).unwrap();
+    measurements.finish(fixture.len());
 }
