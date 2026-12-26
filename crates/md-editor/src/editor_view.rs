@@ -19,6 +19,7 @@ mod search;
 use navigation::{
     next_char_boundary, next_word_boundary, prev_char_boundary, prev_word_boundary, word_range_at,
 };
+pub use navigation::{next_word_offset, previous_word_start};
 
 use crate::highlight::{HighlightResult, LineSpan, TokenKind};
 use crate::image_cache::{

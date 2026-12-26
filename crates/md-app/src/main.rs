@@ -336,6 +336,7 @@ struct WorkspaceView {
     recent_files: Vec<PathBuf>,
     goto_open: bool,
     goto_query: String,
+    goto_edit: LineEditState,
     recent_open: bool,
     recent_selected: usize,
     focus_handle: FocusHandle,
@@ -420,6 +421,7 @@ impl WorkspaceView {
             recent_files: Vec::new(),
             goto_open: false,
             goto_query: String::new(),
+            goto_edit: LineEditState::default(),
             recent_open: false,
             recent_selected: 0,
             focus_handle,
@@ -650,6 +652,62 @@ impl WorkspaceView {
     fn active_tab_mut(&mut self) -> &mut EditorBuffer {
         let idx = self.active_tab.min(self.tabs.len().saturating_sub(1));
         &mut self.tabs[idx]
+    }
+
+    fn focused_field(&mut self) -> Option<(FieldKind, &mut LineEditState, &mut String)> {
+        if let Some(comment) = &mut self.bridge.comment {
+            return Some((FieldKind::Comment, &mut self.bridge.comment_edit, comment));
+        }
+        if self.recent_open {
+            return None;
+        }
+        if self.goto_open {
+            return Some((
+                FieldKind::LineNumber,
+                &mut self.goto_edit,
+                &mut self.goto_query,
+            ));
+        }
+        if self.palette_open {
+            return Some((
+                FieldKind::Palette,
+                &mut self.palette_edit,
+                &mut self.palette_query,
+            ));
+        }
+        if self.find_open && self.find_input_focused {
+            let tab = self.tabs.get_mut(self.active_tab)?;
+            return Some(match self.find_field {
+                FindField::Find => (FieldKind::Find, &mut self.find_edit, &mut tab.find_query),
+                FindField::Replace => (
+                    FieldKind::Replace,
+                    &mut self.replace_edit,
+                    &mut tab.replace_query,
+                ),
+            });
+        }
+        None
+    }
+
+    // Consume edits even at a field boundary so they cannot reach the document.
+    fn edit_field(&mut self, command: FieldCommand<'_>) -> bool {
+        let Some((kind, edit, text)) = self.focused_field() else {
+            return false;
+        };
+        if edit.apply(text, kind, command) {
+            match kind {
+                FieldKind::Find => {
+                    let query = std::mem::take(text);
+                    self.active_tab_mut().set_find_query(query);
+                }
+                FieldKind::Palette => {
+                    self.palette_selected = 0;
+                    self.palette_scroll = 0;
+                }
+                _ => {}
+            }
+        }
+        true
     }
 
     fn make_buffer(&mut self, doc: Document) -> EditorBuffer {
@@ -1417,6 +1475,7 @@ impl WorkspaceView {
             PaletteCommand::GoToLine => {
                 self.goto_open = true;
                 self.goto_query.clear();
+                self.goto_edit.reset();
             }
             PaletteCommand::ZoomIn => self.set_font_size_all(self.pref_font_size + 1.0),
             PaletteCommand::ZoomOut => self.set_font_size_all(self.pref_font_size - 1.0),
@@ -1500,6 +1559,13 @@ impl WorkspaceView {
         let alt = ks.modifiers.alt;
         let shift = ks.modifiers.shift;
 
+        if !alt
+            && let Some(command) = FieldCommand::from_key(&ks.key, ctrl, ks.key_char.as_deref())
+            && self.edit_field(command)
+        {
+            cx.notify();
+            return;
+        }
         if self.handle_review_key(event, cx) {
             return;
         }
@@ -1533,11 +1599,7 @@ impl WorkspaceView {
                     cx.notify();
                     return;
                 }
-                _ => {
-                    if !ctrl {
-                        return;
-                    }
-                }
+                _ => return,
             }
         }
 
@@ -1562,28 +1624,9 @@ impl WorkspaceView {
                     cx.notify();
                     return;
                 }
-                "backspace" if !ctrl => {
-                    self.goto_query.pop();
-                    cx.notify();
-                    return;
-                }
-                _ if !ctrl => {
-                    if let Some(text) = &ks.key_char
-                        && text.chars().all(|c| c.is_ascii_digit())
-                        && !text.is_empty()
-                    {
-                        self.goto_query.push_str(text);
-                        cx.notify();
-                        return;
-                    }
-                }
-                _ => {}
-            }
-            if !ctrl {
-                return;
+                _ => return,
             }
         }
-
         // Command Palette keyboard routing
         if self.palette_open && !alt {
             let items = self.filtered_palette_commands();
@@ -1618,63 +1661,9 @@ impl WorkspaceView {
                     }
                     return;
                 }
-                "left" if !ctrl => {
-                    self.palette_edit.move_left(&self.palette_query);
-                    cx.notify();
-                    return;
-                }
-                "right" if !ctrl => {
-                    self.palette_edit.move_right(&self.palette_query);
-                    cx.notify();
-                    return;
-                }
-                "home" if !ctrl => {
-                    self.palette_edit.move_home();
-                    cx.notify();
-                    return;
-                }
-                "end" if !ctrl => {
-                    self.palette_edit.move_end(&self.palette_query);
-                    cx.notify();
-                    return;
-                }
-                "delete" if !ctrl => {
-                    self.palette_edit.delete(&mut self.palette_query);
-                    self.palette_selected = 0;
-                    cx.notify();
-                    return;
-                }
-                "backspace" => {
-                    if ctrl {
-                        self.palette_edit
-                            .delete_word_backward(&mut self.palette_query);
-                    } else {
-                        self.palette_edit.backspace(&mut self.palette_query);
-                    }
-                    self.palette_selected = 0;
-                    self.palette_scroll = 0;
-                    cx.notify();
-                    return;
-                }
-                _ if !ctrl => {
-                    if let Some(text) = &ks.key_char
-                        && !text.is_empty()
-                        && !text.chars().all(char::is_control)
-                    {
-                        self.palette_edit.insert(&mut self.palette_query, text);
-                        self.palette_selected = 0;
-                        self.palette_scroll = 0;
-                        cx.notify();
-                        return;
-                    }
-                }
-                _ => {}
-            }
-            if !ctrl {
-                return;
+                _ => return,
             }
         }
-
         // Route typing into the inline Find / Replace bar only while one of its inputs is focused.
         if self.find_open && self.find_input_focused && !alt {
             match ks.key.as_str() {
@@ -1713,121 +1702,9 @@ impl WorkspaceView {
                     cx.notify();
                     return;
                 }
-                "left" if !ctrl => {
-                    match self.find_field {
-                        FindField::Find => {
-                            let q = self.active_tab().find_query.clone();
-                            self.find_edit.move_left(&q);
-                        }
-                        FindField::Replace => {
-                            let q = self.active_tab().replace_query.clone();
-                            self.replace_edit.move_left(&q);
-                        }
-                    }
-                    cx.notify();
-                    return;
-                }
-                "right" if !ctrl => {
-                    match self.find_field {
-                        FindField::Find => {
-                            let q = self.active_tab().find_query.clone();
-                            self.find_edit.move_right(&q);
-                        }
-                        FindField::Replace => {
-                            let q = self.active_tab().replace_query.clone();
-                            self.replace_edit.move_right(&q);
-                        }
-                    }
-                    cx.notify();
-                    return;
-                }
-                "home" if !ctrl => {
-                    match self.find_field {
-                        FindField::Find => self.find_edit.move_home(),
-                        FindField::Replace => self.replace_edit.move_home(),
-                    }
-                    cx.notify();
-                    return;
-                }
-                "end" if !ctrl => {
-                    match self.find_field {
-                        FindField::Find => {
-                            let q = self.active_tab().find_query.clone();
-                            self.find_edit.move_end(&q);
-                        }
-                        FindField::Replace => {
-                            let q = self.active_tab().replace_query.clone();
-                            self.replace_edit.move_end(&q);
-                        }
-                    }
-                    cx.notify();
-                    return;
-                }
-                "delete" if !ctrl => {
-                    match self.find_field {
-                        FindField::Find => {
-                            let mut q = self.active_tab().find_query.clone();
-                            self.find_edit.delete(&mut q);
-                            self.active_tab_mut().set_find_query(q);
-                        }
-                        FindField::Replace => {
-                            let mut q = self.active_tab().replace_query.clone();
-                            self.replace_edit.delete(&mut q);
-                            self.active_tab_mut().replace_query = q;
-                        }
-                    }
-                    cx.notify();
-                    return;
-                }
-                "backspace" => {
-                    match self.find_field {
-                        FindField::Find => {
-                            let mut q = self.active_tab().find_query.clone();
-                            if ctrl {
-                                self.find_edit.delete_word_backward(&mut q);
-                            } else {
-                                self.find_edit.backspace(&mut q);
-                            }
-                            self.active_tab_mut().set_find_query(q);
-                        }
-                        FindField::Replace => {
-                            let mut q = self.active_tab().replace_query.clone();
-                            if ctrl {
-                                self.replace_edit.delete_word_backward(&mut q);
-                            } else {
-                                self.replace_edit.backspace(&mut q);
-                            }
-                            self.active_tab_mut().replace_query = q;
-                        }
-                    }
-                    cx.notify();
-                    return;
-                }
-                _ if !ctrl => {
-                    if let Some(text) = &ks.key_char
-                        && !text.is_empty()
-                        && !text.chars().all(char::is_control)
-                    {
-                        match self.find_field {
-                            FindField::Find => {
-                                let mut q = self.active_tab().find_query.clone();
-                                self.find_edit.insert(&mut q, text);
-                                self.active_tab_mut().set_find_query(q);
-                            }
-                            FindField::Replace => {
-                                let mut q = self.active_tab().replace_query.clone();
-                                self.replace_edit.insert(&mut q, text);
-                                self.active_tab_mut().replace_query = q;
-                            }
-                        }
-                        cx.notify();
-                        return;
-                    }
-                }
-                _ => {}
+                _ => return,
             }
         }
-
         // Editor navigation and editing keys.
         let handled = match ks.key.as_str() {
             "left" => {
@@ -2689,7 +2566,7 @@ impl Render for WorkspaceView {
 
         let goto_overlay = self.goto_open.then(|| {
             let total_lines = self.active_tab().doc.line_count();
-            let q = self.goto_query.clone();
+            let q = self.goto_edit.display(&self.goto_query);
             div()
                 .flex()
                 .flex_row()
@@ -2715,11 +2592,7 @@ impl Render for WorkspaceView {
                         .border_1()
                         .border_color(theme.accent)
                         .text_color(theme.fg)
-                        .child(if q.is_empty() {
-                            SharedString::from(" ")
-                        } else {
-                            SharedString::from(q)
-                        }),
+                        .child(q),
                 )
         });
 
@@ -3175,6 +3048,7 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(|view, _: &GoToLine, _, cx| {
                 view.goto_open = !view.goto_open;
                 view.goto_query.clear();
+                view.goto_edit.reset();
                 cx.notify();
             }))
             .on_action(cx.listener(|view, _: &ZoomIn, _, cx| {
@@ -3227,38 +3101,14 @@ impl Render for WorkspaceView {
                 cx.notify();
             }))
             .on_action(cx.listener(|view, _: &SelectAll, _, cx| {
-                if view.palette_open {
-                    view.palette_edit.select_all(&view.palette_query);
-                } else if view.find_open && view.find_input_focused {
-                    match view.find_field {
-                        FindField::Find => {
-                            let q = view.active_tab().find_query.clone();
-                            view.find_edit.select_all(&q);
-                        }
-                        FindField::Replace => {
-                            let q = view.active_tab().replace_query.clone();
-                            view.replace_edit.select_all(&q);
-                        }
-                    }
-                } else {
+                if !view.edit_field(FieldCommand::SelectAll) {
                     view.active_tab_mut().select_all();
                 }
                 cx.notify();
             }))
             .on_action(cx.listener(|view, _: &Copy, _, cx| {
-                let text = if view.palette_open {
-                    (!view.palette_query.is_empty()).then(|| view.palette_query.clone())
-                } else if view.find_open && view.find_input_focused {
-                    match view.find_field {
-                        FindField::Find => {
-                            let q = &view.active_tab().find_query;
-                            (!q.is_empty()).then(|| q.clone())
-                        }
-                        FindField::Replace => {
-                            let q = &view.active_tab().replace_query;
-                            (!q.is_empty()).then(|| q.clone())
-                        }
-                    }
+                let text = if let Some((_, _, text)) = view.focused_field() {
+                    (!text.is_empty()).then(|| text.clone())
                 } else {
                     view.active_tab().selected_text()
                 };
@@ -3267,6 +3117,14 @@ impl Render for WorkspaceView {
                 }
             }))
             .on_action(cx.listener(|view, _: &Cut, _, cx| {
+                if let Some((_, edit, text)) = view.focused_field() {
+                    if edit.select_all {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                        view.edit_field(FieldCommand::Delete(false));
+                        cx.notify();
+                    }
+                    return;
+                }
                 if let Some(text) = view.active_tab().selected_text() {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
                     if view.active_tab().read_only {
@@ -3283,27 +3141,9 @@ impl Render for WorkspaceView {
                 if let Some(item) = cx.read_from_clipboard()
                     && let Some(text) = item.text()
                 {
-                    if let Some(comment) = &mut view.bridge.comment {
-                        if comment.len() + text.len() <= 2048 {
-                            comment.push_str(&text);
-                        }
-                    } else if view.palette_open {
-                        view.palette_edit.insert(&mut view.palette_query, &text);
-                        view.palette_selected = 0;
-                        view.palette_scroll = 0;
-                    } else if view.find_open && view.find_input_focused {
-                        match view.find_field {
-                            FindField::Find => {
-                                let mut q = view.active_tab().find_query.clone();
-                                view.find_edit.insert(&mut q, &text);
-                                view.active_tab_mut().set_find_query(q);
-                            }
-                            FindField::Replace => {
-                                let mut q = view.active_tab().replace_query.clone();
-                                view.replace_edit.insert(&mut q, &text);
-                                view.active_tab_mut().replace_query = q;
-                            }
-                        }
+                    if view.edit_field(FieldCommand::Insert(&text)) {
+                        cx.notify();
+                        return;
                     } else if view.active_tab().read_only {
                         view.status_message = Some("Read-only tab.".to_owned());
                     } else {
@@ -3534,6 +3374,44 @@ fn clamp_scroll_step(current: usize, step: isize, max_scroll: usize) -> usize {
     }
 }
 
+#[derive(Clone, Copy)]
+enum FieldKind {
+    Comment,
+    LineNumber,
+    Palette,
+    Find,
+    Replace,
+}
+
+enum FieldCommand<'a> {
+    Insert(&'a str),
+    SelectAll,
+    Left(bool),
+    Right(bool),
+    Home,
+    End,
+    Backspace(bool),
+    Delete(bool),
+}
+
+impl<'a> FieldCommand<'a> {
+    fn from_key(key: &str, ctrl: bool, input: Option<&'a str>) -> Option<Self> {
+        Some(match key {
+            "left" => Self::Left(ctrl),
+            "right" => Self::Right(ctrl),
+            "home" => Self::Home,
+            "end" => Self::End,
+            "backspace" => Self::Backspace(ctrl),
+            "delete" => Self::Delete(ctrl),
+            "space" if !ctrl => Self::Insert(" "),
+            _ if !ctrl => {
+                Self::Insert(input.filter(|s| !s.is_empty() && !s.chars().any(char::is_control))?)
+            }
+            _ => return None,
+        })
+    }
+}
+
 #[derive(Default)]
 struct LineEditState {
     cursor: usize,
@@ -3634,21 +3512,52 @@ impl LineEditState {
         }
     }
 
-    fn delete_word_backward(&mut self, text: &mut String) {
-        if self.select_all {
-            text.clear();
-            self.cursor = 0;
-            self.select_all = false;
-            return;
-        }
+    // Returns whether the contents changed, independently of caret movement.
+    fn apply(&mut self, text: &mut String, kind: FieldKind, command: FieldCommand<'_>) -> bool {
+        use md_editor::editor_view::{next_word_offset, previous_word_start};
         self.clamp(text);
-        let mut head = text[..self.cursor].to_owned();
-        pop_last_word(&mut head);
-        let new_cursor = head.len();
-        text.replace_range(new_cursor..self.cursor, "");
-        self.cursor = new_cursor;
+        let before = text.len();
+        match command {
+            FieldCommand::Insert(value) => {
+                if matches!(kind, FieldKind::LineNumber)
+                    && !value.bytes().all(|c| c.is_ascii_digit())
+                {
+                    return false;
+                }
+                let retained = if self.select_all { 0 } else { before };
+                if matches!(kind, FieldKind::Comment) && retained + value.len() > 2048 {
+                    return false;
+                }
+                self.insert(text, value);
+                return true;
+            }
+            FieldCommand::SelectAll => self.select_all(text),
+            FieldCommand::Home => self.move_home(),
+            FieldCommand::End => self.move_end(text),
+            FieldCommand::Left(false) => self.move_left(text),
+            FieldCommand::Right(false) => self.move_right(text),
+            FieldCommand::Left(true) => {
+                self.select_all = false;
+                self.cursor = previous_word_start(&text[..self.cursor]);
+            }
+            FieldCommand::Right(true) => {
+                self.select_all = false;
+                self.cursor += next_word_offset(&text[self.cursor..]);
+            }
+            FieldCommand::Backspace(true) if !self.select_all => {
+                let start = previous_word_start(&text[..self.cursor]);
+                text.replace_range(start..self.cursor, "");
+                self.cursor = start;
+            }
+            FieldCommand::Delete(true) if !self.select_all => {
+                let end = self.cursor + next_word_offset(&text[self.cursor..]);
+                text.replace_range(self.cursor..end, "");
+            }
+            FieldCommand::Backspace(_) => self.backspace(text),
+            FieldCommand::Delete(_) => self.delete(text),
+        }
+        before != text.len()
     }
-
     fn display(&self, text: &str) -> String {
         if self.select_all && !text.is_empty() {
             return format!("[{text}]");
@@ -3658,24 +3567,6 @@ impl LineEditState {
             c -= 1;
         }
         format!("{}|{}", &text[..c], &text[c..])
-    }
-}
-
-fn pop_last_word(s: &mut String) {
-    let trimmed_end = s.trim_end().len();
-    s.truncate(trimmed_end);
-    if let Some((idx, ch)) = s.char_indices().rev().find(|&(_, c)| {
-        let is_word = c.is_alphanumeric() || c == '_';
-        !is_word
-    }) {
-        let end = idx + ch.len_utf8();
-        if end < s.len() {
-            s.truncate(end);
-        } else {
-            s.truncate(idx);
-        }
-    } else {
-        s.clear();
     }
 }
 
@@ -3822,7 +3713,51 @@ mod scroll_tests {
 
 #[cfg(test)]
 mod line_edit_tests {
-    use super::LineEditState;
+    use super::{FieldCommand, FieldKind, LineEditState};
+
+    #[test]
+    fn word_shortcuts_edit_only_the_requested_side_and_respect_selection() {
+        for kind in [
+            FieldKind::Comment,
+            FieldKind::Palette,
+            FieldKind::Find,
+            FieldKind::Replace,
+        ] {
+            let mut edit = LineEditState::default();
+            let mut text = String::from("żółć_2  ...łódź");
+            let ctrl = |key| FieldCommand::from_key(key, true, None).unwrap();
+            assert!(!edit.apply(&mut text, kind, ctrl("backspace")));
+            edit.apply(&mut text, kind, ctrl("right"));
+            assert_eq!(edit.display(&text), "żółć_2|  ...łódź");
+            edit.apply(&mut text, kind, ctrl("right"));
+            assert!(edit.apply(&mut text, kind, ctrl("delete")));
+            assert_eq!(edit.display(&text), "żółć_2  |łódź");
+            assert!(edit.apply(&mut text, kind, ctrl("backspace")));
+            assert_eq!(edit.display(&text), "|łódź");
+            edit.move_end(&text);
+            assert!(!edit.apply(&mut text, kind, ctrl("delete")));
+            edit.select_all(&text);
+            assert!(edit.apply(&mut text, kind, ctrl("delete")));
+            assert_eq!(edit.display(&text), "|");
+        }
+    }
+
+    #[test]
+    fn line_number_and_comment_keep_their_input_limits() {
+        let mut edit = LineEditState::default();
+        let mut text = String::new();
+        let line = FieldKind::LineNumber;
+        assert!(!edit.apply(&mut text, line, FieldCommand::Insert("12x")));
+        assert!(edit.apply(&mut text, line, FieldCommand::Insert("123")));
+        assert!(edit.apply(&mut text, line, FieldCommand::Backspace(true)));
+        assert!(text.is_empty());
+        let comment = FieldKind::Comment;
+        assert!(edit.apply(&mut text, comment, FieldCommand::Insert(&"ą".repeat(1024))));
+        assert!(!edit.apply(&mut text, comment, FieldCommand::Insert("x")));
+        edit.select_all(&text);
+        assert!(edit.apply(&mut text, comment, FieldCommand::Insert("ż")));
+        assert_eq!(text, "ż");
+    }
 
     #[test]
     fn line_edit_moves_edits_and_selects_utf8_safely() {

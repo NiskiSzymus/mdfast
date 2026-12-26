@@ -200,24 +200,19 @@ pub(super) fn prev_word_boundary(rope: &crop::Rope, offset: usize) -> usize {
         win_start -= 1;
     }
     let text = rope.byte_slice(win_start..end).to_string();
-    let mut pos = end;
-    let mut iter = text.char_indices().rev();
-    while let Some((idx, ch)) = iter.next() {
-        if !ch.is_whitespace() {
-            pos = win_start + idx;
-            let is_word = is_word_char(ch);
-            for (i2, c2) in iter {
-                let w2 = is_word_char(c2);
-                if c2.is_whitespace() || w2 != is_word {
-                    break;
-                }
-                pos = win_start + i2;
-            }
-            break;
-        }
-        pos = win_start + idx;
-    }
-    pos
+    win_start + previous_word_start(&text)
+}
+
+/// Byte offset reached by Ctrl+Left in the text before the caret.
+pub fn previous_word_start(prefix: &str) -> usize {
+    let trimmed = prefix.trim_end();
+    let Some(last) = trimmed.chars().next_back() else {
+        return 0;
+    };
+    let word = is_word_char(last);
+    trimmed
+        .trim_end_matches(|c: char| !c.is_whitespace() && is_word_char(c) == word)
+        .len()
 }
 
 pub(super) fn next_word_boundary(rope: &crop::Rope, offset: usize) -> usize {
@@ -231,26 +226,19 @@ pub(super) fn next_word_boundary(rope: &crop::Rope, offset: usize) -> usize {
         win_end += 1;
     }
     let text = rope.byte_slice(start..win_end).to_string();
-    let mut iter = text.char_indices().peekable();
-    while let Some(&(idx, ch)) = iter.peek() {
-        if ch.is_whitespace() {
-            iter.next();
-            if iter
-                .peek()
-                .is_some_and(|&(_, next_c)| !next_c.is_whitespace())
-            {
-                return start + idx + ch.len_utf8();
-            }
-        } else {
-            let is_word = is_word_char(ch);
-            for (i2, c2) in iter {
-                let w2 = is_word_char(c2);
-                if c2.is_whitespace() || w2 != is_word {
-                    return start + i2;
-                }
-            }
-            return win_end;
-        }
+    start + next_word_offset(&text)
+}
+
+/// Byte offset reached by Ctrl+Right in the text after the caret.
+pub fn next_word_offset(suffix: &str) -> usize {
+    let Some(first) = suffix.chars().next() else {
+        return 0;
+    };
+    if first.is_whitespace() {
+        return suffix.len() - suffix.trim_start().len();
     }
-    win_end
+    let word = is_word_char(first);
+    suffix
+        .find(|c: char| c.is_whitespace() || is_word_char(c) != word)
+        .unwrap_or(suffix.len())
 }
