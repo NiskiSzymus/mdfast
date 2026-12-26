@@ -5,25 +5,25 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use md_core::Document;
-use md_editor::{EditorBuffer, EditorCanvas, EditorTheme};
+use md_editor::{EditorBuffer, EditorCanvas, EditorTheme, export_markdown_to_html};
 
 fn main() {
-    let source = common::build_fixture(50_000);
+    let mut measurements = common::Measurements::from_args(31);
+    let source = common::build_fixture(measurements.lines);
     for (name, newline, outline, find) in [
-        ("Typing", false, false, false),
-        ("Enter", true, false, false),
-        ("Typing with outline", false, true, false),
-        ("Typing with find", false, false, true),
-        ("Typing with outline and find", false, true, true),
+        ("typing", false, false, false),
+        ("enter", true, false, false),
+        ("typing_outline", false, true, false),
+        ("typing_find", false, false, true),
+        ("typing_outline_find", false, true, true),
     ] {
         let mut buffer = EditorBuffer::new(1, Document::from_str_preserving(&source));
-        buffer.move_vertical(25_000, false);
+        buffer.move_vertical((measurements.lines / 2) as isize, false);
         buffer.move_line_end(false);
         if find {
             buffer.set_find_query("zzzzzz".into());
         }
-        let mut times = Vec::new();
-        for _ in 0..31 {
+        for _ in 0..measurements.edits {
             let start = Instant::now();
             if newline {
                 buffer.insert_newline_smart();
@@ -46,13 +46,26 @@ fn main() {
                 EditorTheme::dark(),
                 true,
             ));
-            times.push(start.elapsed());
+            measurements.record(name, start.elapsed());
         }
-        let first = times[0];
-        times.sort();
-        println!(
-            "{name}, 31 edits. First {first:?}, p50 {:?}, p95 {:?}",
-            times[15], times[29]
-        );
     }
+    for (name, query, regex) in [
+        ("literal_search", "Section 55:", false),
+        ("regex_search", r"Section 5\d:", true),
+    ] {
+        let mut buffer = EditorBuffer::new(1, Document::from_str_preserving(&source));
+        if regex {
+            buffer.toggle_regex();
+        }
+        let start = Instant::now();
+        buffer.set_find_query(query.into());
+        measurements.record(name, start.elapsed());
+        assert!(!buffer.find_matches.is_empty());
+    }
+    let doc = Document::from_str_preserving(&source);
+    let start = Instant::now();
+    let html = black_box(export_markdown_to_html("Benchmark", doc.rope(), true));
+    measurements.record("html_export", start.elapsed());
+    assert!(html.contains("Performance Benchmark"));
+    measurements.finish(source.len());
 }
