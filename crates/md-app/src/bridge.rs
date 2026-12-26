@@ -78,6 +78,7 @@ pub struct Bridge {
     panel: Option<Panel>,
     snapshot_index: usize,
     pub comment: Option<String>,
+    pub(super) comment_edit: LineEditState,
     pub available: bool,
     tabs: BTreeMap<String, (u64, u64)>,
 }
@@ -301,23 +302,12 @@ impl WorkspaceView {
             self.bridge_action("comment".into(), cx);
             return true;
         }
-        let Some(comment) = &mut self.bridge.comment else {
+        if self.bridge.comment.is_none() {
             return false;
-        };
+        }
         match key.key.as_str() {
             "escape" => self.bridge.comment = None,
             "enter" => self.bridge_action("save-comment".into(), cx),
-            "backspace" => {
-                comment.pop();
-            }
-            _ if !key.modifiers.control && !key.modifiers.alt => {
-                if let Some(text) = &key.key_char
-                    && !text.chars().any(char::is_control)
-                    && comment.len() + text.len() <= 2048
-                {
-                    comment.push_str(text);
-                }
-            }
             _ => {}
         }
         cx.notify();
@@ -349,6 +339,7 @@ impl WorkspaceView {
                 let doc = &self.tabs[idx].doc;
                 if action == "comment" {
                     self.bridge.comment = Some(String::new());
+                    self.bridge.comment_edit.reset();
                     cx.notify();
                     return;
                 }
