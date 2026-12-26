@@ -3869,7 +3869,7 @@ dependencies = [
 
 [[package]]
 name = "md-app"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "gpui-kit",
  "md-bridge",
@@ -3883,7 +3883,7 @@ dependencies = [
 
 [[package]]
 name = "md-bridge"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3891,7 +3891,7 @@ dependencies = [
 
 [[package]]
 name = "md-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "crop",
  "encoding_rs",
@@ -3902,7 +3902,7 @@ dependencies = [
 
 [[package]]
 name = "md-editor"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "crop",
  "gpui-kit",
@@ -3918,14 +3918,14 @@ dependencies = [
 
 [[package]]
 name = "md-ipc"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "interprocess",
 ]
 
 [[package]]
 name = "md-mcp"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "dirs 6.0.0",
  "md-bridge",

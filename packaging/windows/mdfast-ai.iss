@@ -1,6 +1,6 @@
 ; The optional companion owns its own uninstall log, never the editor or associations.
 #ifndef AppVersion
-#define AppVersion "0.4.0"
+#define AppVersion "0.5.0"
 #endif
 #ifndef BinDir
 #define BinDir "..\..\target\release"
