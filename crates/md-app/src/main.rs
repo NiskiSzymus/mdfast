@@ -2941,7 +2941,6 @@ impl Render for WorkspaceView {
                             div()
                                 .id("open-integrations")
                                 .cursor_pointer()
-                                .text_color(theme.accent)
                                 .hover(|style| style.text_color(theme.fg))
                                 .on_mouse_down(
                                     MouseButton::Left,

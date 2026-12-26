@@ -31,6 +31,27 @@ fn diff<'a>(a: &'a str, b: &'a str) -> TextDiff<'a, 'a, 'a, str> {
         .diff_lines(a, b)
 }
 
+const SIDE_BY_SIDE_COLUMN_WIDTH: usize = 49;
+
+fn wrap_column(text: &str) -> Vec<String> {
+    let mut remaining = text;
+    let mut lines = Vec::new();
+    loop {
+        let Some((split, _)) = remaining.char_indices().nth(SIDE_BY_SIDE_COLUMN_WIDTH) else {
+            lines.push(remaining.to_owned());
+            break;
+        };
+        lines.push(remaining[..split].to_owned());
+        remaining = &remaining[split..];
+    }
+    lines
+}
+
+fn without_line_ending(line: &str) -> &str {
+    let line = line.strip_suffix('\n').unwrap_or(line);
+    line.strip_suffix('\r').unwrap_or(line)
+}
+
 fn compare(a: &str, b: &str, columns: bool) -> String {
     let changes = diff(a, b);
     if !columns {
@@ -39,19 +60,30 @@ fn compare(a: &str, b: &str, columns: bool) -> String {
             .header("Current", "Proposed")
             .to_string();
     }
-    let mut out = String::from("Current                                           | Proposed\n");
+    let mut out = format!(
+        "{:<width$} | Proposed\n",
+        "Current",
+        width = SIDE_BY_SIDE_COLUMN_WIDTH
+    );
     let left: Vec<_> = a.split_inclusive('\n').collect();
     let right: Vec<_> = b.split_inclusive('\n').collect();
     for op in changes.ops() {
         let old = &left[op.old_range()];
         let new = &right[op.new_range()];
         for i in 0..old.len().max(new.len()) {
-            let a = old.get(i).copied().unwrap_or("").trim_end();
-            let b = new.get(i).copied().unwrap_or("").trim_end();
-            out.push_str(&format!("{a:49} | {b}\n"));
-            if out.len() > 3 * MAX_DOCUMENT {
-                out.push_str("… use unified diff for the remaining lines\n");
-                return out;
+            let a = wrap_column(without_line_ending(old.get(i).copied().unwrap_or("")));
+            let b = wrap_column(without_line_ending(new.get(i).copied().unwrap_or("")));
+            for row in 0..a.len().max(b.len()) {
+                out.push_str(&format!(
+                    "{:<width$} | {}\n",
+                    a.get(row).map(String::as_str).unwrap_or(""),
+                    b.get(row).map(String::as_str).unwrap_or(""),
+                    width = SIDE_BY_SIDE_COLUMN_WIDTH
+                ));
+                if out.len() > 3 * MAX_DOCUMENT {
+                    out.push_str("… use unified diff for the remaining lines\n");
+                    return out;
+                }
             }
         }
     }
@@ -355,6 +387,30 @@ impl Review {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn side_by_side_wraps_long_lines_without_losing_text() {
+        let current = format!("# {}\n", "current-text-".repeat(12));
+        let proposed = format!("# {}\n", "proposed-text-".repeat(12));
+        let output = compare(&current, &proposed, true);
+        let rows: Vec<_> = output.lines().skip(1).collect();
+        let mut current_text = String::new();
+        let mut proposed_text = String::new();
+
+        assert!(rows.len() > 2);
+        assert!(rows.iter().all(|row| {
+            let Some((left, right)) = row.split_once(" | ") else {
+                return false;
+            };
+            current_text.push_str(left.trim_end());
+            proposed_text.push_str(right);
+            left.chars().count() <= SIDE_BY_SIDE_COLUMN_WIDTH
+                && right.chars().count() <= SIDE_BY_SIDE_COLUMN_WIDTH
+        }));
+        assert!(current_text.contains(&"current-text-".repeat(12)));
+        assert!(proposed_text.contains(&"proposed-text-".repeat(12)));
+    }
+
     #[test]
     fn decision_is_not_permission_to_read_and_expires_on_change() {
         let mut r = Review::default();

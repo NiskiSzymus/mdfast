@@ -39,6 +39,8 @@ Enable **Enable plan reviews** separately. Open a new document with kind `implem
 3. **Compare revisions** opens a unified diff. **Side by side** opens a two-column text preview. Apply or skip the first change repeatedly, apply the full proposal or discard it. Review changes in the editor before saving to disk. A subsequent edit invalidates approval.
 4. **Detach** removes the live session link while keeping the tab open. Closing a tab ends its link. A new agent process gets a new identity. Detach an old session before reconnecting the same file.
 
+The back arrow returns to AI Integrations. The X hides the panel and keeps the document attached. Reopen it from the status bar and select the document. Dimmed actions become available when there are revisions to compare or a shared snapshot to revoke. Use the arrows beside **Restore snapshot** to choose a version, then click the label to restore it.
+
 Review tools operate only on documents attached to the current session. Ordinary tabs are not listed. Local software running as the same OS user is part of the trust boundary. Only install a companion you trust. Client names are supplied by the client.
 
 ## Recovery
