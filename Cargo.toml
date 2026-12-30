@@ -29,6 +29,7 @@ tiny-skia = { version = "0.12", default-features = false, features = ["std", "si
 tree-sitter = "0.27"
 tree-sitter-md = "0.5"
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading"] }
 interprocess = "2"
 md-core = { path = "crates/md-core" }
 md-bridge = { path = "crates/md-bridge" }

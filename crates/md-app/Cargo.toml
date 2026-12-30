@@ -8,6 +8,10 @@ license.workspace = true
 name = "mdfast"
 path = "src/main.rs"
 
+[[bin]]
+name = "mdfast-updater"
+path = "src/updater.rs"
+
 [dependencies]
 gpui-kit.workspace = true
 md-core.workspace = true
@@ -17,3 +21,6 @@ md-bridge.workspace = true
 notify.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+rustls.workspace = true
+ureq.workspace = true
+windows-sys.workspace = true

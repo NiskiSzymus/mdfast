@@ -3877,8 +3877,11 @@ dependencies = [
  "md-editor",
  "md-ipc",
  "notify",
+ "rustls",
  "serde",
  "serde_json",
+ "ureq",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

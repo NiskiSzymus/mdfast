@@ -54,6 +54,8 @@ Get the latest packaged version from [GitHub Releases](https://github.com/NiskiS
 
 The release page also includes SHA-256 checksums for the downloadable files.
 
+Windows installs check for stable updates in the background after startup. If an update is available, it is downloaded quietly and installed after you close mdfast.
+
 ### Optional AI Bridge
 
 To open agent-generated plans in the same editor window, check **Install MDFast AI Bridge** during Windows setup or run the separate AI installer later. Portable builds include the companion only in the `-ai` archive. Open **AI Integrations** in the status bar to connect Codex, Claude Code, Antigravity or another local MCP client.

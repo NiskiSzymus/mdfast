@@ -3670,6 +3670,11 @@ fn main() {
         IpcServer::bind(&endpoint).ok()
     };
 
+    #[cfg(target_os = "windows")]
+    if !args.exit_after_frame1 && !args.startup_stats {
+        start_update_check();
+    }
+
     let files = args.files;
     let startup_stats = args.startup_stats;
     let exit_after_frame1 = args.exit_after_frame1;
@@ -3733,6 +3738,23 @@ fn main() {
         })
         .detach_and_log_err(cx);
     });
+}
+
+#[cfg(target_os = "windows")]
+fn start_update_check() {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let updater = exe.with_file_name("mdfast-updater.exe");
+    if !updater.is_file() {
+        return;
+    }
+    let _ = std::process::Command::new(updater)
+        .arg(std::process::id().to_string())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
 }
 
 #[test]

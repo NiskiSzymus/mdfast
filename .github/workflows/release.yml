@@ -75,10 +75,10 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Compress-Archive -Path "target\release\mdfast.exe", "packaging\windows\register-md-association.ps1" -DestinationPath "dist\mdfast-$env:TAG-windows-x64.zip" -Force
+          Compress-Archive -Path "target\release\mdfast.exe", "target\release\mdfast-updater.exe", "packaging\windows\register-md-association.ps1" -DestinationPath "dist\mdfast-$env:TAG-windows-x64.zip" -Force
 
           ./packaging/windows/test-zip-association.ps1 -Archive "dist\mdfast-$env:TAG-windows-x64.zip"
-          Compress-Archive -Path "target\release\mdfast.exe", "target\release\mdfast-mcp.exe", "packaging\windows\register-md-association.ps1" -DestinationPath "dist\mdfast-$env:TAG-windows-x64-ai.zip" -Force
+          Compress-Archive -Path "target\release\mdfast.exe", "target\release\mdfast-updater.exe", "target\release\mdfast-mcp.exe", "packaging\windows\register-md-association.ps1" -DestinationPath "dist\mdfast-$env:TAG-windows-x64-ai.zip" -Force
           ./packaging/windows/build-installers.ps1 -Version $env:VERSION
           Copy-Item "target\installer\mdfast-$env:VERSION-setup-x64.exe" -Destination dist
           Copy-Item "target\installer\mdfast-ai-$env:VERSION-setup-x64.exe" -Destination dist

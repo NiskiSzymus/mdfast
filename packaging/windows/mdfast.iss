@@ -31,6 +31,7 @@ Name: "ai"; Description: "Install MDFast AI Bridge (optional, separately removab
 
 [Files]
 Source: "{#BinDir}\{#AppExe}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BinDir}\mdfast-updater.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\target\installer\mdfast-ai-{#AppVersion}-setup-x64.exe"; DestName: "bridge-setup.exe"; DestDir: "{tmp}"; Tasks: ai; Flags: deleteafterinstall
 
 [Icons]
