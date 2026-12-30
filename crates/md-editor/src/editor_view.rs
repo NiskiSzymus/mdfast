@@ -8,8 +8,8 @@ use std::sync::Arc;
 use gpui_kit::{
     App, Bounds, Corners, Element, ElementId, Font, FontStyle, FontWeight, GlobalElementId,
     InspectorElementId, LayoutId, LineLayout, Pixels, Point, ShapedLine, SharedString,
-    StrikethroughStyle, Style, TextAlign, TextRun, UnderlineStyle, Window, WrappedLineLayout, fill,
-    font, point, px, size,
+    StrikethroughStyle, Style, TextAlign, TextRun, UnderlineStyle, Window, WrappedLine,
+    WrappedLineLayout, fill, font, point, px, size,
 };
 use md_core::{CoreError, Document, DocumentChange, Selection, TextEncoding};
 mod image_action;
@@ -58,6 +58,11 @@ enum RowText {
         line: Arc<WrappedLineLayout>,
         line_height: Pixels,
     },
+}
+
+enum TableCellText {
+    Single(ShapedLine),
+    Wrapped(WrappedLine),
 }
 
 /// Geometry for a painted row or a whole paragraph wrapped by GPUI.
@@ -2636,39 +2641,9 @@ impl Element for EditorCanvas {
                         BlockGroupKind::Table { col_widths } => col_widths.as_slice(),
                         _ => &[],
                     };
+                    let mut row_h = base_lh + px(4.0);
                     if cursor_y >= min_y {
-                        paint_gutter_number(
-                            window,
-                            cx,
-                            self.show_line_numbers,
-                            doc_line,
-                            false,
-                            bounds.origin.x,
-                            gutter_width,
-                            cursor_y,
-                            base_lh + px(4.0),
-                            self.font_size,
-                            &mono_font,
-                            self.theme,
-                        );
-                        let row_h = base_lh + px(4.0);
-                        let total_chars: usize =
-                            col_widths.iter().sum::<usize>() + col_widths.len() * 3;
-                        let table_w = px((total_chars as f32 * char_advance + 16.0)
-                            .min(f32::from(content_width)));
-                        let row_bounds = Bounds {
-                            origin: point(text_origin_x, cursor_y),
-                            size: size(table_w, row_h),
-                        };
-                        if is_header {
-                            window.paint_quad(fill(row_bounds, self.theme.table_header_bg));
-                        }
-                        let bottom_border = Bounds {
-                            origin: point(text_origin_x, cursor_y + row_h - px(1.0)),
-                            size: size(table_w, px(1.0)),
-                        };
-                        window.paint_quad(fill(bottom_border, self.theme.border));
-
+                        let mut cells_to_paint = Vec::new();
                         let mut cx_off = text_origin_x + px(8.0);
                         for (ci, cw) in col_widths.iter().enumerate() {
                             if cx_off >= bounds.origin.x + bounds.size.width {
@@ -2677,26 +2652,27 @@ impl Element for EditorCanvas {
                             let cell_w = px((*cw as f32 * char_advance + 16.0).min(360.0));
                             let raw_cell = cells.get(ci).map(String::as_str).unwrap_or("");
                             let mut cell_map = project_inline_line(raw_cell, 0);
-                            // Table cells are painted on a single row. Keep their text inside
-                            // the same 360px limit used to place the next column.
-                            let max_cell_chars = ((f32::from(cell_w) - 16.0)
-                                / ((self.font_size - 0.5) * 0.75).max(1.0))
-                            .floor()
-                            .max(1.0) as usize;
-                            if cell_map.display_text.chars().count() > max_cell_chars {
-                                let truncated: String = cell_map
-                                    .display_text
-                                    .chars()
-                                    .take(max_cell_chars.saturating_sub(1))
-                                    .chain(std::iter::once('…'))
-                                    .collect();
-                                cell_map.display_text = truncated;
-                                cell_map
-                                    .spans
-                                    .retain(|span| span.range.start < cell_map.display_text.len());
-                                for span in &mut cell_map.spans {
-                                    span.range.end =
-                                        span.range.end.min(cell_map.display_text.len());
+                            // Keep no-wrap cells inside the space used to place the next column.
+                            if !self.soft_wrap {
+                                let max_cell_chars = ((f32::from(cell_w) - 16.0)
+                                    / ((self.font_size - 0.5) * 0.75).max(1.0))
+                                .floor()
+                                .max(1.0)
+                                    as usize;
+                                if cell_map.display_text.chars().count() > max_cell_chars {
+                                    cell_map.display_text = cell_map
+                                        .display_text
+                                        .chars()
+                                        .take(max_cell_chars.saturating_sub(1))
+                                        .chain(std::iter::once('…'))
+                                        .collect();
+                                    cell_map.spans.retain(|span| {
+                                        span.range.start < cell_map.display_text.len()
+                                    });
+                                    for span in &mut cell_map.spans {
+                                        span.range.end =
+                                            span.range.end.min(cell_map.display_text.len());
+                                    }
                                 }
                             }
                             let runs = build_live_runs(
@@ -2716,23 +2692,100 @@ impl Element for EditorCanvas {
                                 0..cell_map.display_text.len(),
                             );
                             let runs = apply_find_to_runs(runs, &cell_find, self.theme);
-                            let shaped = window.text_system().shape_line(
-                                SharedString::from(cell_map.display_text),
-                                px(self.font_size - 0.5),
-                                &runs,
-                                None,
-                            );
-                            paint_shaped_line(
-                                &shaped,
-                                point(cx_off, cursor_y + px(2.0)),
-                                base_lh,
-                                window,
-                                cx,
-                            );
+                            let text = SharedString::from(cell_map.display_text);
+                            let cell_text = if self.soft_wrap {
+                                let available = (cell_w - px(16.0)).max(px(1.0));
+                                let wrapped = window
+                                    .text_system()
+                                    .shape_text(
+                                        text.clone(),
+                                        px(self.font_size - 0.5),
+                                        &runs,
+                                        Some(available),
+                                        None,
+                                    )
+                                    .ok()
+                                    .and_then(|mut lines| lines.pop());
+                                if let Some(line) = wrapped {
+                                    row_h = row_h.max(line.size(base_lh).height + px(4.0));
+                                    TableCellText::Wrapped(line)
+                                } else {
+                                    TableCellText::Single(window.text_system().shape_line(
+                                        text,
+                                        px(self.font_size - 0.5),
+                                        &runs,
+                                        None,
+                                    ))
+                                }
+                            } else {
+                                TableCellText::Single(window.text_system().shape_line(
+                                    text,
+                                    px(self.font_size - 0.5),
+                                    &runs,
+                                    None,
+                                ))
+                            };
+                            cells_to_paint.push((cx_off, cell_w, cell_text));
                             cx_off += cell_w;
+                        }
+
+                        paint_gutter_number(
+                            window,
+                            cx,
+                            self.show_line_numbers,
+                            doc_line,
+                            false,
+                            bounds.origin.x,
+                            gutter_width,
+                            cursor_y,
+                            row_h,
+                            self.font_size,
+                            &mono_font,
+                            self.theme,
+                        );
+                        let total_chars: usize =
+                            col_widths.iter().sum::<usize>() + col_widths.len() * 3;
+                        let table_w = px((total_chars as f32 * char_advance + 16.0)
+                            .min(f32::from(content_width)));
+                        let row_bounds = Bounds {
+                            origin: point(text_origin_x, cursor_y),
+                            size: size(table_w, row_h),
+                        };
+                        if is_header {
+                            window.paint_quad(fill(row_bounds, self.theme.table_header_bg));
+                        }
+                        let bottom_border = Bounds {
+                            origin: point(text_origin_x, cursor_y + row_h - px(1.0)),
+                            size: size(table_w, px(1.0)),
+                        };
+                        window.paint_quad(fill(bottom_border, self.theme.border));
+
+                        for (ci, (cell_x, cell_w, cell_text)) in
+                            cells_to_paint.into_iter().enumerate()
+                        {
+                            match cell_text {
+                                TableCellText::Single(shaped) => paint_shaped_line(
+                                    &shaped,
+                                    point(cell_x, cursor_y + px(2.0)),
+                                    base_lh,
+                                    window,
+                                    cx,
+                                ),
+                                TableCellText::Wrapped(line) => {
+                                    let origin = point(cell_x, cursor_y + px(2.0));
+                                    let _ = line.paint(
+                                        origin,
+                                        base_lh,
+                                        TextAlign::Left,
+                                        None,
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            }
                             if ci + 1 < col_widths.len() {
                                 let vline = Bounds {
-                                    origin: point(cx_off - px(8.0), cursor_y),
+                                    origin: point(cell_x + cell_w - px(8.0), cursor_y),
                                     size: size(px(1.0), row_h),
                                 };
                                 window.paint_quad(fill(vline, self.theme.border));
@@ -2750,7 +2803,7 @@ impl Element for EditorCanvas {
                             jump_to_offset: Some(line_start),
                         });
                     }
-                    cursor_y += base_lh + px(4.0);
+                    cursor_y += row_h;
                 }
                 LineKind::Normal | LineKind::MermaidLine { .. } | LineKind::MathLine { .. } => {
                     // Active line (or Raw mode): lossless raw Markdown with syntax highlighting.
