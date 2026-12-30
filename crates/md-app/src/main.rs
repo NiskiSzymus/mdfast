@@ -176,6 +176,7 @@ enum PaletteCommand {
     ZoomOut,
     ZoomReset,
     CycleTheme,
+    ToggleAutomaticUpdates,
     ReopenUtf8,
     ReopenWin1250,
     ReopenIso88592,
@@ -230,6 +231,11 @@ impl PaletteCommand {
         (
             Self::CycleTheme,
             "View: Cycle Theme (Auto / Light / Dark)",
+            "",
+        ),
+        (
+            Self::ToggleAutomaticUpdates,
+            "Settings: Toggle Automatic Updates",
             "",
         ),
         (Self::GoToLine, "Edit: Go to Line...", "Ctrl+G"),
@@ -336,6 +342,7 @@ struct WorkspaceView {
     pref_line_numbers: bool,
     pref_font_size: f32,
     pref_view_mode: ViewMode,
+    automatic_updates: bool,
     recent_files: Vec<PathBuf>,
     goto_open: bool,
     goto_query: String,
@@ -441,6 +448,7 @@ impl WorkspaceView {
             pref_line_numbers: true,
             pref_font_size: DEFAULT_FONT_SIZE,
             pref_view_mode: ViewMode::Live,
+            automatic_updates: true,
             recent_files: Vec::new(),
             goto_open: false,
             goto_query: String::new(),
@@ -974,6 +982,7 @@ impl WorkspaceView {
             } else {
                 ViewMode::Live
             };
+            self.automatic_updates = s.automatic_updates;
             self.recent_files = s
                 .recent_files
                 .iter()
@@ -1129,6 +1138,7 @@ impl WorkspaceView {
                     ViewMode::Raw => "raw",
                 }
                 .to_owned(),
+                automatic_updates: self.automatic_updates,
                 recent_files: self.recent_files.clone(),
             },
             snapshots,
@@ -1449,6 +1459,10 @@ impl WorkspaceView {
             .filter(|(cmd, _, _)| {
                 !matches!(cmd, PaletteCommand::Integrations) || self.bridge.available
             })
+            .filter(|(cmd, _, _)| {
+                !matches!(cmd, PaletteCommand::ToggleAutomaticUpdates)
+                    || (cfg!(target_os = "windows") && !self.pending_session_restore)
+            })
             .filter(|(_, label, _)| q.is_empty() || label.to_lowercase().contains(&q))
             .collect()
     }
@@ -1504,6 +1518,18 @@ impl WorkspaceView {
             PaletteCommand::ZoomOut => self.set_font_size_all(self.pref_font_size - 1.0),
             PaletteCommand::ZoomReset => self.set_font_size_all(DEFAULT_FONT_SIZE),
             PaletteCommand::CycleTheme => self.cycle_theme_mode(),
+            PaletteCommand::ToggleAutomaticUpdates => {
+                self.automatic_updates = !self.automatic_updates;
+                let enabled = self.automatic_updates;
+                let saved = self.persist_session_state();
+                self.status_message = Some(if !saved {
+                    "Could not save automatic update setting.".to_owned()
+                } else if enabled {
+                    "Automatic updates enabled.".to_owned()
+                } else {
+                    "Automatic updates disabled.".to_owned()
+                });
+            }
             PaletteCommand::ToggleMode => {
                 self.active_tab_mut().toggle_view_mode();
                 self.pref_view_mode = self.active_tab().view_mode;
@@ -3670,6 +3696,11 @@ fn main() {
         IpcServer::bind(&endpoint).ok()
     };
 
+    #[cfg(target_os = "windows")]
+    if !args.exit_after_frame1 && !args.startup_stats {
+        start_update_check();
+    }
+
     let files = args.files;
     let startup_stats = args.startup_stats;
     let exit_after_frame1 = args.exit_after_frame1;
@@ -3733,6 +3764,23 @@ fn main() {
         })
         .detach_and_log_err(cx);
     });
+}
+
+#[cfg(target_os = "windows")]
+fn start_update_check() {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let updater = exe.with_file_name("mdfast-updater.exe");
+    if !updater.is_file() {
+        return;
+    }
+    let _ = std::process::Command::new(updater)
+        .arg(std::process::id().to_string())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
 }
 
 #[test]

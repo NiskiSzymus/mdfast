@@ -23,6 +23,8 @@ pub struct SessionState {
     pub theme_mode: String,
     #[serde(default = "default_view_mode")]
     pub default_view_mode: String,
+    #[serde(default = "default_true")]
+    pub automatic_updates: bool,
     #[serde(default)]
     pub recent_files: Vec<PathBuf>,
 }
@@ -38,6 +40,7 @@ impl Default for SessionState {
             font_size: default_font_size(),
             theme_mode: default_theme_mode(),
             default_view_mode: default_view_mode(),
+            automatic_updates: default_true(),
             recent_files: Vec::new(),
         }
     }
@@ -372,6 +375,7 @@ mod tests {
             font_size: 16.0,
             theme_mode: "dark".to_owned(),
             default_view_mode: "raw".to_owned(),
+            automatic_updates: false,
             recent_files: vec![PathBuf::from("notes.md")],
         };
         let json = serde_json::to_string(&state).unwrap();
