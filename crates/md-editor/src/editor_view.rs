@@ -2676,7 +2676,29 @@ impl Element for EditorCanvas {
                             }
                             let cell_w = px((*cw as f32 * char_advance + 16.0).min(360.0));
                             let raw_cell = cells.get(ci).map(String::as_str).unwrap_or("");
-                            let cell_map = project_inline_line(raw_cell, 0);
+                            let mut cell_map = project_inline_line(raw_cell, 0);
+                            // Table cells are painted on a single row. Keep their text inside
+                            // the same 360px limit used to place the next column.
+                            let max_cell_chars = ((f32::from(cell_w) - 16.0)
+                                / ((self.font_size - 0.5) * 0.75).max(1.0))
+                            .floor()
+                            .max(1.0) as usize;
+                            if cell_map.display_text.chars().count() > max_cell_chars {
+                                let truncated: String = cell_map
+                                    .display_text
+                                    .chars()
+                                    .take(max_cell_chars.saturating_sub(1))
+                                    .chain(std::iter::once('…'))
+                                    .collect();
+                                cell_map.display_text = truncated;
+                                cell_map
+                                    .spans
+                                    .retain(|span| span.range.start < cell_map.display_text.len());
+                                for span in &mut cell_map.spans {
+                                    span.range.end =
+                                        span.range.end.min(cell_map.display_text.len());
+                                }
+                            }
                             let runs = build_live_runs(
                                 &cell_map.display_text,
                                 0,
