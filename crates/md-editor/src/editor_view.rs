@@ -61,7 +61,7 @@ enum RowText {
 }
 
 enum TableCellText {
-    Single(ShapedLine),
+    Single(Box<ShapedLine>),
     Wrapped(WrappedLine),
 }
 
@@ -2710,20 +2710,22 @@ impl Element for EditorCanvas {
                                     row_h = row_h.max(line.size(base_lh).height + px(4.0));
                                     TableCellText::Wrapped(line)
                                 } else {
-                                    TableCellText::Single(window.text_system().shape_line(
-                                        text,
-                                        px(self.font_size - 0.5),
-                                        &runs,
-                                        None,
+                                    TableCellText::Single(Box::new(
+                                        window.text_system().shape_line(
+                                            text,
+                                            px(self.font_size - 0.5),
+                                            &runs,
+                                            None,
+                                        ),
                                     ))
                                 }
                             } else {
-                                TableCellText::Single(window.text_system().shape_line(
+                                TableCellText::Single(Box::new(window.text_system().shape_line(
                                     text,
                                     px(self.font_size - 0.5),
                                     &runs,
                                     None,
-                                ))
+                                )))
                             };
                             cells_to_paint.push((cx_off, cell_w, cell_text));
                             cx_off += cell_w;
