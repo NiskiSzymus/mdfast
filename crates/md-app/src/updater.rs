@@ -45,6 +45,9 @@ fn main() {
 
 #[cfg(windows)]
 fn check_and_stage(parent_pid: u32) -> Result<(), Box<dyn std::error::Error>> {
+    if !automatic_updates_enabled() {
+        return Ok(());
+    }
     let mut response = ureq::get(RELEASE_API)
         .header("User-Agent", "mdfast-updater")
         .call()?;
@@ -86,6 +89,10 @@ fn check_and_stage(parent_pid: u32) -> Result<(), Box<dyn std::error::Error>> {
     let path = std::env::temp_dir().join(format!("mdfast-update-{version}.exe"));
     std::fs::write(&path, installer)?;
     wait_for_parent(parent_pid)?;
+    if !automatic_updates_enabled() {
+        let _ = std::fs::remove_file(path);
+        return Ok(());
+    }
 
     let status = Command::new(&path)
         .args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"])
@@ -95,6 +102,23 @@ fn check_and_stage(parent_pid: u32) -> Result<(), Box<dyn std::error::Error>> {
         return Err(format!("installer exited with {status}").into());
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn automatic_updates_enabled() -> bool {
+    let config_dir = std::env::var_os("APPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("mdfast");
+    std::fs::read(config_dir.join("session.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
+        .and_then(|state| {
+            state
+                .get("automatic_updates")
+                .and_then(|value| value.as_bool())
+        })
+        .unwrap_or(true)
 }
 
 #[cfg(windows)]

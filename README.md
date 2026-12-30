@@ -54,7 +54,7 @@ Get the latest packaged version from [GitHub Releases](https://github.com/NiskiS
 
 The release page also includes SHA-256 checksums for the downloadable files.
 
-Windows installs check for stable updates in the background after startup. If an update is available, it is downloaded quietly and installed after you close mdfast.
+Windows installs check for stable updates in the background after startup. If an update is available, it is downloaded quietly and installed after you close mdfast. To opt out, open the Command Palette (`Ctrl+Shift+P`) and choose **Settings: Toggle Automatic Updates**.
 
 ### Optional AI Bridge
 
